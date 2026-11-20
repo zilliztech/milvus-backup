@@ -92,7 +92,7 @@ func restorePersistenceOperation(op func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for range 3 {
 		err = op(ctx)
 		if err == nil || ctx.Err() != nil {
 			break

@@ -134,12 +134,8 @@ func RestoreStreamCheckpoint(in *StreamCheckpointSnapshot) (*StreamCheckpoint, e
 	}
 	out := NewStreamCheckpoint(maps.Clone(in.FlushBounds))
 	out.lastTick = in.LastTick
-	for key, value := range in.Operations {
-		out.operations[key] = value
-	}
-	for ch, tick := range in.Confirmed {
-		out.confirmed[ch] = tick
-	}
+	maps.Copy(out.operations, in.Operations)
+	maps.Copy(out.confirmed, in.Confirmed)
 	for ch, msgs := range in.Pending {
 		previous := out.confirmed[ch]
 		for _, data := range msgs {

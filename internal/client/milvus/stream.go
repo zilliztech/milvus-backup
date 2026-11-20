@@ -458,8 +458,8 @@ func (p *pchClient) runOneConnection() (established bool, cause error) {
 	// channel, so the receive below returns the zero value (nil error)
 	// immediately once both loops have exited, even for whichever channel
 	// the select above already consumed.
-	<-sendErrCh
-	<-recvErrCh
+	<-sendErrCh //nolint:errcheck // draining sibling loop after connCancel; primary error already captured in loopErr
+	<-recvErrCh //nolint:errcheck // draining sibling loop after connCancel; primary error already captured in loopErr
 
 	if loopErr != nil && !errors.Is(loopErr, context.Canceled) {
 		p.logger.Debug("replicate stream loop failed", zap.Error(loopErr))

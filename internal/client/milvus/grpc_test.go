@@ -109,13 +109,13 @@ func TestStatusOk(t *testing.T) {
 	assert.True(t, statusOk(&commonpb.Status{Code: 0}))
 
 	// Code is 0 but ErrorCode is not 0
-	assert.False(t, statusOk(&commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError}))
+	assert.False(t, statusOk(&commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError})) //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 
 	// Code is not 0 but ErrorCode is 0
-	assert.False(t, statusOk(&commonpb.Status{Code: 1, ErrorCode: commonpb.ErrorCode_Success}))
+	assert.False(t, statusOk(&commonpb.Status{Code: 1, ErrorCode: commonpb.ErrorCode_Success})) //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 
 	// Both Code and ErrorCode are not 0
-	assert.False(t, statusOk(&commonpb.Status{Code: 1, ErrorCode: commonpb.ErrorCode_UnexpectedError}))
+	assert.False(t, statusOk(&commonpb.Status{Code: 1, ErrorCode: commonpb.ErrorCode_UnexpectedError})) //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 }
 
 func TestCheckResponse(t *testing.T) {
@@ -128,8 +128,8 @@ func TestCheckResponse(t *testing.T) {
 	assert.Error(t, checkResponse(&milvuspb.ShowCollectionsResponse{Status: &commonpb.Status{Code: 1}}, nil))
 
 	// status is not ok - ErrorCode is not 0 (legacy check)
-	assert.Error(t, checkResponse(&commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError}, nil))
-	assert.Error(t, checkResponse(&milvuspb.ShowCollectionsResponse{Status: &commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError}}, nil))
+	assert.Error(t, checkResponse(&commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError}, nil))                                            //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
+	assert.Error(t, checkResponse(&milvuspb.ShowCollectionsResponse{Status: &commonpb.Status{Code: 0, ErrorCode: commonpb.ErrorCode_UnexpectedError}}, nil)) //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 
 	// status is ok
 	assert.Nil(t, checkResponse(&commonpb.Status{Code: 0}, nil))
@@ -446,7 +446,7 @@ func TestGrpcClient_HasCollectionByID(t *testing.T) {
 		cli := &GrpcClient{srv: mockSrv, auth: "auth"}
 
 		mockSrv.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
-			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_CollectionNotExists},
+			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_CollectionNotExists}, //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 		}, nil)
 
 		has, err := cli.HasCollectionByID(context.Background(), 42)
@@ -477,7 +477,7 @@ func TestGrpcClient_ListIndex(t *testing.T) {
 
 		// Some Milvus versions return IndexNotExist error code when collection has no index
 		mockSrv.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&milvuspb.DescribeIndexResponse{
-			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_IndexNotExist},
+			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_IndexNotExist}, //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 		}, nil)
 
 		indexes, err := cli.ListIndex(context.Background(), "db", "coll")
