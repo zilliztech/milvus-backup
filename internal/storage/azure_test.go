@@ -4,22 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -260,5 +264,82 @@ func TestNewAzureClientCACert(t *testing.T) {
 		cli, err := newAzureClient(cfg)
 		assert.ErrorContains(t, err, "read ca cert")
 		assert.Nil(t, cli)
+	})
+}
+
+// TestAzureSASUsesUTC locks that both SAS signing paths emit UTC timestamps
+// even when given a non-UTC local time: azblob/sas formats times with a
+// literal "Z" layout without calling .UTC(), so a local time would shift
+// st/se/KeyInfo by the host's timezone offset.
+func TestAzureSASUsesUTC(t *testing.T) {
+	// 2026-11-25 16:00:00 +08:00 == 2026-11-25 08:00:00 UTC.
+	nonUTC := time.Date(2026, 11, 25, 16, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+
+	t.Run("SharedKey", func(t *testing.T) {
+		cli := &AzureClient{
+			cfg: Config{
+				Credential: Credential{Type: Static, AK: "account", SK: azureSharedKey(), AzureAccountName: "account"},
+			},
+		}
+
+		qp, err := cli.signAccountSAS(cli, nonUTC)
+		require.NoError(t, err)
+
+		query, err := url.ParseQuery(qp.Encode())
+		require.NoError(t, err)
+		assert.Equal(t, "2026-11-27T08:00:00Z", query.Get("se"))
+	})
+
+	t.Run("UserDelegation", func(t *testing.T) {
+		var sentKeyInfo struct {
+			Start  string `xml:"Start"`
+			Expiry string `xml:"Expiry"`
+		}
+		svc, err := service.NewClientWithNoCredential("https://account.blob.core.windows.net/", &service.ClientOptions{
+			ClientOptions: policy.ClientOptions{
+				Transport: azureTransportFunc(func(r *http.Request) (*http.Response, error) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					if err := xml.Unmarshal(body, &sentKeyInfo); err != nil {
+						return nil, err
+					}
+					respXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<UserDelegationKey>
+	<SignedOid>00000000-0000-0000-0000-000000000001</SignedOid>
+	<SignedTid>00000000-0000-0000-0000-000000000002</SignedTid>
+	<SignedStart>%s</SignedStart>
+	<SignedExpiry>%s</SignedExpiry>
+	<SignedService>b</SignedService>
+	<SignedVersion>2023-11-03</SignedVersion>
+	<Value>%s</Value>
+</UserDelegationKey>`, sentKeyInfo.Start, sentKeyInfo.Expiry, azureSharedKey())
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/xml"}},
+						Body:       io.NopCloser(bytes.NewBufferString(respXML)),
+						Request:    r,
+					}, nil
+				}),
+			},
+		})
+		require.NoError(t, err)
+
+		cli := &AzureClient{
+			cfg:    Config{Bucket: "milvus-bucket", Credential: Credential{Type: IAM, AzureAccountName: "account"}},
+			sasCli: svc,
+		}
+
+		qp, err := cli.signUserDelegationSAS(t.Context(), cli, nonUTC)
+		require.NoError(t, err)
+
+		assert.Equal(t, "2026-11-25T07:59:50Z", sentKeyInfo.Start)
+		assert.Equal(t, "2026-11-27T07:59:50Z", sentKeyInfo.Expiry)
+
+		query, err := url.ParseQuery(qp.Encode())
+		require.NoError(t, err)
+		assert.Equal(t, "2026-11-25T07:59:50Z", query.Get("st"))
+		assert.Equal(t, "2026-11-27T07:59:50Z", query.Get("se"))
 	})
 }
