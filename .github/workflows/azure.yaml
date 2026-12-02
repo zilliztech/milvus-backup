@@ -4,7 +4,8 @@ on:
   push:
     branches: [master, main]
     paths:
-      - 'core/storage/azure.go'
+      - 'internal/storage/azure.go'
+      - 'internal/storage/sas.go'
       - '.github/workflows/azure.yaml'
   schedule:
     # Run every Monday at 2:00 AM UTC
@@ -47,18 +48,10 @@ jobs:
           go-version: ${{ env.go-version }}
           cache: true
 
-      - name: Copy backup config
-        timeout-minutes: 5
-        working-directory: configs
-        shell: bash
-        run: |
-          cp backup-azure.yaml backup.yaml
-
       - name: Build
         timeout-minutes: 5
         shell: bash
         run: |
-          go get
           go build
       
       - name: Install dependency
@@ -95,7 +88,7 @@ jobs:
           AZURE_STORAGE_KEY: ${{ secrets.AZURE_STORAGE_KEY }}
         run: |
           # Update Milvus config with unique root path
-          yq -i ".milvus.storage.rootPath = \"${{ steps.paths.outputs.milvus_root }}\"" user-az-storage.yaml
+          yq -i ".minio.rootPath = \"${{ steps.paths.outputs.milvus_root }}\"" user-az-storage.yaml
 
           # Deploy Milvus
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
@@ -103,9 +96,8 @@ jobs:
           yq -i ".services.etcd.image=\"quay.io/coreos/etcd:v3.5.5\"" docker-compose-az-storage.yml
           mkdir -p volumes/etcd volumes/minio volumes/milvus
           sudo chmod -R 777 volumes
-          sudo docker compose -f docker-compose-az-storage.yml up -d --wait || true
-          sudo docker compose -f docker-compose-az-storage.yml ps
-          sudo docker compose -f docker-compose-az-storage.yml logs
+          sudo --preserve-env=AZURE_STORAGE_ACCOUNT,AZURE_STORAGE_KEY docker compose -f docker-compose-az-storage.yml up -d --wait
+          sudo docker compose -f docker-compose-az-storage.yml ps -a
       
       - name: Clean up Azure storage (before test)
         timeout-minutes: 5
@@ -156,6 +148,16 @@ jobs:
         shell: bash
         run: |
           python example/verify_data.py
+
+      - name: Export docker-compose status on failure
+        if: failure()
+        shell: bash
+        working-directory: deployment/${{ matrix.milvus_mode }}
+        run: |
+          echo "=== Docker Compose Status ==="
+          sudo docker compose -f docker-compose-az-storage.yml ps -a || true
+          echo "=== Standalone Container Logs ==="
+          sudo docker compose -f docker-compose-az-storage.yml logs standalone || true
       
       - name: Clean up Azure storage (after test)
         if: always()
