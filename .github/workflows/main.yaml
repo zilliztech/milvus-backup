@@ -1640,13 +1640,12 @@ jobs:
         run: |
           ./milvus-backup check
           ./milvus-backup list
-          # Pin binlog: this job writes the backup into the restore cluster's own
-          # MinIO (port 9010), a different storage server than the source Milvus.
-          # Snapshot export is a server-side copy within one storage service and
-          # cannot span two MinIO deployments; binlog streams through milvus-backup,
-          # which is also what the job's transfer.mode=streaming exercises. A no-op
-          # on 2.6, where auto resolves to binlog anyway.
-          ./milvus-backup create -n my_backup --rbac --format=binlog
+          # Exercise default format selection: binlog on 2.6, snapshot on 3.0+.
+          # Snapshot backup self-copies files through milvus-backup's storage
+          # clients, so it streams across the two MinIO deployments under
+          # transfer.mode=streaming; restore then runs against the target
+          # cluster's own MinIO (port 9010) on the same storage backend.
+          ./milvus-backup create -n my_backup --rbac
           ./milvus-backup list
       - name: Modify Restore Config
         timeout-minutes: 5
