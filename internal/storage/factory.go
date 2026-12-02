@@ -98,22 +98,27 @@ func PersistenceStorageConfig(s *cfg.StorageConfig) Config {
 	return storageConfig(s, 0)
 }
 
+func clientLogFields(conf Config) []zap.Field {
+	return []zap.Field{
+		zap.String("provider", conf.Provider),
+		zap.String("endpoint", conf.Endpoint),
+		zap.String("bucket", conf.Bucket),
+		zap.String("auth_type", conf.Credential.Type.String()),
+	}
+}
+
 func NewMilvusStorage(ctx context.Context, c *cfg.Config) (Client, error) {
 	conf := MilvusStorageConfig(c)
-	log.Info("create milvus storage client",
-		zap.String("endpoint", conf.Endpoint),
-		zap.String("bucket", conf.Bucket))
+	log.Info("create milvus storage client", clientLogFields(conf)...)
 
-	return NewClient(ctx, conf)
+	return newClient(ctx, conf)
 }
 
 func NewBackupStorage(ctx context.Context, c *cfg.Config) (Client, error) {
 	conf := BackupStorageConfig(c)
-	log.Info("create backup storage client",
-		zap.String("endpoint", conf.Endpoint),
-		zap.String("bucket", conf.Bucket))
+	log.Info("create backup storage client", clientLogFields(conf)...)
 
-	cli, err := NewClient(ctx, conf)
+	cli, err := newClient(ctx, conf)
 	if err != nil {
 		return nil, fmt.Errorf("storage: create backup storage client: %w", err)
 	}
@@ -153,6 +158,12 @@ func SameBackend(a, b Config) bool {
 }
 
 func NewClient(ctx context.Context, conf Config) (Client, error) {
+	log.Info("create storage client", clientLogFields(conf)...)
+
+	return newClient(ctx, conf)
+}
+
+func newClient(ctx context.Context, conf Config) (Client, error) {
 	// v2 gives each provider exactly one name, so the v1 spelling aliases (ali,
 	// alibaba, alicloud, tc) do not reach here: they are folded into the
 	// canonical name while the configuration is loaded.

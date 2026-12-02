@@ -4,10 +4,27 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/cfg/param"
+	"github.com/zilliztech/milvus-backup/internal/log"
 )
+
+func observeStorageLogs(t *testing.T) *observer.ObservedLogs {
+	t.Helper()
+	previous := log.L()
+	level := log.GetLevel()
+	core, logs := observer.New(zapcore.InfoLevel)
+	log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(level)})
+	t.Cleanup(func() {
+		log.ReplaceGlobals(previous, &log.ZapProperties{Level: zap.NewAtomicLevelAt(level)})
+	})
+	return logs
+}
 
 func TestMilvusEndpoint(t *testing.T) {
 	t.Run("Unset", func(t *testing.T) {
@@ -185,4 +202,96 @@ func TestBackupAndMilvusStorageConfigReadTheirSections(t *testing.T) {
 	milvus := MilvusStorageConfig(c)
 	assert.Equal(t, "milvus-bucket", milvus.Bucket)
 	assert.Equal(t, "milvus-minio:9000", milvus.Endpoint)
+}
+
+func TestStorageClientCreationLogsProviderAndAuthType(t *testing.T) {
+	t.Run("NewClient", func(t *testing.T) {
+		for _, auth := range []CredentialType{Static, IAM} {
+			t.Run(auth.String(), func(t *testing.T) {
+				logs := observeStorageLogs(t)
+				cli, err := NewClient(t.Context(), Config{
+					Provider: cfg.ProviderAliyun,
+					Endpoint: "oss-cn-hangzhou.aliyuncs.com:443",
+					Bucket:   "example-bucket",
+					Region:   "cn-hangzhou",
+					UseSSL:   true,
+					Credential: Credential{
+						Type:  auth,
+						AK:    "private-access-key",
+						SK:    "private-secret-key",
+						Token: "private-token",
+					},
+				})
+				require.NoError(t, err)
+				require.NotNil(t, cli)
+
+				entries := logs.FilterMessage("create storage client").All()
+				require.Len(t, entries, 1)
+				assert.Equal(t, map[string]any{
+					"provider":  cfg.ProviderAliyun,
+					"endpoint":  "oss-cn-hangzhou.aliyuncs.com:443",
+					"bucket":    "example-bucket",
+					"auth_type": auth.String(),
+				}, entries[0].ContextMap())
+			})
+		}
+	})
+
+	t.Run("NewMilvusStorageLogsOnce", func(t *testing.T) {
+		logs := observeStorageLogs(t)
+		cli, err := NewMilvusStorage(t.Context(), &cfg.Config{
+			Milvus: cfg.MilvusConfig{Storage: cfg.StorageConfig{
+				Provider:   param.Value[string]{Val: cfg.ProviderAliyun},
+				Address:    param.Value[string]{Val: "oss-cn-hangzhou.aliyuncs.com"},
+				Port:       param.Value[int]{Val: 443},
+				UseSSL:     param.Value[bool]{Val: true},
+				Region:     param.Value[string]{Val: "cn-hangzhou"},
+				BucketName: param.Value[string]{Val: "milvus-bucket"},
+				Auth: cfg.StorageAuthConfig{
+					Type: param.Value[string]{Val: cfg.AuthIAM},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cli)
+
+		entries := logs.FilterMessage("create milvus storage client").All()
+		require.Len(t, entries, 1)
+		assert.Equal(t, map[string]any{
+			"provider":  cfg.ProviderAliyun,
+			"endpoint":  "oss-cn-hangzhou.aliyuncs.com:443",
+			"bucket":    "milvus-bucket",
+			"auth_type": IAM.String(),
+		}, entries[0].ContextMap())
+		assert.Zero(t, logs.FilterMessage("create storage client").Len())
+	})
+
+	t.Run("NewBackupStorageLogsOnce", func(t *testing.T) {
+		logs := observeStorageLogs(t)
+		cli, err := NewBackupStorage(t.Context(), &cfg.Config{
+			Backup: cfg.BackupConfig{Storage: cfg.StorageConfig{
+				Provider:   param.Value[string]{Val: cfg.ProviderLocal},
+				Address:    param.Value[string]{Val: "localhost"},
+				Port:       param.Value[int]{Val: 9000},
+				BucketName: param.Value[string]{Val: "backup-bucket"},
+				Auth: cfg.StorageAuthConfig{
+					Type:            param.Value[string]{Val: cfg.AuthStatic},
+					AccessKeyID:     param.Value[string]{Val: "private-ak"},
+					SecretAccessKey: param.Value[string]{Val: "private-sk"},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cli)
+
+		entries := logs.FilterMessage("create backup storage client").All()
+		require.Len(t, entries, 1)
+		assert.Equal(t, map[string]any{
+			"provider":  cfg.ProviderLocal,
+			"endpoint":  "localhost:9000",
+			"bucket":    "backup-bucket",
+			"auth_type": Static.String(),
+		}, entries[0].ContextMap())
+		assert.Zero(t, logs.FilterMessage("create storage client").Len())
+	})
 }

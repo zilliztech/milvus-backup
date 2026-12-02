@@ -6,9 +6,12 @@ import (
 	"os"
 	"sync"
 
-	"github.com/alibabacloud-go/tea/tea"
 	aliyunCred "github.com/aliyun/credentials-go/credentials"
 	aws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/samber/lo"
+	"go.uber.org/zap"
+
+	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
 // newAliyunClient returns an S3 client which is compatible for aliyun OSS.
@@ -44,8 +47,10 @@ type aliCredProvider struct {
 	// several goroutines while this provider is shared by all of the
 	// process's clients, and the credentials-go session caches hold no lock
 	// of their own.
-	mu   sync.Mutex
-	cred aliyunCred.Credential
+	mu              sync.Mutex
+	cred            aliyunCred.Credential
+	providerName    string
+	retrievalFailed bool
 }
 
 // resolveAliCredConfig chooses the credentials-go Config for IAM auth.
@@ -66,7 +71,28 @@ func resolveAliCredConfig() *aliyunCred.Config {
 }
 
 func newAliyunCredential() (aliyunCred.Credential, error) {
-	return aliyunCred.NewCredential(resolveAliCredConfig())
+	conf := resolveAliCredConfig()
+	credentialType := "default"
+	if conf != nil {
+		credentialType = lo.FromPtr(conf.Type)
+	}
+	fields := []zap.Field{
+		zap.String("credential_type", credentialType),
+		zap.Bool("env_access_key_id_set", os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_ID") != ""),
+		zap.Bool("env_access_key_secret_set", os.Getenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET") != ""),
+		zap.Bool("oidc_token_file_set", os.Getenv("ALIBABA_CLOUD_OIDC_TOKEN_FILE") != ""),
+		zap.Bool("oidc_provider_arn_set", os.Getenv("ALIBABA_CLOUD_OIDC_PROVIDER_ARN") != ""),
+		zap.Bool("role_arn_set", os.Getenv("ALIBABA_CLOUD_ROLE_ARN") != ""),
+	}
+
+	cred, err := aliyunCred.NewCredential(conf)
+	if err != nil {
+		log.Warn("initialize aliyun credential failed", append(fields, zap.Error(err))...)
+		return nil, err
+	}
+
+	log.Info("initialize aliyun credential", fields...)
+	return cred, nil
 }
 
 // newAliCredProvider returns the process-wide aliyun credential provider. One
@@ -91,12 +117,33 @@ func (a *aliCredProvider) Retrieve(ctx context.Context) (aws.Credentials, error)
 
 	cred, err := a.cred.GetCredential()
 	if err != nil {
+		if !a.retrievalFailed {
+			log.Warn("aliyun credential retrieval failed",
+				zap.String("credential_type", lo.FromPtr(a.cred.GetType())),
+				zap.String("last_provider_name", a.providerName),
+				zap.Error(err))
+		}
+		a.retrievalFailed = true
 		return aws.Credentials{}, fmt.Errorf("storage: get credential from aliyun credential: %w", err)
 	}
 
+	providerName := lo.FromPtr(cred.ProviderName)
+	if providerName == "" {
+		providerName = "unknown"
+	}
+	if providerName != a.providerName || a.retrievalFailed {
+		log.Info("aliyun credential provider resolved",
+			zap.String("credential_type", lo.FromPtr(a.cred.GetType())),
+			zap.String("provider_name", providerName),
+			zap.String("previous_provider_name", a.providerName),
+			zap.Bool("recovered", a.retrievalFailed))
+	}
+	a.providerName = providerName
+	a.retrievalFailed = false
+
 	return aws.Credentials{
-		AccessKeyID:     tea.StringValue(cred.AccessKeyId),
-		SecretAccessKey: tea.StringValue(cred.AccessKeySecret),
-		SessionToken:    tea.StringValue(cred.SecurityToken),
+		AccessKeyID:     lo.FromPtr(cred.AccessKeyId),
+		SecretAccessKey: lo.FromPtr(cred.AccessKeySecret),
+		SessionToken:    lo.FromPtr(cred.SecurityToken),
 	}, nil
 }
