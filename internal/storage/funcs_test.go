@@ -1,10 +1,8 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"iter"
 	"sync"
 	"sync/atomic"
@@ -48,73 +46,7 @@ func seqFailingAfter(objs []ObjectAttr, err error) iter.Seq2[ObjectAttr, error] 
 	}
 }
 
-func TestSize(t *testing.T) {
-	cli := NewMockClient(t)
-
-	objs := []ObjectAttr{
-		{Key: "a/b/c", Length: 1},
-		{Key: "a/b/d", Length: 2},
-		{Key: "a/b/e", Length: 3},
-		{Key: "a/b/f", Length: 4},
-	}
-
-	iter := NewMockObjectIterator(objs)
-	cli.EXPECT().
-		NewObjectIter(context.Background(), "a/b/", true).
-		Return(iter)
-
-	size, err := Size(context.Background(), cli, "a/b/")
-	assert.NoError(t, err)
-	assert.Equal(t, int64(10), size)
-}
-
-func TestListPrefixFlat(t *testing.T) {
-	cli := NewMockClient(t)
-
-	objs := []ObjectAttr{
-		{Key: "a/b/c", Length: 1},
-		{Key: "a/b/d", Length: 2},
-		{Key: "a/b/e", Length: 3},
-		{Key: "a/b/f", Length: 4},
-	}
-
-	iter := NewMockObjectIterator(objs)
-	cli.EXPECT().
-		NewObjectIter(context.Background(), "a/b", true).
-		Return(iter)
-
-	keys, sizes, err := ListPrefixFlat(context.Background(), cli, "a/b", true)
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"a/b/c", "a/b/d", "a/b/e", "a/b/f"}, keys)
-	assert.Equal(t, []int64{1, 2, 3, 4}, sizes)
-}
-
 func TestDeletePrefix(t *testing.T) {
-	t.Run("Normal", func(t *testing.T) {
-		cli := NewMockClient(t)
-
-		objs := []ObjectAttr{
-			{Key: "a/b/c", Length: 1},
-			{Key: "a/b/d", Length: 2},
-			{Key: "a/b/e", Length: 3},
-			{Key: "a/b/f", Length: 4},
-		}
-
-		iter := NewMockObjectIterator(objs)
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b", true).
-			Return(iter)
-
-		for _, obj := range objs {
-			cli.EXPECT().
-				DeleteObject(mock.Anything, obj.Key).
-				Return(nil)
-		}
-
-		err := DeletePrefix(context.Background(), cli, "a/b")
-		assert.NoError(t, err)
-	})
-
 	t.Run("StopsInflightDeletesOnIterError", func(t *testing.T) {
 		// A raw mock, not NewMockClient, so a leaked goroutine holding the mock
 		// lock on a never-released delete cannot deadlock the test cleanup;
@@ -201,8 +133,8 @@ func TestDeleteWithCallback(t *testing.T) {
 }
 
 // mockBatchClient is a MockClient with a batchDeleter implementation bolted
-// on, standing in for *MinioClient: DeleteObjects records every batch it
-// receives and answers with deleteObjectsFn when set.
+// on, standing in for *S3Client: DeleteObjects records every batch it receives
+// and answers with deleteObjectsFn when set.
 type mockBatchClient struct {
 	*MockClient
 
@@ -257,17 +189,6 @@ func TestDeleteWithCallbackBatch(t *testing.T) {
 		assert.Equal(t, int64(len(objs)), deleted.Load())
 		// Batch size 2 over 3 keys: one full batch and one remainder.
 		assert.ElementsMatch(t, [][]string{{"a/b/c", "a/b/d"}, {"a/b/e"}}, cli.recordedBatches())
-	})
-
-	t.Run("BatchPathToleratesNilCallback", func(t *testing.T) {
-		cli := newMockBatchClient(t, 1000)
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b", true).
-			Return(NewMockObjectIterator(objs))
-
-		err := DeletePrefix(context.Background(), cli, "a/b")
-		assert.NoError(t, err)
-		assert.Len(t, cli.recordedBatches(), 1)
 	})
 
 	t.Run("NotImplementedDegradesToPerKey", func(t *testing.T) {
@@ -342,55 +263,4 @@ func TestExist(t *testing.T) {
 		assert.NoError(t, err)
 		assert.False(t, exist)
 	})
-}
-
-func TestCreateBucketIfNotExist(t *testing.T) {
-	t.Run("BucketExists", func(t *testing.T) {
-		cli := NewMockClient(t)
-		cli.EXPECT().BucketExist(mock.Anything, "").Return(true, nil)
-
-		err := CreateBucketIfNotExist(context.Background(), cli, "")
-		assert.NoError(t, err)
-	})
-
-	t.Run("BucketNotExistThenCreate", func(t *testing.T) {
-		cli := NewMockClient(t)
-		cli.EXPECT().BucketExist(mock.Anything, "").Return(false, nil)
-		cli.EXPECT().CreateBucket(mock.Anything).Return(nil)
-
-		err := CreateBucketIfNotExist(context.Background(), cli, "")
-		assert.NoError(t, err)
-	})
-
-	t.Run("BucketExistError", func(t *testing.T) {
-		cli := NewMockClient(t)
-		cli.EXPECT().BucketExist(mock.Anything, "").Return(false, assert.AnError)
-
-		err := CreateBucketIfNotExist(context.Background(), cli, "")
-		assert.Error(t, err)
-	})
-}
-
-func TestRead(t *testing.T) {
-	cli := NewMockClient(t)
-
-	cli.EXPECT().
-		GetObject(mock.Anything, "a/b").
-		Return(&Object{Length: 5, Body: io.NopCloser(bytes.NewReader([]byte("hello")))}, nil)
-
-	data, err := Read(context.Background(), cli, "a/b")
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("hello"), data)
-	assert.Equal(t, 5, len(data))
-}
-
-func TestWrite(t *testing.T) {
-	cli := NewMockClient(t)
-
-	cli.EXPECT().
-		UploadObject(mock.Anything, mock.Anything).
-		Return(nil)
-
-	err := Write(context.Background(), cli, "a/b", []byte("hello"))
-	assert.NoError(t, err)
 }

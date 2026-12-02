@@ -62,12 +62,11 @@ const (
 	// S3 DeleteObjects takes at most 1000 keys per request, so one
 	// DeleteObjects call is one request.
 	_deleteObjectsBatchSize = 1000
-)
 
-// uploads larger than this are split by the SDK's transfer manager into parts
-// of this size, matching the part size the minio client used for large writes.
-// A var only so tests can shrink it; production code must not write it.
-var _uploadMultipartThreshold = int64(64 * _MiB)
+	// uploads larger than this are split by the SDK's transfer manager into parts
+	// of this size, matching the part size the minio client used for large writes.
+	_uploadMultipartThreshold int64 = 64 * _MiB
+)
 
 var _ Client = (*S3Client)(nil)
 var _ batchDeleter = (*S3Client)(nil)

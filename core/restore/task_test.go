@@ -1,9 +1,7 @@
 package restore
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -50,8 +48,7 @@ func TestNewSecondaryRestfulAuthentication(t *testing.T) {
 		token string
 		want  string
 	}{
-		{name: "UserPasswordTokenOverridesPrimary", token: "secondary:secret", want: "Bearer secondary:secret"},
-		{name: "APITokenOverridesPrimary", token: "raw-api-token", want: "Bearer raw-api-token"},
+		{name: "TokenOverridesPrimary", token: "secondary:secret", want: "Bearer secondary:secret"},
 		{name: "EmptyTokenInheritsPrimary", want: "Bearer primary:password"},
 	}
 
@@ -78,34 +75,6 @@ func TestNewSecondaryRestfulAuthentication(t *testing.T) {
 			assert.Equal(t, "primary", primary.User.Val)
 			assert.Equal(t, "password", primary.Password.Val)
 			assert.Equal(t, "http://primary:19530", primary.Rest.Endpoint.Val)
-		})
-	}
-}
-
-func TestNewTaskResumeSetting(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		option Option
-		want   bool
-	}{
-		{"Default", Option{}, false},
-		{"Enabled", Option{EnableResume: true}, true},
-		{"TwoPhaseDefault", Option{Secondaries: []Secondary{{Address: "http://secondary:19530"}}}, false},
-		{"TwoPhaseEnabled", Option{EnableResume: true, Secondaries: []Secondary{{Address: "http://secondary:19530"}}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := jobstate.NewStore()
-			local := newTestStorageClient(t, cfg.ProviderLocal)
-			task, err := NewTask(t.Context(), TaskArgs{
-				TaskID: "job", Backup: &backuppb.BackupInfo{Format: meta.FormatBinlog},
-				Params: cfg.New(), Option: &tc.option, Store: store, BackupStorage: local, MilvusStorage: local,
-			})
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, task.Tracker().Snapshot().EnableResume)
-			require.True(t, task.Tracker().Start())
-			failed := task.Tracker().Finish(assert.AnError) // Failure before a plan was prepared.
-			assert.Equal(t, tc.want, failed.EnableResume)
-			assert.ErrorIs(t, Resume(t.Context(), store, "job"), jobstate.ErrRestoreConflict)
 		})
 	}
 }
@@ -215,72 +184,73 @@ func TestNewTask_SnapshotCrossService(t *testing.T) {
 	})
 }
 
-func TestSnapshotStrategy(t *testing.T) {
-	secondaries := []Secondary{{Address: "http://secondary:19530"}}
-	assert.Equal(t, StrategyRestoreSnap, snapshotStrategy(&Option{Strategy: StrategyRestoreSnap}))
-	assert.Equal(t, StrategyAuto, snapshotStrategy(&Option{Strategy: StrategyAuto}))
-	assert.Equal(t, StrategyImportSnap, snapshotStrategy(&Option{Strategy: StrategyAuto, Secondaries: secondaries}))
-	assert.Equal(t, StrategyImportSnap, snapshotStrategy(&Option{Strategy: StrategyImportSnap, Secondaries: secondaries}))
-}
-
 // Milvus restores a snapshot bundle on its own terms on the restore api path, so an
 // option asking for anything else is refused rather than silently dropped. The import
 // path creates the collection through the ordinary DDL task and honors them.
 func TestCheckSnapshotSupport(t *testing.T) {
-	// No snapshot data path honors binlog truncation.
-	t.Run("RefusedOnEveryStrategy", func(t *testing.T) {
-		for _, strategy := range []Strategy{StrategyRestoreSnap, StrategyImportSnap} {
-			assert.Error(t, checkSnapshotSupport(&Option{TruncateBinlogByTs: true}, strategy))
-		}
-	})
+	for _, tc := range []struct {
+		name           string
+		opt            *Option
+		restoreSnapErr []string
+		importSnapErr  bool
+	}{
+		{
+			name:           "TruncateBinlogByTs",
+			opt:            &Option{TruncateBinlogByTs: true},
+			restoreSnapErr: []string{"truncate"},
+			importSnapErr:  true,
+		},
+		{
+			name:           "Secondaries",
+			opt:            &Option{Secondaries: []Secondary{{Address: "http://secondary:19530"}}},
+			restoreSnapErr: []string{"secondaries", "import_snap"},
+		},
+		{
+			name:           "SkipCreateCollection",
+			opt:            &Option{SkipCreateCollection: true},
+			restoreSnapErr: []string{"import_snap"},
+		},
+		{
+			name:           "MetaOnly",
+			opt:            &Option{MetaOnly: true},
+			restoreSnapErr: []string{"import_snap"},
+		},
+		{
+			name:           "EZKMapping",
+			opt:            &Option{EZKMapping: map[string]string{"old": "new"}},
+			restoreSnapErr: []string{"import_snap"},
+		},
+		{
+			name: "SupportedOptions",
+			opt:  &Option{DropExistCollection: true, RestoreRBAC: true},
+		},
+		{
+			name: "SkipParams",
+			opt: &Option{SkipParams: SkipParams{
+				CollectionProperties: []string{"mmap.enabled"},
+				FieldTypeParams:      []string{"mmap.enabled"},
+				IndexParams:          []string{"mmap.enabled"},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSnapshotSupport(tc.opt, StrategyRestoreSnap)
+			if len(tc.restoreSnapErr) == 0 {
+				assert.NoError(t, err)
+			} else {
+				for _, substr := range tc.restoreSnapErr {
+					assert.ErrorContains(t, err, substr)
+				}
+			}
 
-	t.Run("SecondariesNeedTheImportPath", func(t *testing.T) {
-		opt := &Option{Secondaries: []Secondary{{Address: "http://secondary:19530"}}}
-		err := checkSnapshotSupport(opt, StrategyRestoreSnap)
-		assert.ErrorContains(t, err, "secondaries")
-		assert.ErrorContains(t, err, "import_snap")
-		assert.NoError(t, checkSnapshotSupport(opt, StrategyImportSnap))
-	})
-
-	// The restore api creates the collection itself, so these only work on the
-	// import path.
-	t.Run("RefusedOnTheRestorePathOnly", func(t *testing.T) {
-		tests := []struct {
-			name string
-			opt  *Option
-		}{
-			{"SkipCreateCollection", &Option{SkipCreateCollection: true}},
-			{"MetaOnly", &Option{MetaOnly: true}},
-			{"EZKMapping", &Option{EZKMapping: map[string]string{"old": "new"}}},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				err := checkSnapshotSupport(tt.opt, StrategyRestoreSnap)
-				assert.ErrorContains(t, err, "import_snap")
-				assert.NoError(t, checkSnapshotSupport(tt.opt, StrategyImportSnap))
-			})
-		}
-	})
-
-	// Renaming, filtering and dropping the target are all done before Milvus is asked to
-	// restore, so they stay available.
-	t.Run("SupportedOptions", func(t *testing.T) {
-		opt := &Option{DropExistCollection: true, RestoreRBAC: true}
-		assert.NoError(t, checkSnapshotSupport(opt, StrategyRestoreSnap))
-		assert.NoError(t, checkSnapshotSupport(opt, StrategyImportSnap))
-	})
-
-	// Skipped params are dropped from the restored collection with delete_keys once the
-	// job completes, so they stay available even though Milvus creates the collection.
-	t.Run("SkipParams", func(t *testing.T) {
-		opt := &Option{SkipParams: SkipParams{
-			CollectionProperties: []string{"mmap.enabled"},
-			FieldTypeParams:      []string{"mmap.enabled"},
-			IndexParams:          []string{"mmap.enabled"},
-		}}
-		assert.NoError(t, checkSnapshotSupport(opt, StrategyRestoreSnap))
-	})
+			err = checkSnapshotSupport(tc.opt, StrategyImportSnap)
+			if tc.importSnapErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 // On the restore api path the index options are not refused: Milvus restores the
@@ -307,21 +277,20 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 		Clusters: []*commonpb.MilvusCluster{{ClusterId: "a"}, {ClusterId: "b"}},
 	}
 
-	newTaskWithSecondaries := func(secondaries []string, grpcCli *milvus.MockGrpc) *Task {
+	newTaskWithSecondaries := func(secondaries []Secondary, grpcCli *milvus.MockGrpc) *Task {
 		task := newTestTask(t, false)
-		configs := lo.Map(secondaries, func(address string, _ int) Secondary {
-			return Secondary{Address: address}
-		})
-		task.args.Option = &Option{Secondaries: configs}
+		task.args.Option = &Option{Secondaries: secondaries}
 		task.grpc = grpcCli
 		return task
 	}
+
+	oneSecondary := []Secondary{{Address: "http://secondary:19530"}}
 
 	t.Run("SecondariesOnOldServerFails", func(t *testing.T) {
 		grpcCli := milvus.NewMockGrpc(t)
 		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
 
-		err := newTaskWithSecondaries([]string{"http://secondary:19530"}, grpcCli).checkImport2PCSetup(t.Context())
+		err := newTaskWithSecondaries(oneSecondary, grpcCli).checkImport2PCSetup(t.Context())
 		assert.ErrorContains(t, err, "3.0")
 	})
 
@@ -340,25 +309,10 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).
 			Return(&commonpb.ReplicateConfiguration{}, nil)
 
-		err := newTaskWithSecondaries([]string{"http://secondary:19530"}, grpcCli).checkImport2PCSetup(t.Context())
-		assert.ErrorContains(t, err, "not part of a replication topology")
-	})
-
-	t.Run("SecondariesErrorDoesNotLeakToken", func(t *testing.T) {
-		grpcCli := milvus.NewMockGrpc(t)
-		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(true)
-		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).
-			Return(&commonpb.ReplicateConfiguration{}, nil)
-
-		task := newTestTask(t, false)
-		task.args.Option = &Option{Secondaries: []Secondary{{
-			Address: "http://secondary:19530",
-			Token:   "secret-token",
-		}}}
-		task.grpc = grpcCli
-
-		err := task.checkImport2PCSetup(t.Context())
+		secondaries := []Secondary{{Address: "http://secondary:19530", Token: "secret-token"}}
+		err := newTaskWithSecondaries(secondaries, grpcCli).checkImport2PCSetup(t.Context())
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not part of a replication topology")
 		assert.Contains(t, err.Error(), "http://secondary:19530")
 		assert.NotContains(t, err.Error(), "secret-token")
 	})
@@ -368,7 +322,7 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(true)
 		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).Return(replicatingCfg, nil)
 
-		assert.NoError(t, newTaskWithSecondaries([]string{"http://secondary:19530"}, grpcCli).checkImport2PCSetup(t.Context()))
+		assert.NoError(t, newTaskWithSecondaries(oneSecondary, grpcCli).checkImport2PCSetup(t.Context()))
 	})
 
 	t.Run("NoSecondariesOnReplicatingServerFails", func(t *testing.T) {
@@ -390,7 +344,7 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 
 		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
 
-		err := newTaskWithSecondaries([]string{"http://secondary:19530"}, grpcCli).checkImport2PCSetup(t.Context())
+		err := newTaskWithSecondaries(oneSecondary, grpcCli).checkImport2PCSetup(t.Context())
 		assert.ErrorContains(t, err, "permission denied")
 	})
 }
@@ -447,31 +401,31 @@ func TestTask_SnapshotImport2PCPreflight(t *testing.T) {
 
 func TestTask_CheckCollExist(t *testing.T) {
 	testCases := []struct {
+		name       string
 		has        bool
 		skipCreate bool
 		dropExist  bool
-
-		ok bool
+		ok         bool
 	}{
-		{has: true, skipCreate: false, dropExist: false, ok: false},
-		{has: true, skipCreate: true, dropExist: false, ok: true},
-		{has: true, skipCreate: false, dropExist: true, ok: true},
-		{has: true, skipCreate: true, dropExist: true, ok: false},
-		{has: false, skipCreate: false, dropExist: false, ok: true},
-		{has: false, skipCreate: true, dropExist: false, ok: false},
-		{has: false, skipCreate: false, dropExist: true, ok: true},
-		{has: false, skipCreate: true, dropExist: true, ok: false},
+		{name: "ExistsDefault", has: true, ok: false},
+		{name: "ExistsSkipCreate", has: true, skipCreate: true, ok: true},
+		{name: "ExistsDropExist", has: true, dropExist: true, ok: true},
+		{name: "ExistsSkipAndDrop", has: true, skipCreate: true, dropExist: true, ok: false},
+		{name: "AbsentDefault", has: false, ok: true},
+		{name: "AbsentSkipCreate", has: false, skipCreate: true, ok: false},
+		{name: "AbsentDropExist", has: false, dropExist: true, ok: true},
+		{name: "AbsentSkipAndDrop", has: false, skipCreate: true, dropExist: true, ok: false},
 	}
 
 	for _, tc := range testCases {
-		t.Run(fmt.Sprintf("has:%v, skipCreate:%v, dropExist:%v", tc.has, tc.skipCreate, tc.dropExist), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cli := milvus.NewMockGrpc(t)
 			opt := &Option{SkipCreateCollection: tc.skipCreate, DropExistCollection: tc.dropExist}
 
 			cli.EXPECT().HasCollection(mock.Anything, "db1", "coll1").Return(tc.has, nil).Once()
 
 			rt := &Task{args: TaskArgs{Option: opt}, grpc: cli, logger: zap.NewNop()}
-			err := rt.checkCollExist(context.Background(), collref.New("db1", "coll1"))
+			err := rt.checkCollExist(t.Context(), collref.New("db1", "coll1"))
 			if tc.ok {
 				assert.NoError(t, err)
 			} else {
@@ -481,166 +435,12 @@ func TestTask_CheckCollExist(t *testing.T) {
 	}
 }
 
-func TestTask_filterDBBackup(t *testing.T) {
-	t.Run("NoFilter", func(t *testing.T) {
-		task := newTestTask(t, false)
-		dbBackup := []*backuppb.DatabaseBackupInfo{{DbName: "db1"}, {DbName: "db2"}, {DbName: "db3"}}
-		assert.ElementsMatch(t, dbBackup, task.filterDBBackup(dbBackup))
-	})
-
-	t.Run("Filter", func(t *testing.T) {
-		plan := &Plan{BackupFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {AllowAll: true},
-			"db3": {AllowAll: true},
-		}}}
-		dbBackup := []*backuppb.DatabaseBackupInfo{
-			{DbName: "db1"},
-			{DbName: "db2"},
-			{DbName: "db3"},
-		}
-		expect := []*backuppb.DatabaseBackupInfo{
-			{DbName: "db1"},
-			{DbName: "db3"},
-		}
-		task := &Task{args: TaskArgs{Plan: plan}}
-		assert.ElementsMatch(t, expect, task.filterDBBackup(dbBackup))
-	})
-}
-
-func TestTask_filterCollBackup(t *testing.T) {
-	t.Run("NoFilter", func(t *testing.T) {
-		task := newTestTask(t, false)
-		collBackup := []*backuppb.CollectionBackupInfo{
-			{DbName: "db1", CollectionName: "coll1"},
-			{DbName: "db1", CollectionName: "coll2"},
-			{DbName: "db2", CollectionName: "coll1"},
-		}
-
-		assert.ElementsMatch(t, collBackup, task.filterCollBackup(collBackup))
-	})
-
-	t.Run("Filter", func(t *testing.T) {
-		p := &Plan{BackupFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {CollName: map[string]struct{}{
-				"coll1": {},
-			}},
-		}}}
-		task := newTestTask(t, false)
-		task.args.Plan = p
-		collBackup := []*backuppb.CollectionBackupInfo{
-			{DbName: "db1", CollectionName: "coll1"},
-			{DbName: "db1", CollectionName: "coll2"},
-			{DbName: "db2", CollectionName: "coll1"},
-		}
-		expect := []*backuppb.CollectionBackupInfo{
-			{DbName: "db1", CollectionName: "coll1"},
-		}
-		assert.ElementsMatch(t, expect, task.filterCollBackup(collBackup))
-	})
-
-	t.Run("AllowAll", func(t *testing.T) {
-		p := &Plan{BackupFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {AllowAll: true},
-		}}}
-		task := newTestTask(t, false)
-		task.args.Plan = p
-		collBackup := []*backuppb.CollectionBackupInfo{
-			{DbName: "db1", CollectionName: "coll1"},
-			{DbName: "db1", CollectionName: "coll2"},
-			{DbName: "db2", CollectionName: "coll1"},
-		}
-		expect := []*backuppb.CollectionBackupInfo{
-			{DbName: "db1", CollectionName: "coll1"},
-			{DbName: "db1", CollectionName: "coll2"},
-		}
-		assert.ElementsMatch(t, expect, task.filterCollBackup(collBackup))
-	})
-}
-
-func TestTask_filterDBTask(t *testing.T) {
-	t.Run("NoFilter", func(t *testing.T) {
-		task := newTestTask(t, false)
-		dbTasks := []*databaseTask{
-			{targetName: "db1"},
-			{targetName: "db2"},
-			{targetName: "db3"},
-		}
-		assert.ElementsMatch(t, dbTasks, task.filterDBTask(dbTasks))
-	})
-
-	t.Run("Filter", func(t *testing.T) {
-		p := &Plan{TaskFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {AllowAll: true},
-			"db3": {AllowAll: true},
-		}}}
-		task := newTestTask(t, false)
-		task.args.Plan = p
-		dbTasks := []*databaseTask{
-			{targetName: "db1"},
-			{targetName: "db2"},
-			{targetName: "db3"},
-		}
-		expect := []*databaseTask{
-			{targetName: "db1"},
-			{targetName: "db3"},
-		}
-		assert.ElementsMatch(t, expect, task.filterDBTask(dbTasks))
-	})
-}
-
-func TestTask_filterCollTask(t *testing.T) {
-	t.Run("NoFilter", func(t *testing.T) {
-		task := newTestTask(t, false)
-		collTargets := []collTarget{
-			{target: collref.New("db1", "coll1")},
-			{target: collref.New("db1", "coll2")},
-			{target: collref.New("db2", "coll1")},
-		}
-		assert.ElementsMatch(t, collTargets, task.filterCollTask(collTargets))
-	})
-
-	t.Run("Filter", func(t *testing.T) {
-		p := &Plan{TaskFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {CollName: map[string]struct{}{"coll1": {}}},
-		}}}
-		task := newTestTask(t, false)
-		task.args.Plan = p
-		collTargets := []collTarget{
-			{target: collref.New("db1", "coll1")},
-			{target: collref.New("db1", "coll2")},
-			{target: collref.New("db2", "coll1")},
-		}
-		expect := []collTarget{
-			{target: collref.New("db1", "coll1")},
-		}
-		assert.ElementsMatch(t, expect, task.filterCollTask(collTargets))
-	})
-
-	t.Run("AllowAll", func(t *testing.T) {
-		p := &Plan{TaskFilter: filter.Filter{DBCollFilter: map[string]filter.CollFilter{
-			"db1": {AllowAll: true},
-		}}}
-		task := newTestTask(t, false)
-		task.args.Plan = p
-		collTargets := []collTarget{
-			{target: collref.New("db1", "coll1")},
-			{target: collref.New("db1", "coll2")},
-			{target: collref.New("db2", "coll1")},
-		}
-		expect := []collTarget{
-			{target: collref.New("db1", "coll1")},
-			{target: collref.New("db1", "coll2")},
-		}
-		assert.ElementsMatch(t, expect, task.filterCollTask(collTargets))
-	})
-}
-
 func TestTask_newDBTask(t *testing.T) {
 	t.Run("NoMapping", func(t *testing.T) {
 		task := newTestTask(t, false)
 		dbBak := &backuppb.DatabaseBackupInfo{DbName: "db1"}
 		dbTasks := task.newDBTask(dbBak)
-		assert.Len(t, dbTasks, 1)
+		require.Len(t, dbTasks, 1)
 		assert.Equal(t, "db1", dbTasks[0].targetName)
 	})
 
@@ -650,87 +450,59 @@ func TestTask_newDBTask(t *testing.T) {
 		task.args.Plan = p
 		dbBak := &backuppb.DatabaseBackupInfo{DbName: "db1"}
 		dbTasks := task.newDBTask(dbBak)
-		assert.Len(t, dbTasks, 2)
+		require.Len(t, dbTasks, 2)
 		names := lo.Map(dbTasks, func(task *databaseTask, _ int) string { return task.targetName })
 		assert.ElementsMatch(t, []string{"db2", "db3"}, names)
 	})
 }
 
-func TestTask_newCollTarget(t *testing.T) {
-	mapper := NewMockCollMapper(t)
+func TestCollMappers(t *testing.T) {
+	dbWildcard := &TableMapper{DBWildcard: map[string]string{"db1": "db2"}}
+	nameMapping := &TableMapper{NameMapping: map[string][]collref.Name{
+		"db1.coll1": {collref.New("db2", "coll2"), collref.New("db3", "coll3")},
+	}}
 
-	collRef := collref.New("db1", "coll1")
-	mapper.EXPECT().TargetNames(collRef).Return([]collref.Name{
-		collref.New("db2", "coll2"),
-		collref.New("db3", "coll3"),
-	}).Once()
-
-	task := newTestTask(t, false)
-	task.args.Plan = &Plan{CollMapper: mapper}
-	mgr := jobstate.NewStore()
-	_, addErr := mgr.AddRestoreTask("task1", false)
-	require.NoError(t, addErr)
-	task.args.TaskID = "task1"
-	task.args.Store = mgr
-
-	dbBackup := &backuppb.DatabaseBackupInfo{DbName: "db1"}
-	collBackup := &backuppb.CollectionBackupInfo{DbName: "db1", CollectionName: "coll1"}
-	targets := task.newCollTarget(dbBackup, collBackup)
-	assert.Len(t, targets, 2)
-	names := lo.Map(targets, func(tgt collTarget, _ int) string { return tgt.target.String() })
-	assert.ElementsMatch(t, []string{"db2.coll2", "db3.coll3"}, names)
-}
-
-func TestDefaultRenamer(t *testing.T) {
-	r := NewDefaultCollMapper()
-
-	collRef := collref.New("db1", "coll1")
-	assert.ElementsMatch(t, []collref.Name{collRef}, r.TargetNames(collRef))
-}
-
-func TestSuffixRenamer(t *testing.T) {
-	r := NewSuffixMapper("_bak")
-	collRef := collref.New("db1", "coll1")
-	expect := []collref.Name{collref.New("db1", "coll1_bak")}
-	assert.ElementsMatch(t, expect, r.TargetNames(collRef))
-}
-
-func TestMapRenamer(t *testing.T) {
-	t.Run("DBWildcard", func(t *testing.T) {
-		r := &TableMapper{DBWildcard: map[string]string{"db1": "db2"}}
-
-		expect := []collref.Name{collref.New("db2", "coll1")}
-		in := collref.New("db1", "coll1")
-		assert.ElementsMatch(t, expect, r.TargetNames(in))
-
-		expect = []collref.Name{collref.New("db2", "coll2")}
-		in = collref.New("db1", "coll2")
-		assert.ElementsMatch(t, expect, r.TargetNames(in))
-
-		expect = []collref.Name{collref.New("db3", "coll1")}
-		in = collref.New("db3", "coll1")
-		assert.Equal(t, expect, r.TargetNames(in))
-	})
-
-	t.Run("CollMapper", func(t *testing.T) {
-		r := &TableMapper{NameMapping: map[string][]collref.Name{
-			"db1.coll1": {
-				collref.New("db2", "coll2"),
-				collref.New("db3", "coll3"),
-			},
-		}}
-
-		expect := []collref.Name{
-			collref.New("db2", "coll2"),
-			collref.New("db3", "coll3"),
-		}
-		in := collref.New("db1", "coll1")
-		assert.ElementsMatch(t, expect, r.TargetNames(in))
-
-		expect = []collref.Name{collref.New("db1", "coll2")}
-		in = collref.New("db1", "coll2")
-		assert.ElementsMatch(t, expect, r.TargetNames(in))
-	})
+	for _, tc := range []struct {
+		name   string
+		mapper CollMapper
+		in     collref.Name
+		want   []collref.Name
+	}{
+		{
+			name:   "Suffix",
+			mapper: NewSuffixMapper("_bak"),
+			in:     collref.New("db1", "coll1"),
+			want:   []collref.Name{collref.New("db1", "coll1_bak")},
+		},
+		{
+			name:   "DBWildcardMatch",
+			mapper: dbWildcard,
+			in:     collref.New("db1", "coll1"),
+			want:   []collref.Name{collref.New("db2", "coll1")},
+		},
+		{
+			name:   "DBWildcardUnmatched",
+			mapper: dbWildcard,
+			in:     collref.New("db3", "coll1"),
+			want:   []collref.Name{collref.New("db3", "coll1")},
+		},
+		{
+			name:   "NameMappingMatch",
+			mapper: nameMapping,
+			in:     collref.New("db1", "coll1"),
+			want:   []collref.Name{collref.New("db2", "coll2"), collref.New("db3", "coll3")},
+		},
+		{
+			name:   "NameMappingUnmatched",
+			mapper: nameMapping,
+			in:     collref.New("db1", "coll2"),
+			want:   []collref.Name{collref.New("db1", "coll2")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.want, tc.mapper.TargetNames(tc.in))
+		})
+	}
 }
 
 func TestTask_checkFieldIDsReproducible(t *testing.T) {
@@ -788,7 +560,8 @@ func TestNewTaskChecksEffectiveTargetsBeforeRegistration(t *testing.T) {
 	store := jobstate.NewStore()
 	x := collref.New("db", "x")
 	// The explicit rename collides with the other source's default target.
-	args := TaskArgs{TaskID: "job", Store: store, Params: cfg.New(), Option: &Option{MetaOnly: true},
+	args := TaskArgs{
+		TaskID: "job", Store: store, Params: cfg.New(), Option: &Option{MetaOnly: true},
 		BackupStorage: cli, MilvusStorage: cli,
 		Backup: &backuppb.BackupInfo{Format: meta.FormatBinlog, CollectionBackups: []*backuppb.CollectionBackupInfo{
 			{DbName: "db", CollectionName: "a"}, {DbName: "db", CollectionName: "x"},

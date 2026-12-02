@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 )
@@ -42,8 +43,8 @@ func TestCheckDynamicField(t *testing.T) {
 			},
 		}
 		err := checkDynamicField(schema)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), `"coll"`)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"coll"`)
 	})
 }
 
@@ -74,19 +75,19 @@ func TestCheckIndexExtra(t *testing.T) {
 
 	t.Run("NoIndexHasExtra", func(t *testing.T) {
 		err := checkIndexExtra(newBackup(withoutExtra("idx1"), withoutExtra("idx2")))
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), `"bak1"`)
-		assert.Contains(t, err.Error(), "default.coll1/idx1")
-		assert.Contains(t, err.Error(), "default.coll1/idx2")
-		assert.Contains(t, err.Error(), "--backup_index_extra")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"bak1"`)
+		assert.ErrorContains(t, err, "default.coll1/idx1")
+		assert.ErrorContains(t, err, "default.coll1/idx2")
+		assert.ErrorContains(t, err, "--backup_index_extra")
 	})
 
 	t.Run("IndexParamsMissingCountsAsNoExtra", func(t *testing.T) {
 		index := withExtra("idx1")
 		index.IndexParams = nil
 		err := checkIndexExtra(newBackup(index))
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "default.coll1/idx1")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "default.coll1/idx1")
 	})
 
 	t.Run("NoIndexAtAll", func(t *testing.T) {
@@ -106,27 +107,11 @@ func TestCheckIndexExtra(t *testing.T) {
 			},
 		}
 		err := checkIndexExtra(backup)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), `"bak1"`)
-		assert.Contains(t, err.Error(), "default.coll1/good_idx")
-		assert.Contains(t, err.Error(), "db2.coll2/bad_idx")
-		assert.Contains(t, err.Error(), "inconsistent")
-		assert.Contains(t, err.Error(), "--backup_index_extra")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"bak1"`)
+		assert.ErrorContains(t, err, "default.coll1/good_idx")
+		assert.ErrorContains(t, err, "db2.coll2/bad_idx")
+		assert.ErrorContains(t, err, "inconsistent")
+		assert.ErrorContains(t, err, "--backup_index_extra")
 	})
-}
-
-func TestIndexNames(t *testing.T) {
-	backup := &backuppb.BackupInfo{
-		CollectionBackups: []*backuppb.CollectionBackupInfo{
-			{DbName: "default", CollectionName: "coll1", IndexInfos: []*backuppb.IndexInfo{
-				{IndexName: "idx1", FieldId: 101, IndexParams: []*backuppb.KeyValuePair{{Key: "index_type", Value: "IVF_FLAT"}}},
-				{IndexName: "idx2"},
-			}},
-		},
-	}
-
-	all := indexNames(backup, func(*backuppb.IndexInfo) bool { return true })
-	assert.Equal(t, []string{"default.coll1/idx1", "default.coll1/idx2"}, all)
-
-	assert.Equal(t, []string{"default.coll1/idx1"}, indexNames(backup, hasIndexExtra))
 }

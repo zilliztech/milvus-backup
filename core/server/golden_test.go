@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,53 +104,53 @@ func newGoldenRestoreStatus() jobstate.RestoreStatus {
 
 func TestGoldenV1(t *testing.T) {
 	t.Run("CreateSyncSuccess", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateAsyncSuccess", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1","async":true}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateParamError", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"bad/name"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateJobFail", func(t *testing.T) {
 		stub := &stubCreateFactory{newErr: assert.AnError}
-		s := newListTestServer(t, withCreateBackup(stub))
+		s := newTestServer(t, withCreateBackup(stub))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("RestoreSuccess", func(t *testing.T) {
 		stub := &stubRestoreFactory{job: &stubRestoreJob{status: newGoldenRestoreStatus()}}
-		s := newListTestServer(t, withRestoreBackup(stub))
+		s := newTestServer(t, withRestoreBackup(stub))
 		body := call(t, s, http.MethodPost, "/api/v1/restore", `{"requestId":"rid-1","backup_name":"backup1"}`, "")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("RestoreAsyncSuccess", func(t *testing.T) {
 		stub := &stubRestoreFactory{job: &stubRestoreJob{}}
-		s := newListTestServer(t, withRestoreBackup(stub), withGetRestore(&stubGetRestore{status: newGoldenRestoreStatus()}, nil))
+		s := newTestServer(t, withRestoreBackup(stub), withGetRestore(&stubGetRestore{status: newGoldenRestoreStatus()}, nil))
 		body := call(t, s, http.MethodPost, "/api/v1/restore", `{"requestId":"rid-1","backup_name":"backup1","async":true}`, "")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("RestoreParamError", func(t *testing.T) {
-		s := newListTestServer(t, withRestoreBackup(&stubRestoreFactory{}))
+		s := newTestServer(t, withRestoreBackup(&stubRestoreFactory{}))
 		body := call(t, s, http.MethodPost, "/api/v1/restore", `{"requestId":"rid-1"}`, "")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("RestoreSecondarySuccess", func(t *testing.T) {
 		stub := &stubRestoreSecondaryFactory{job: &stubRestoreJob{status: newGoldenRestoreStatus()}}
-		s := newListTestServer(t, withRestoreSecondary(stub))
+		s := newTestServer(t, withRestoreSecondary(stub))
 		body := call(t, s, http.MethodPost, "/api/v1/restore_secondary",
 			`{"requestId":"rid-1","backup_name":"backup1","sourceClusterID":"src","targetClusterID":"dst"}`, "")
 		assertGolden(t, t.Name(), body)
@@ -179,14 +180,14 @@ func TestGoldenV1(t *testing.T) {
 			},
 			size: 42,
 		}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{status: task}, nil))
+		s := newTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{status: task}, nil))
 
 		body := call(t, s, http.MethodGet, "/api/v1/get_backup?backup_name=backup1", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("GetBackupParamError", func(t *testing.T) {
-		s := newListTestServer(t, noBackupTask())
+		s := newTestServer(t, noBackupTask())
 		body := call(t, s, http.MethodGet, "/api/v1/get_backup", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
@@ -196,7 +197,7 @@ func TestGoldenV1(t *testing.T) {
 			{ID: "a", Name: "backup1", Size: 100, MilvusVersion: "2.4.0"},
 			{ID: "b", Name: "backup2", Size: 200, MilvusVersion: "2.5.0"},
 		}}
-		s := newListTestServer(t, withListBackups(stub, nil))
+		s := newTestServer(t, withListBackups(stub, nil))
 
 		body := call(t, s, http.MethodGet, "/api/v1/list", "", "rid-1")
 		assertGolden(t, t.Name(), body)
@@ -204,25 +205,25 @@ func TestGoldenV1(t *testing.T) {
 
 	t.Run("DeleteSuccess", func(t *testing.T) {
 		status := jobstate.DeleteStatus{ID: "rid-1", Name: "backup1", State: jobstate.DeleteStateSuccess}
-		s := newListTestServer(t, withDeleteJob(nil, status))
+		s := newTestServer(t, withDeleteJob(nil, status))
 		body := call(t, s, http.MethodDelete, "/api/v1/delete?backup_name=backup1", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("DeleteParamError", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(nil, jobstate.DeleteStatus{}))
+		s := newTestServer(t, withDeleteJob(errors.New("must not be built"), jobstate.DeleteStatus{}))
 		body := call(t, s, http.MethodDelete, "/api/v1/delete", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("GetRestoreSuccess", func(t *testing.T) {
-		s := newListTestServer(t, withGetRestore(&stubGetRestore{status: newGoldenRestoreStatus()}, nil))
+		s := newTestServer(t, withGetRestore(&stubGetRestore{status: newGoldenRestoreStatus()}, nil))
 		body := call(t, s, http.MethodGet, "/api/v1/get_restore?id=task-1", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("GetRestoreEmptyID", func(t *testing.T) {
-		s := newListTestServer(t, withGetRestore(&stubGetRestore{}, nil))
+		s := newTestServer(t, withGetRestore(&stubGetRestore{}, nil))
 		body := call(t, s, http.MethodGet, "/api/v1/get_restore?id=", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})

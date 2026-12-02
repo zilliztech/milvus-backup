@@ -1,7 +1,6 @@
 package restore
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -63,42 +62,8 @@ func TestSnapshotPartitionMapping(t *testing.T) {
 	})
 }
 
-// snapshotImportEndpoint is a scripted Restful endpoint for the snapshot import
-// tests: it captures the create request and answers the state poll from a
-// sequence, repeating the last entry.
-type snapshotImportEndpoint struct {
-	states []string
-	calls  int
-
-	gotBulkInsert milvus.BulkInsertV2Input
-}
-
-func (e *snapshotImportEndpoint) BulkInsert(_ context.Context, in milvus.BulkInsertV2Input) (string, error) {
-	e.gotBulkInsert = in
-	return "job1", nil
-}
-
-func (e *snapshotImportEndpoint) GetBulkInsertState(context.Context, string, string) (*milvus.GetProcessResp, error) {
-	i := min(e.calls, len(e.states)-1)
-	e.calls++
-
-	resp := &milvus.GetProcessResp{}
-	resp.Data.State = e.states[i]
-	if e.states[i] == string(milvus.ImportStateFailed) {
-		resp.Data.Reason = "source bucket not readable"
-	}
-	return resp, nil
-}
-
-func (e *snapshotImportEndpoint) GetSegmentInfo(context.Context, string, int64, int64) (*milvus.SegmentInfo, error) {
-	return nil, nil
-}
-
-func (e *snapshotImportEndpoint) CommitImport(context.Context, string, string) error { return nil }
-
-func (e *snapshotImportEndpoint) AbortImport(context.Context, string, string) error { return nil }
-
 func newSnapshotImporter(t *testing.T, endpoint milvus.Restful) *snapshotImporter {
+	t.Helper()
 	target := collref.New("db", "coll")
 	restoreTracker, addErr := jobstate.NewStore().AddRestoreTask("task1", false)
 	require.NoError(t, addErr)
@@ -119,35 +84,18 @@ func newSnapshotImporter(t *testing.T, endpoint milvus.Restful) *snapshotImporte
 	}
 }
 
-func newSnapshotImportTask(t *testing.T, endpoint milvus.Restful) *snapshotImportTask {
-	return &snapshotImportTask{importer: newSnapshotImporter(t, endpoint)}
-}
-
-func TestCompletedSnapshotImportKeepsEndTime(t *testing.T) {
-	tracker, err := jobstate.NewStore().AddRestoreTask("restore", true)
-	require.NoError(t, err)
-	target := collref.New("db", "coll")
-	job := tracker.NewCollTracker(target, 1).NewJob(1)
-	job.Bind("job1")
-	job.SetCompleted()
-	before := tracker.Snapshot().Colls[target].Jobs[0]
-	task := snapshotImportTask{importer: &snapshotImporter{job: job}}
-	require.NoError(t, task.Execute(t.Context()))
-	assert.Equal(t, before, tracker.Snapshot().Colls[target].Jobs[0])
-}
-
 func TestSnapshotImportTaskExecute(t *testing.T) {
 	// One job carries the whole bundle: the create request is the snapshot
 	// contract — the metadata URI as the single file, source_type=snapshot, the
 	// source's spec and the partition mapping — with the binlog-only knobs unset.
 	t.Run("SubmitsTheSnapshotContract", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			endpoint := &snapshotImportEndpoint{states: []string{
+			h := newTwoPCHarness()
+			endpoint := h.cluster("primary",
 				string(milvus.ImportStateImporting),
-				string(milvus.ImportStateCompleted),
-			}}
+				string(milvus.ImportStateCompleted))
 
-			task := newSnapshotImportTask(t, endpoint)
+			task := &snapshotImportTask{importer: newSnapshotImporter(t, endpoint)}
 			require.NoError(t, task.Execute(t.Context()))
 
 			in := endpoint.gotBulkInsert
@@ -168,12 +116,63 @@ func TestSnapshotImportTaskExecute(t *testing.T) {
 
 	// A failed job settles the task's half with its reason.
 	t.Run("FailedJobSettlesTheHalf", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			endpoint := &snapshotImportEndpoint{states: []string{string(milvus.ImportStateFailed)}}
+		h := newTwoPCHarness()
+		endpoint := h.cluster("primary", string(milvus.ImportStateFailed))
+		endpoint.reason = "source bucket not readable"
 
-			task := newSnapshotImportTask(t, endpoint)
-			err := task.Execute(t.Context())
-			assert.ErrorContains(t, err, "source bucket not readable")
+		task := &snapshotImportTask{importer: newSnapshotImporter(t, endpoint)}
+		err := task.Execute(t.Context())
+		assert.ErrorContains(t, err, "source bucket not readable")
+	})
+
+	t.Run("CommitsPrimaryAfterSecondaryMirrorIsReady", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTwoPCHarness()
+			local := h.cluster("local",
+				string(milvus.ImportStateImporting),
+				string(milvus.ImportStateUncommitted),
+				string(milvus.ImportStateCompleted))
+			secondary := h.cluster("secondary",
+				string(milvus.ImportStateUncommitted),
+				string(milvus.ImportStateCommitting),
+				string(milvus.ImportStateCompleted))
+			local.recordStates = true
+			secondary.recordStates = true
+
+			task := &snapshotImport2PCTask{
+				importer:    newSnapshotImporter(t, local),
+				secondaries: []importSecondary{{addr: secondary.name, cli: secondary}},
+			}
+			require.NoError(t, task.Execute(t.Context()))
+
+			in := local.gotBulkInsert
+			assert.Equal(t, "db", in.DB)
+			assert.Equal(t, "coll", in.CollectionName)
+			assert.Equal(t, [][]string{{"s3://backup-bucket/backup/mybackup/bundle/snapshots/1/metadata/2.json"}}, in.Paths)
+			assert.Equal(t, milvus.SourceTypeSnapshot, in.SourceType)
+			assert.Equal(t, `{"extfs":{"access_key_id":"ak"}}`, in.ExternalSpec)
+			assert.JSONEq(t, `{"_default":"_default"}`, in.PartitionMapping)
+			assert.Equal(t, "key", in.EZK)
+			assert.True(t, in.ManualCommit)
+			assert.Empty(t, in.PartitionName)
+			assert.Zero(t, in.BackupTS)
+			assert.False(t, in.IsL0)
+			assert.Zero(t, in.StorageVersion)
+
+			assert.Equal(t, []string{
+				"local:create",
+				"local:state:Importing",
+				"local:state:Uncommitted",
+				"secondary:state:Uncommitted",
+				"local:commit",
+				"secondary:state:Committing",
+				"secondary:state:Completed",
+				"local:state:Completed",
+			}, h.events)
+			assert.Zero(t, local.count("abort"))
+			assert.Zero(t, secondary.count("create"))
+			assert.Zero(t, secondary.count("commit"))
+			assert.Zero(t, secondary.count("abort"))
 		})
 	})
 }

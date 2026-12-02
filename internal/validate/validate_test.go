@@ -8,42 +8,44 @@ import (
 
 func TestHasSpecialChar(t *testing.T) {
 	tests := []struct {
-		name string
-		want bool
+		name  string
+		input string
+		want  bool
 	}{
-		{"", false},
-		{"_", false},
-		{"a", false},
-		{"1", false},
-		{"a1", false},
-		{"a_1", false},
-		{"_a1", false},
-		{"a-1", true},
-		{"a 1", true},
+		{"Empty", "", false},
+		{"Underscore", "_", false},
+		{"Letter", "a", false},
+		{"Digit", "1", false},
+		{"Alphanumeric", "a1", false},
+		{"UnderscoreInMiddle", "a_1", false},
+		{"LeadingUnderscore", "_a1", false},
+		{"Hyphen", "a-1", true},
+		{"Space", "a 1", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, HasSpecialChar(tt.name))
+			assert.Equal(t, tt.want, HasSpecialChar(tt.input))
 		})
 	}
 }
 
 func TestHasWhitespace(t *testing.T) {
 	tests := []struct {
-		name string
-		want bool
+		name  string
+		input string
+		want  bool
 	}{
-		{"", false},
-		{"a", false},
-		{"a b", true},
-		{"a\tb", true},
-		{"a\nb", true},
+		{"Empty", "", false},
+		{"Letter", "a", false},
+		{"Space", "a b", true},
+		{"Tab", "a\tb", true},
+		{"Newline", "a\nb", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, HasWhitespace(tt.name))
+			assert.Equal(t, tt.want, HasWhitespace(tt.input))
 		})
 	}
 }

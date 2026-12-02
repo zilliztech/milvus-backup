@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
@@ -20,7 +21,7 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	srcDir := filepath.Join(tmp, "src")
 	dstDir := filepath.Join(tmp, "dst")
 
-	info := buildSyntheticV1Backup(ctx, t, cli, srcDir)
+	info := buildSyntheticV2Backup(ctx, t, cli, srcDir)
 	require.NoError(t, meta.Write(ctx, cli, srcDir, info))
 
 	task := NewTask(cli, srcDir, dstDir)
@@ -28,12 +29,13 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 
 	out, err := meta.Read(ctx, cli, dstDir)
 	require.NoError(t, err)
+	require.Len(t, out.GetCollectionBackups(), 1)
 
 	// L0 gone: no collection-level L0Segments and no IsL0 partition segments.
-	require.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
+	assert.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
 	for _, p := range out.GetCollectionBackups()[0].GetPartitionBackups() {
 		for _, s := range p.GetSegmentBackups() {
-			require.False(t, s.GetIsL0())
+			assert.False(t, s.GetIsL0())
 		}
 	}
 
@@ -42,19 +44,20 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	// restore can reconstruct import paths. This guards against forgetting to
 	// copy the source data objects into the destination.
 	dstInsertBlob, err := storage.Read(ctx, cli, insertKey(dstDir, findSeg(info, 200), 0, 1))
-	require.NoError(t, err)
-	require.NotEmpty(t, dstInsertBlob)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, dstInsertBlob)
 
 	// The L0 segment's delta objects were copied under dstDir but dropL0 removed
 	// the segment from the meta; those orphaned objects must be cleaned up so no
 	// wasted delta_log objects are left behind for the dropped L0 segment.
 	_, err = storage.Read(ctx, cli, deltaKey(dstDir, findSeg(info, 100), 1))
-	require.Error(t, err)
+	assert.Error(t, err)
 
 	// data segment 200 now has a deltalog; read it back and verify it deletes pk=2.
 	seg := findSeg(out, 200)
 	require.NotNil(t, seg)
 	require.NotEmpty(t, seg.GetDeltalogs())
+	require.NotEmpty(t, seg.GetDeltalogs()[0].GetBinlogs())
 	blob, err := storage.Read(ctx, cli, seg.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 	require.NoError(t, err)
 	// fold deltalogs are always written in v1 envelope format (Milvus import reads
@@ -62,8 +65,8 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	entries, err := l0compact.ReadDeltalog(blob, l0compact.KindV1, l0compact.PKInt64)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
-	require.Equal(t, int64(2), entries[0].PK.Int)
-	require.Equal(t, uint64(50), entries[0].Ts)
+	assert.Equal(t, int64(2), entries[0].PK.Int)
+	assert.Equal(t, uint64(50), entries[0].Ts)
 }
 
 func TestExecuteForceClearsDestination(t *testing.T) {
@@ -72,30 +75,31 @@ func TestExecuteForceClearsDestination(t *testing.T) {
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "src")
 	dstDir := filepath.Join(tmp, "dst")
-	info := buildSyntheticV1Backup(ctx, t, cli, srcDir)
+	info := buildSyntheticV2Backup(ctx, t, cli, srcDir)
 	require.NoError(t, meta.Write(ctx, cli, srcDir, info))
 
 	// A leftover object from a previous run sits in the destination.
 	require.NoError(t, storage.Write(ctx, cli, filepath.Join(dstDir, "leftover"), []byte("stale")))
 
 	// Without --force, a non-empty destination is rejected.
-	require.Error(t, NewTask(cli, srcDir, dstDir).Execute(ctx))
+	assert.Error(t, NewTask(cli, srcDir, dstDir).Execute(ctx))
 
 	// With --force, the destination is cleared and the run succeeds.
 	require.NoError(t, NewTask(cli, srcDir, dstDir, WithForce(true)).Execute(ctx))
 	out, err := meta.Read(ctx, cli, dstDir)
 	require.NoError(t, err)
-	require.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
+	require.Len(t, out.GetCollectionBackups(), 1)
+	assert.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
 	// The stale object was removed by the force clear.
 	_, err = storage.Read(ctx, cli, filepath.Join(dstDir, "leftover"))
-	require.Error(t, err)
+	assert.Error(t, err)
 }
 
-// buildSyntheticV1Backup writes insert + delta blobs to storage using only the
+// buildSyntheticV2Backup writes insert + delta blobs to storage using only the
 // exported codec funcs (v2-storage format, PK field id 0) and returns the meta
 // tree pointing at them. Data segment 200 holds pks {1,2,3}; a partition-level
 // L0 segment 100 deletes pk=2 at ts=50.
-func buildSyntheticV1Backup(ctx context.Context, t *testing.T, cli storage.Client, srcDir string) *backuppb.BackupInfo {
+func buildSyntheticV2Backup(ctx context.Context, t *testing.T, cli storage.Client, srcDir string) *backuppb.BackupInfo {
 	t.Helper()
 
 	dataSeg := &backuppb.SegmentBackupInfo{

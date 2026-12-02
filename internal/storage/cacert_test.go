@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,13 +8,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"fmt"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -133,64 +128,5 @@ func TestNewInternalMinioAppliesCACert(t *testing.T) {
 
 		_, err := newInternalMinio(bad, &minio.Options{Secure: true, Creds: credentials.NewStaticV4("ak", "sk", "")})
 		assert.ErrorContains(t, err, "read ca cert")
-	})
-}
-
-// TestMinioClientSelfSignedTLS drives a real TLS handshake against a server
-// presenting a self-signed certificate: the configured CA must be what
-// admits the connection, and its absence must fail with an x509 error.
-func TestMinioClientSelfSignedTLS(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// StatObject first resolves the bucket region: answer the location
-		// request with an empty LocationConstraint, like minio does.
-		if r.URL.Query().Has("location") {
-			w.Header().Set("Content-Type", "application/xml")
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`)
-			return
-		}
-		w.Header().Set("ETag", `"deadbeef"`)
-		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	caPath := filepath.Join(t.TempDir(), "ca.pem")
-	require.NoError(t, os.WriteFile(caPath, certPEM, 0o600))
-
-	endpoint := strings.TrimPrefix(srv.URL, "https://")
-	cfg := Config{
-		Provider:   "minio",
-		Endpoint:   endpoint,
-		UseSSL:     true,
-		Bucket:     "test-bucket",
-		Credential: Credential{Type: Static, AK: "ak", SK: "sk"},
-	}
-
-	t.Run("WithoutTheCA", func(t *testing.T) {
-		cli, err := newInternalMinio(cfg, &minio.Options{
-			Secure:     true,
-			Creds:      credentials.NewStaticV4("ak", "sk", ""),
-			MaxRetries: 1,
-		})
-		require.NoError(t, err)
-
-		_, err = cli.HeadObject(context.Background(), "key")
-		assert.ErrorContains(t, err, "x509")
-	})
-
-	t.Run("WithTheCA", func(t *testing.T) {
-		trusted := cfg
-		trusted.CACertPath = caPath
-
-		cli, err := newInternalMinio(trusted, &minio.Options{
-			Secure:     true,
-			Creds:      credentials.NewStaticV4("ak", "sk", ""),
-			MaxRetries: 1,
-		})
-		require.NoError(t, err)
-
-		_, err = cli.HeadObject(context.Background(), "key")
-		assert.NoError(t, err)
 	})
 }

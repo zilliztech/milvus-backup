@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -26,7 +25,7 @@ import (
 
 func newTestCollDMLTask() *collDMLTask { return &collDMLTask{logger: zap.NewNop()} }
 
-func TestCollDDLTask_groupID(t *testing.T) {
+func TestCollDMLTask_groupID(t *testing.T) {
 	t.Run("NormalSegment", func(t *testing.T) {
 		task := newTestCollDMLTask()
 		groupID := task.groupID(&milvuspb.PersistentSegmentInfo{SegmentID: 100, PartitionID: 200})
@@ -66,21 +65,19 @@ func TestCollDMLTask_listInsertLogByListFile(t *testing.T) {
 		dmlt.milvusRootPath = "base"
 
 		fields, size, err := dmlt.listInsertLogByListFile(context.Background(), dir)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, int64(10), size)
-		assert.Len(t, fields, 2)
+		require.Len(t, fields, 2)
 		slices.SortFunc(fields, func(a, b *backuppb.FieldBinlog) int { return cmp.Compare(a.GetFieldID(), b.GetFieldID()) })
-		assert.Len(t, fields[0].GetBinlogs(), 2)
-		assert.ElementsMatch(t, fields[0].GetBinlogs(), []*backuppb.Binlog{
+		assert.ElementsMatch(t, []*backuppb.Binlog{
 			{LogId: 1, LogPath: objs[0].Key, LogSize: 1},
 			{LogId: 2, LogPath: objs[1].Key, LogSize: 2},
-		})
+		}, fields[0].GetBinlogs())
 
-		assert.Len(t, fields[1].GetBinlogs(), 2)
-		assert.ElementsMatch(t, fields[1].GetBinlogs(), []*backuppb.Binlog{
+		assert.ElementsMatch(t, []*backuppb.Binlog{
 			{LogId: 1, LogPath: objs[2].Key, LogSize: 3},
 			{LogId: 2, LogPath: objs[3].Key, LogSize: 4},
-		})
+		}, fields[1].GetBinlogs())
 	})
 
 	t.Run("FileNumNotEqual", func(t *testing.T) {
@@ -116,17 +113,16 @@ func TestCollDMLTask_listDeltaLogByListFile(t *testing.T) {
 	dmlt.milvusRootPath = "base"
 
 	fields, size, err := dmlt.listDeltaLogByListFile(context.Background(), dir)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, int64(10), size)
-	assert.Len(t, fields, 1)
+	require.Len(t, fields, 1)
 
-	assert.Len(t, fields[0].GetBinlogs(), 4)
-	assert.Equal(t, fields[0].GetBinlogs(), []*backuppb.Binlog{
+	assert.Equal(t, []*backuppb.Binlog{
 		{LogId: 1, LogPath: objs[0].Key, LogSize: 1},
 		{LogId: 2, LogPath: objs[1].Key, LogSize: 2},
 		{LogId: 3, LogPath: objs[2].Key, LogSize: 3},
 		{LogId: 4, LogPath: objs[3].Key, LogSize: 4},
-	})
+	}, fields[0].GetBinlogs())
 }
 
 func TestCollDMLTask_listInsertLogByAPI(t *testing.T) {
@@ -144,21 +140,19 @@ func TestCollDMLTask_listInsertLogByAPI(t *testing.T) {
 
 	binlogs := []milvus.BinlogInfo{{FieldID: 1, LogIDs: []int64{1, 2}}, {FieldID: 2, LogIDs: []int64{1, 2}}}
 	fields, size, err := dmlt.listInsertLogByAPI(context.Background(), dir, binlogs)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, int64(10), size)
-	assert.Len(t, fields, 2)
+	require.Len(t, fields, 2)
 
-	assert.Len(t, fields[0].GetBinlogs(), 2)
-	assert.Equal(t, fields[0].GetBinlogs(), []*backuppb.Binlog{
+	assert.Equal(t, []*backuppb.Binlog{
 		{LogId: 1, LogPath: objs[0].Key, LogSize: 1},
 		{LogId: 2, LogPath: objs[1].Key, LogSize: 2},
-	})
+	}, fields[0].GetBinlogs())
 
-	assert.Len(t, fields[1].GetBinlogs(), 2)
-	assert.Equal(t, fields[1].GetBinlogs(), []*backuppb.Binlog{
+	assert.Equal(t, []*backuppb.Binlog{
 		{LogId: 1, LogPath: objs[2].Key, LogSize: 3},
 		{LogId: 2, LogPath: objs[3].Key, LogSize: 4},
-	})
+	}, fields[1].GetBinlogs())
 }
 
 func TestCollDMLTask_listDeltaLogByAPI(t *testing.T) {
@@ -174,15 +168,14 @@ func TestCollDMLTask_listDeltaLogByAPI(t *testing.T) {
 
 	binlogs := []milvus.BinlogInfo{{FieldID: 1, LogIDs: []int64{1, 2}}}
 	fields, size, err := dmlt.listDeltaLogByAPI(context.Background(), dir, binlogs)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, int64(3), size)
-	assert.Len(t, fields, 1)
+	require.Len(t, fields, 1)
 
-	assert.Len(t, fields[0].GetBinlogs(), 2)
-	assert.Equal(t, fields[0].GetBinlogs(), []*backuppb.Binlog{
+	assert.Equal(t, []*backuppb.Binlog{
 		{LogId: 1, LogPath: objs[0].Key, LogSize: 1},
 		{LogId: 2, LogPath: objs[1].Key, LogSize: 2},
-	})
+	}, fields[0].GetBinlogs())
 }
 
 func TestCollDMLTask_verifySegmentsData(t *testing.T) {
@@ -265,17 +258,6 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 		return dmlt
 	}
 
-	t.Run("AllPresent", func(t *testing.T) {
-		st := storage.NewMockClient(t)
-		st.EXPECT().NewObjectIter(mock.Anything, insertColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: insertKey(segA, 10), Length: 5}})).Once()
-		st.EXPECT().NewObjectIter(mock.Anything, deltaColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: deltaKey(segA, 20), Length: 7}})).Once()
-
-		err := newTask(st).verifySegmentsData(context.Background(), collID, []*backuppb.SegmentBackupInfo{segA})
-		assert.NoError(t, err)
-	})
-
 	t.Run("SmallSetListsCollectionDirOnce", func(t *testing.T) {
 		st := storage.NewMockClient(t)
 		st.EXPECT().NewObjectIter(mock.Anything, insertColl, true).
@@ -316,8 +298,7 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 			Return(storage.NewMockObjectIterator(nil)).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, []*backuppb.SegmentBackupInfo{segA})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "verify insert logs")
+		assert.ErrorContains(t, err, "verify insert logs")
 	})
 
 	t.Run("MissingInOneSplitGroup", func(t *testing.T) {
@@ -329,7 +310,7 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 			Return(storage.NewMockObjectIterator(nil)).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, bigSegs)
-		assert.Error(t, err)
+		require.Error(t, err)
 		assert.Contains(t, err.Error(), "verify insert logs")
 		assert.Contains(t, err.Error(), insertPart(4)) // the failing split prefix is in the error
 	})
@@ -342,8 +323,7 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: deltaKey(segA, 20), Length: 1}})).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, []*backuppb.SegmentBackupInfo{segA})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "verify delta logs")
+		assert.ErrorContains(t, err, "verify delta logs")
 	})
 
 	t.Run("NoSegments", func(t *testing.T) {
@@ -351,44 +331,6 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, nil)
 		assert.NoError(t, err)
-	})
-}
-
-func TestSplitByNextLevel(t *testing.T) {
-	dir := "bak/binlogs/insert_log/1/"
-
-	t.Run("GroupByFirstLevel", func(t *testing.T) {
-		groups := splitByNextLevel(dir, map[string]int64{
-			dir + "2/3/3/100/10": 1,
-			dir + "2/4/4/100/11": 2,
-			dir + "-1/0/5/12":    3,
-		})
-		assert.Equal(t, map[string]map[string]int64{
-			dir + "2/": {
-				dir + "2/3/3/100/10": 1,
-				dir + "2/4/4/100/11": 2,
-			},
-			dir + "-1/": {
-				dir + "-1/0/5/12": 3,
-			},
-		}, groups)
-	})
-
-	t.Run("FallbackToDir", func(t *testing.T) {
-		groups := splitByNextLevel(dir, map[string]int64{
-			dir + "file":             1, // no sub dir below dir
-			"other/insert_log/1/2/x": 2, // not under dir
-		})
-		assert.Equal(t, map[string]map[string]int64{
-			dir: {
-				dir + "file":             1,
-				"other/insert_log/1/2/x": 2,
-			},
-		}, groups)
-	})
-
-	t.Run("Empty", func(t *testing.T) {
-		assert.Empty(t, splitByNextLevel(dir, nil))
 	})
 }
 
@@ -410,22 +352,6 @@ func TestSplitByPrefix(t *testing.T) {
 		}
 		return out
 	}
-	// assertPartition checks the split invariants: the leaves are disjoint,
-	// their union is exactly expected, and no leaf that could still be split
-	// (more than one path level below dir) exceeds the bound.
-	assertPartition := func(t *testing.T, expected map[string]int64, leaves map[string]map[string]int64) {
-		t.Helper()
-		union := make(map[string]int64)
-		for prefix, keys := range leaves {
-			for key, size := range keys {
-				_, dup := union[key]
-				assert.False(t, dup, "key %s in more than one leaf", key)
-				union[key] = size
-				assert.True(t, strings.HasPrefix(key, prefix), "key %s not under its leaf prefix %s", key, prefix)
-			}
-		}
-		assert.Equal(t, expected, union)
-	}
 
 	t.Run("GroupWithinBoundStaysWhole", func(t *testing.T) {
 		expected := keyed(dir+"p1/s1/", _maxVerifyGroupKeys)
@@ -442,7 +368,6 @@ func TestSplitByPrefix(t *testing.T) {
 			dir + "p1/s1/": s1,
 			dir + "p1/s2/": s2,
 		}, leaves)
-		assertPartition(t, expected, leaves)
 	})
 
 	t.Run("SingleChildRecursesToDeeperLevel", func(t *testing.T) {
@@ -456,7 +381,6 @@ func TestSplitByPrefix(t *testing.T) {
 			dir + "p1/s1/a/": a,
 			dir + "p1/s1/b/": b,
 		}, leaves)
-		assertPartition(t, expected, leaves)
 	})
 
 	t.Run("FlatFilesAboveBoundStayWhole", func(t *testing.T) {

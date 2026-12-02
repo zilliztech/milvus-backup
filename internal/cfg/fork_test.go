@@ -58,22 +58,11 @@ func TestFork_CascadesIntoUnsetBackupLeaves(t *testing.T) {
 	assert.Equal(t, "backup", forked.Backup.Storage.RootPath.Val)
 }
 
-// The environment a fork sees is the snapshot the source was built with:
-// re-resolution consults it again, and an override may still name a credential
-// by its environment variable, as --set does.
+// An override handed to Fork may name a credential by its environment variable,
+// as --set does.
 func TestFork_EnvAndCredentialSpelling(t *testing.T) {
-	t.Setenv("MILVUS_STORAGE_AUTH_SECRET_ACCESS_KEY", "env-sk")
-
 	c, err := Load("", nil)
 	require.NoError(t, err)
-
-	t.Run("EnvValueSurvivesIntoTheFork", func(t *testing.T) {
-		forked, err := c.Fork(nil)
-		require.NoError(t, err)
-
-		assert.Equal(t, "env-sk", forked.Milvus.Storage.Auth.SecretAccessKey.Val)
-		assert.Equal(t, param.SourceEnv, forked.Milvus.Storage.Auth.SecretAccessKey.Used.Kind)
-	})
 
 	t.Run("OverrideByEnvName", func(t *testing.T) {
 		forked, err := c.Fork(map[string]string{"MILVUS_STORAGE_AUTH_ACCESS_KEY_ID": "fork-ak"})

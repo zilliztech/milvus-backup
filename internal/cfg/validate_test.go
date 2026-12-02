@@ -108,6 +108,11 @@ func TestValidate_Storage(t *testing.T) {
 			yaml:    "backup:\n  storage:\n    provider: ceph\n",
 			wantErr: `backup.storage.provider: invalid value "ceph"`,
 		},
+		{
+			name:    "RestorePersistenceStorageIsValidatedToo",
+			yaml:    "restore:\n  persistence:\n    storage:\n      provider: ceph\n",
+			wantErr: `restore.persistence.storage.provider: invalid value "ceph"`,
+		},
 	}
 
 	for _, tt := range tests {

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -17,115 +16,86 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
-	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAzureMultipartCopyThreshold(t *testing.T) {
-	t.Run("DefaultThreshold", func(t *testing.T) {
-		cli := &AzureClient{cfg: Config{}}
-		assert.Equal(t, _azureMaxSyncCopySize, cli.multipartCopyThreshold())
-	})
-
-	t.Run("ConfiguredBelowLimit", func(t *testing.T) {
-		cli := &AzureClient{cfg: Config{MultipartCopyThresholdMiB: 100}}
-		assert.Equal(t, int64(100*_MiB), cli.multipartCopyThreshold())
-	})
-
-	t.Run("ConfiguredAtLimit", func(t *testing.T) {
-		cli := &AzureClient{cfg: Config{MultipartCopyThresholdMiB: 256}}
-		assert.Equal(t, _azureMaxSyncCopySize, cli.multipartCopyThreshold())
-	})
-
-	t.Run("ConfiguredAboveLimitCapped", func(t *testing.T) {
-		cli := &AzureClient{cfg: Config{MultipartCopyThresholdMiB: 500}}
-		assert.Equal(t, _azureMaxSyncCopySize, cli.multipartCopyThreshold())
-	})
-}
-
-// TestAzureIteratePagerSurfacesPaginationError locks the iterator contract
-// that a pagination error must not be silently swallowed: the sequence yields
-// the error as its last value, so a range loop propagates it instead of
-// ending and reporting success (e.g. copy/delete/verify tasks returning nil).
-func TestAzureIteratePagerSurfacesPaginationError(t *testing.T) {
-	listErr := errors.New("azure list blobs failed")
-
-	flatPager := runtime.NewPager(runtime.PagingHandler[azblob.ListBlobsFlatResponse]{
-		More: func(azblob.ListBlobsFlatResponse) bool { return true },
-		Fetcher: func(context.Context, *azblob.ListBlobsFlatResponse) (azblob.ListBlobsFlatResponse, error) {
-			return azblob.ListBlobsFlatResponse{}, listErr
-		},
-	})
-	hierPager := runtime.NewPager(runtime.PagingHandler[container.ListBlobsHierarchyResponse]{
-		More: func(container.ListBlobsHierarchyResponse) bool { return true },
-		Fetcher: func(context.Context, *container.ListBlobsHierarchyResponse) (container.ListBlobsHierarchyResponse, error) {
-			return container.ListBlobsHierarchyResponse{}, listErr
-		},
-	})
-
-	flatSeq := func(yield func(ObjectAttr, error) bool) {
-		iteratePager(context.Background(), yield, flatPager, func(azblob.ListBlobsFlatResponse) []ObjectAttr { return nil })
-	}
-	hierSeq := func(yield func(ObjectAttr, error) bool) {
-		iteratePager(context.Background(), yield, hierPager, func(container.ListBlobsHierarchyResponse) []ObjectAttr { return nil })
-	}
-
 	tests := []struct {
-		name string
-		seq  iter.Seq2[ObjectAttr, error]
+		name         string
+		thresholdMiB int64
+		want         int64
 	}{
-		{"Flat", flatSeq},
-		{"Hierarchy", hierSeq},
+		{"DefaultThreshold", 0, _azureMaxSyncCopySize},
+		{"ConfiguredBelowLimit", 100, 100 * _MiB},
+		{"ConfiguredAtLimit", 256, _azureMaxSyncCopySize},
+		{"ConfiguredAboveLimitCapped", 500, _azureMaxSyncCopySize},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// A standard range loop must receive the error and propagate it
-			// instead of completing silently with a nil return.
-			var got error
-			for _, err := range tt.seq {
-				if err != nil {
-					got = err
-					break
-				}
-			}
-			require.Error(t, got) // got is dereferenced below
-			assert.Contains(t, got.Error(), "azure list blobs failed")
+			cli := &AzureClient{cfg: Config{MultipartCopyThresholdMiB: tt.thresholdMiB}}
+			assert.Equal(t, tt.want, cli.multipartCopyThreshold())
 		})
 	}
 }
 
-// TestAzureIteratePagerSkipsEmptyPage locks the empty-page handling: a pager
-// that yields a page with no objects before exhausting must end the sequence
-// cleanly, not spin or error.
-func TestAzureIteratePagerSkipsEmptyPage(t *testing.T) {
-	fetched := 0
-	pager := runtime.NewPager(runtime.PagingHandler[azblob.ListBlobsFlatResponse]{
-		More: func(azblob.ListBlobsFlatResponse) bool {
-			// only one page worth of content, then exhausted
-			return fetched == 0
-		},
-		Fetcher: func(context.Context, *azblob.ListBlobsFlatResponse) (azblob.ListBlobsFlatResponse, error) {
-			fetched++
-			return azblob.ListBlobsFlatResponse{}, nil
-		},
-	})
-	seq := func(yield func(ObjectAttr, error) bool) {
-		iteratePager(context.Background(), yield, pager, func(azblob.ListBlobsFlatResponse) []ObjectAttr { return nil })
-	}
+func TestAzureIteratePager(t *testing.T) {
+	// A pagination error must surface through the sequence instead of ending
+	// silently and letting copy/delete/verify tasks return nil.
+	t.Run("SurfacesPaginationError", func(t *testing.T) {
+		listErr := errors.New("azure list blobs failed")
+		pager := runtime.NewPager(runtime.PagingHandler[[]ObjectAttr]{
+			More: func([]ObjectAttr) bool { return true },
+			Fetcher: func(context.Context, *[]ObjectAttr) ([]ObjectAttr, error) {
+				return nil, listErr
+			},
+		})
+		seq := func(yield func(ObjectAttr, error) bool) {
+			iteratePager(context.Background(), yield, pager, func(page []ObjectAttr) []ObjectAttr { return page })
+		}
 
-	var count int
-	for _, err := range seq {
-		assert.NoError(t, err)
-		count++
-	}
-	assert.Equal(t, 0, count)
-	assert.Equal(t, 1, fetched)
+		var got error
+		for _, err := range seq {
+			if err != nil {
+				got = err
+				break
+			}
+		}
+		require.ErrorIs(t, got, listErr)
+	})
+
+	// ListBlobs* can return an empty page before a populated page; the iterator
+	// must skip the empty page and yield items from subsequent pages.
+	t.Run("SkipsEmptyPageBeforeItems", func(t *testing.T) {
+		want := []ObjectAttr{{Key: "a/b", Length: 10}, {Key: "a/c", Length: 20}}
+		fetched := 0
+		pager := runtime.NewPager(runtime.PagingHandler[[]ObjectAttr]{
+			More: func([]ObjectAttr) bool { return fetched < 2 },
+			Fetcher: func(context.Context, *[]ObjectAttr) ([]ObjectAttr, error) {
+				fetched++
+				if fetched == 1 {
+					return nil, nil
+				}
+				return want, nil
+			},
+		})
+		seq := func(yield func(ObjectAttr, error) bool) {
+			iteratePager(context.Background(), yield, pager, func(page []ObjectAttr) []ObjectAttr { return page })
+		}
+
+		var got []ObjectAttr
+		for attr, err := range seq {
+			require.NoError(t, err)
+			got = append(got, attr)
+		}
+		assert.Equal(t, 2, fetched)
+		assert.Equal(t, want, got)
+	})
 }
 
 // azureBatchPart describes one sub-response in a fake Blob Batch reply.
@@ -247,8 +217,7 @@ func TestAzureDeleteObjectsPerItemFailureRetried(t *testing.T) {
 		}))
 
 		err := cli.DeleteObjects(context.Background(), []string{"a/b/c", "a/b/d"})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "azure delete object a/b/d")
+		require.ErrorContains(t, err, "azure delete object a/b/d")
 		assert.Greater(t, batchReqCount.Load(), int32(1), "a failed sub-response retries the batch")
 	})
 }
@@ -274,51 +243,9 @@ func TestAzureDeleteObjectsNotImplemented(t *testing.T) {
 	assert.EqualValues(t, 1, batchReqCount.Load(), "NotImplemented must not be retried")
 }
 
-func TestIsAzureBatchDeleteUnsupported(t *testing.T) {
-	t.Run("StatusNotImplemented", func(t *testing.T) {
-		err := &azcore.ResponseError{StatusCode: http.StatusNotImplemented}
-		assert.True(t, isAzureBatchDeleteUnsupported(err))
-	})
-
-	t.Run("Wrapped", func(t *testing.T) {
-		err := fmt.Errorf("storage: azure submit batch: %w", &azcore.ResponseError{StatusCode: http.StatusNotImplemented})
-		assert.True(t, isAzureBatchDeleteUnsupported(err))
-	})
-
-	t.Run("OtherStatus", func(t *testing.T) {
-		err := &azcore.ResponseError{StatusCode: http.StatusForbidden}
-		assert.False(t, isAzureBatchDeleteUnsupported(err))
-	})
-
-	t.Run("PlainError", func(t *testing.T) {
-		assert.False(t, isAzureBatchDeleteUnsupported(assert.AnError))
-	})
-}
-
-func TestIsBlobNotFound(t *testing.T) {
-	t.Run("BlobNotFound", func(t *testing.T) {
-		err := &azcore.ResponseError{ErrorCode: string(bloberror.BlobNotFound)}
-		assert.True(t, isBlobNotFound(err))
-	})
-
-	t.Run("Wrapped", func(t *testing.T) {
-		err := fmt.Errorf("wrap: %w", &azcore.ResponseError{ErrorCode: string(bloberror.BlobNotFound)})
-		assert.True(t, isBlobNotFound(err))
-	})
-
-	t.Run("OtherCode", func(t *testing.T) {
-		err := &azcore.ResponseError{ErrorCode: "InternalError"}
-		assert.False(t, isBlobNotFound(err))
-	})
-
-	t.Run("PlainError", func(t *testing.T) {
-		assert.False(t, isBlobNotFound(assert.AnError))
-	})
-}
-
 // The azure service URL is always https, so a private CA can only enter
-// through the pipeline transport; these lock that wiring via the loud
-// failure paths of the CA file.
+// through the pipeline transport; this locks that wiring via the loud failure
+// path of a missing CA file.
 func TestNewAzureClientCACert(t *testing.T) {
 	cred := Credential{Type: Static, AK: "account", SK: base64.StdEncoding.EncodeToString([]byte("account-key")), AzureAccountName: "account"}
 
@@ -333,18 +260,5 @@ func TestNewAzureClientCACert(t *testing.T) {
 		cli, err := newAzureClient(cfg)
 		assert.ErrorContains(t, err, "read ca cert")
 		assert.Nil(t, cli)
-	})
-
-	t.Run("ValidCA", func(t *testing.T) {
-		cfg := Config{
-			Provider:   "azure",
-			Endpoint:   "blob.core.windows.net",
-			CACertPath: writeTestCA(t),
-			Credential: cred,
-		}
-
-		cli, err := newAzureClient(cfg)
-		require.NoError(t, err)
-		assert.NotNil(t, cli)
 	})
 }

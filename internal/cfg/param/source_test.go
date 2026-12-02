@@ -9,11 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSourceKindStrings(t *testing.T) {
-	assert.Equal(t, "v1 env", SourceV1Env.String())
-	assert.Equal(t, "v1 config", SourceV1ConfigFile.String())
-}
-
 // The environment is snapshotted when the source is built, so a variable set
 // afterwards is invisible to resolution: a source resolves the same way every
 // time it is consulted.

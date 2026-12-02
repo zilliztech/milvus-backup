@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -223,6 +222,6 @@ func TestCheckExecute(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "copy from milvus storage to backup storage")
 		assert.Contains(t, err.Error(), "src list denied")
-		assert.False(t, strings.Contains(err.Error(), "verify copy"), "verify must not run after a failed copy")
+		assert.NotContains(t, err.Error(), "verify copy", "verify must not run after a failed copy")
 	})
 }

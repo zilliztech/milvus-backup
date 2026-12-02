@@ -10,16 +10,13 @@ func TestNew(t *testing.T) {
 	name := New("db1", "coll1")
 	assert.Equal(t, "db1", name.DBName())
 	assert.Equal(t, "coll1", name.CollName())
+	assert.Equal(t, "db1.coll1", name.String())
 
 	// default db
 	name = New("", "coll1")
 	assert.Equal(t, DefaultDBName, name.DBName())
 	assert.Equal(t, "coll1", name.CollName())
-}
-
-func TestString(t *testing.T) {
-	name := New("db1", "coll1")
-	assert.Equal(t, "db1.coll1", name.String())
+	assert.Equal(t, DefaultDBName+".coll1", name.String())
 }
 
 func TestParse(t *testing.T) {

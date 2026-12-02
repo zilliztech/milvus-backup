@@ -27,7 +27,7 @@ func TestCollGCCtrl_RenewalGCLease(t *testing.T) {
 		// and the pause records created by the renewal would stay until they expire.
 		ticket := ctrl.collIDTicket[1]
 		assert.Equal(t, "new_ticket", ticket.ticketID)
-		assert.True(t, time.Until(ticket.expire) > 2*_gcRenewalInterval)
+		assert.Greater(t, time.Until(ticket.expire), 2*_gcRenewalInterval)
 	})
 
 	t.Run("SkipTicketNotAboutToExpire", func(t *testing.T) {

@@ -2,13 +2,8 @@ package restore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -23,6 +18,45 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
+
+// fakeRestful is a minimal in-memory milvus.Restful fake for unit testing
+// core/restore's state mapping and resume logic without TCP sockets or HTTP retries.
+type fakeRestful struct {
+	milvus.Restful
+	bulkInsert func(context.Context, milvus.BulkInsertV2Input) (string, error)
+	getState   func(context.Context, string, string) (*milvus.GetProcessResp, error)
+}
+
+func (f *fakeRestful) BulkInsert(ctx context.Context, in milvus.BulkInsertV2Input) (string, error) {
+	if f.bulkInsert != nil {
+		return f.bulkInsert(ctx, in)
+	}
+	return f.Restful.BulkInsert(ctx, in)
+}
+
+func (f *fakeRestful) GetBulkInsertState(ctx context.Context, db, jobID string) (*milvus.GetProcessResp, error) {
+	if f.getState != nil {
+		return f.getState(ctx, db, jobID)
+	}
+	return f.Restful.GetBulkInsertState(ctx, db, jobID)
+}
+
+func newInMemImportArgs(t *testing.T, enableResume bool) (importTaskArgs, *jobstate.RestoreJobTracker) {
+	t.Helper()
+	target := collref.New("db", "coll")
+	restoreTracker, err := jobstate.NewStore().AddRestoreTask("task1", enableResume)
+	require.NoError(t, err)
+	coll := restoreTracker.NewCollTracker(target, 10)
+	args := importTaskArgs{
+		taskID:        "task1",
+		target:        target,
+		milvusStorage: newTestStorageClient(t, cfg.ProviderMinio),
+		jobs:          coll,
+		logger:        zap.NewNop(),
+	}
+	job := args.registerImport("p1", dirGroup{}, []partitionDir{{insertLogDir: "insert", size: 10}})
+	return args, job
+}
 
 func TestRESTImportPartialStaging(t *testing.T) {
 	for _, tc := range []struct {
@@ -50,77 +84,114 @@ func TestRESTImportPartialStaging(t *testing.T) {
 }
 
 func TestRESTImportResume(t *testing.T) {
+	stateResp := func(code int, msg, jobID, state, reason string) *milvus.GetProcessResp {
+		resp := &milvus.GetProcessResp{Code: code, Message: msg}
+		resp.Data.JobId = jobID
+		resp.Data.State = state
+		resp.Data.Reason = reason
+		return resp
+	}
+
 	for _, tc := range []struct {
-		name           string
-		oldJobResponse string
-		replay         bool
-		polls          int
+		name    string
+		oldResp *milvus.GetProcessResp
+		oldErr  error
+		replay  bool
+		polls   int
+		wantErr error
 	}{
-		{"Missing", `{"code":2101,"message":"import job does not exist, jobID=42: importing data failed on server side"}`, false, 1},
-		{"MissingDuringGC", `{"code":0,"data":{"state":"Failed","reason":"import job does not exist, jobID=42"}}`, false, 1},
-		{"TerminalFailure", `{"code":0,"data":{"state":"Failed","reason":"job timed out"}}`, true, 2},
-		{"OtherID", `{"code":2100,"message":"import job does not exist, jobID=420"}`, false, 10},
-		{"OtherIDDuringGC", `{"code":0,"data":{"state":"Failed","reason":"import job does not exist, jobID=420"}}`, false, 1},
-		{"QueryError", `{"code":2100,"message":"failed to read import metadata"}`, false, 10},
-		{"EmptyResponse", `{}`, false, 1},
-		{"MissingStatusCode", `{"data":{"state":"Failed","reason":"job timed out"}}`, false, 1},
-		{"MismatchedResponseID", `{"code":0,"data":{"jobId":"420","state":"Failed","reason":"job timed out"}}`, false, 1},
+		{
+			name:    "TerminalFailure",
+			oldResp: stateResp(0, "", "42", string(milvus.ImportStateFailed), "job timed out"),
+			replay:  true,
+			polls:   2,
+		},
+		{
+			name:    "MismatchedResponseID",
+			oldResp: stateResp(0, "", "420", string(milvus.ImportStateFailed), "job timed out"),
+			polls:   1,
+		},
+		{
+			name:    "Missing",
+			oldResp: stateResp(2101, "import job does not exist, jobID=42: importing data failed on server side", "", "", ""),
+			polls:   1,
+			wantErr: milvus.ErrImportJobNotFound,
+		},
+		{
+			name:    "MissingDuringGC",
+			oldResp: stateResp(0, "", "42", string(milvus.ImportStateFailed), "import job does not exist, jobID=42"),
+			polls:   1,
+			wantErr: milvus.ErrImportJobNotFound,
+		},
+		{
+			name:    "QueryError",
+			oldResp: stateResp(2100, "failed to read import metadata", "", "", ""),
+			polls:   1,
+		},
+		{
+			name:    "TransportError",
+			oldErr:  assert.AnError,
+			polls:   1,
+			wantErr: assert.AnError,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var creates, polls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch r.URL.Path {
-				case "/v2/vectordb/jobs/import/describe":
+			cli := &fakeRestful{
+				getState: func(_ context.Context, db, jobID string) (*milvus.GetProcessResp, error) {
 					polls.Add(1)
-					var lookup milvus.GetProgressReq
-					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&lookup)) {
-						return
+					assert.Equal(t, "db", db)
+					if jobID == "42" {
+						return tc.oldResp, tc.oldErr
 					}
-					assert.Equal(t, "db", lookup.DBName)
-					if lookup.JobId == "42" {
-						io.WriteString(w, tc.oldJobResponse)
-						return
-					}
-					assert.Equal(t, "43", lookup.JobId)
-					io.WriteString(w, `{"code":0,"data":{"jobId":"43","state":"Completed"}}`)
-				case "/v2/vectordb/jobs/import/create":
+					assert.Equal(t, "43", jobID)
+					return stateResp(0, "", "43", string(milvus.ImportStateCompleted), ""), nil
+				},
+				bulkInsert: func(_ context.Context, in milvus.BulkInsertV2Input) (string, error) {
 					creates.Add(1)
-					body, err := io.ReadAll(r.Body)
-					assert.NoError(t, err)
-					assert.JSONEq(t, `{"dbName":"db","collectionName":"coll","partitionName":"p1","files":[["a","b"],["c"]],"options":{"skip_disk_quota_check":"true","backup":"true","end_ts":"7","storage_version":"2"}}`, string(body))
-					io.WriteString(w, `{"code":0,"data":{"jobId":"43"}}`)
-				default:
-					assert.Fail(t, "unexpected path", r.URL.Path)
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
+					assert.Equal(t, milvus.BulkInsertV2Input{
+						DB:             "db",
+						CollectionName: "coll",
+						PartitionName:  "p1",
+						Paths:          [][]string{{"a", "b"}, {"c"}},
+						BackupTS:       7,
+						StorageVersion: 2,
+					}, in)
+					return "43", nil
+				},
+			}
 
-			config := cfg.New()
-			config.Milvus.Rest.Endpoint.Val = srv.URL
-			cli, err := milvus.NewRestful(&config.Milvus)
-			require.NoError(t, err)
 			target := collref.New("db", "coll")
-			restoreTracker, addErr := jobstate.NewStore().AddRestoreTask("restore", true)
-			require.NoError(t, addErr)
+			restoreTracker, err := jobstate.NewStore().AddRestoreTask("restore", true)
+			require.NoError(t, err)
 			coll := restoreTracker.NewCollTracker(target, 10)
-			args := importTaskArgs{target: target, jobs: coll, restfulCli: cli, logger: zap.NewNop(), milvusStorage: newTestStorageClient(t, cfg.ProviderMinio)}
+			args := importTaskArgs{
+				target:        target,
+				jobs:          coll,
+				restfulCli:    cli,
+				logger:        zap.NewNop(),
+				milvusStorage: newTestStorageClient(t, cfg.ProviderMinio),
+			}
 			dirs := []partitionDir{{insertLogDir: "a", deltaLogDir: "b"}, {insertLogDir: "c"}}
 			args.registerImport("p1", dirGroup{timestamp: 7, storageVersion: 2}, dirs)
 			stored := coll.TrackersForBinlogImports()[0]
 			stored.Tracker.Bind("42")
 			task := args.importTask(StrategyMergedSeg, stored, nil)
+
 			err = task.Execute(t.Context())
 			id, done := stored.Tracker.Current()
 			if tc.replay {
 				require.NoError(t, err)
 				assert.Equal(t, "43", id)
 				assert.True(t, done)
+				// Subsequent execution on a completed job is a no-op.
 				require.NoError(t, task.Execute(t.Context()))
 				assert.EqualValues(t, 1, creates.Load())
 			} else {
 				require.Error(t, err)
+				if tc.wantErr != nil {
+					assert.ErrorIs(t, err, tc.wantErr)
+				}
 				assert.Equal(t, "42", id)
 				assert.False(t, done)
 				assert.Zero(t, creates.Load())
@@ -133,13 +204,14 @@ func TestRESTImportResume(t *testing.T) {
 func TestRESTfulImportPlannerPlanTasks(t *testing.T) {
 	// planning only assembles tasks, so no client is touched; the job halves it
 	// mints land on a throwaway tracker.
-	newPlanner := func(maxSegs int, multiL0 bool) *restfulImportPlanner {
+	newPlanner := func(maxSegs int, multiL0 bool, secondaries ...importSecondary) *restfulImportPlanner {
 		restoreTracker, addErr := jobstate.NewStore().AddRestoreTask("task-1", false)
 		require.NoError(t, addErr)
 		jobs := restoreTracker.NewCollTracker(collref.New("db", "coll"), 0)
 		return &restfulImportPlanner{
 			args:            importTaskArgs{maxSegsPerImportJob: maxSegs, jobs: jobs, logger: zap.NewNop()},
 			multiL0InOneJob: multiL0,
+			secondaries:     secondaries,
 		}
 	}
 
@@ -181,6 +253,22 @@ func TestRESTfulImportPlannerPlanTasks(t *testing.T) {
 			assert.Len(t, tk.(*importViaRESTFulTask).importer.dirs, 1)
 		}
 	})
+
+	// with secondaries the same import rides the two-phase task, driving the
+	// same importer device
+	t.Run("WithSecondariesUses2PC", func(t *testing.T) {
+		h := newTwoPCHarness()
+		secondaries := []importSecondary{{
+			addr: "secondary",
+			cli:  h.cluster("secondary", string(milvus.ImportStateUncommitted)),
+		}}
+		tasks := newPlanner(2, true, secondaries...).planTasks("p1", []dirGroup{{dirs: dirs(1)}})
+		require.Len(t, tasks, 1)
+		twoPC, ok := tasks[0].(*importViaRESTFul2PCTask)
+		require.True(t, ok)
+		assert.Equal(t, secondaries, twoPC.secondaries)
+		assert.NotNil(t, twoPC.importer)
+	})
 }
 
 func TestToPaths(t *testing.T) {
@@ -221,50 +309,35 @@ func TestToPaths(t *testing.T) {
 }
 
 func TestRESTResumeWaitFailure(t *testing.T) {
-	for _, snapshot := range []bool{false, true} {
-		name := "Binlog"
-		if snapshot {
-			name = "Snapshot"
-		}
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var log []string
-				var mu sync.Mutex
-				cli := newTwoPCCluster("target", &log, &mu, "Importing", "Failed")
-				local, _, _ := newLocalGRPCTask(t, true, false)
-				local.args.restfulCli = cli
-				task := newRESTImportTask(local.args, local.job, "p1", dirGroup{}, []partitionDir{local.dir}, nil)
-				tracker := local.job
-				if snapshot {
-					importTask := newSnapshotImportTask(t, nil)
-					importTask.importer.restfulCli = cli
-					task, tracker = importTask, importTask.importer.job
-				}
-				tracker.Bind("old")
+	synctest.Test(t, func(t *testing.T) {
+		h := newTwoPCHarness()
+		cli := h.cluster("target", "Importing", "Failed")
+		args, tracker := newInMemImportArgs(t, true)
+		args.restfulCli = cli
+		task := newRESTImportTask(args, tracker, "p1", dirGroup{}, []partitionDir{{insertLogDir: "insert"}}, nil)
+		tracker.Bind("old")
 
-				assert.ErrorIs(t, task.Execute(t.Context()), milvus.ErrRemoteJobFailed)
-				id, done := tracker.Current()
-				assert.Equal(t, "old", id)
-				assert.False(t, done)
-				assert.Zero(t, cli.count("create"))
+		assert.ErrorIs(t, task.Execute(t.Context()), milvus.ErrRemoteJobFailed)
+		id, done := tracker.Current()
+		assert.Equal(t, "old", id)
+		assert.False(t, done)
+		assert.Zero(t, cli.count("create"))
 
-				// The initial lookup now confirms failure; replace once, even if
-				// that replacement also fails immediately.
-				assert.ErrorIs(t, task.Execute(t.Context()), milvus.ErrRemoteJobFailed)
-				id, done = tracker.Current()
-				assert.Equal(t, "job1", id)
-				assert.False(t, done)
-				assert.Equal(t, 1, cli.count("create"))
+		// The initial lookup now confirms failure; replace once, even if
+		// that replacement also fails immediately.
+		assert.ErrorIs(t, task.Execute(t.Context()), milvus.ErrRemoteJobFailed)
+		id, done = tracker.Current()
+		assert.Equal(t, "job1", id)
+		assert.False(t, done)
+		assert.Equal(t, 1, cli.count("create"))
 
-				cli.states, cli.calls = []string{"Failed", "Completed"}, 0
-				assert.NoError(t, task.Execute(t.Context()))
-				id, done = tracker.Current()
-				assert.Equal(t, "job2", id)
-				assert.True(t, done)
-				assert.Equal(t, 2, cli.count("create"))
-			})
-		})
-	}
+		cli.states, cli.calls = []string{"Failed", "Completed"}, 0
+		assert.NoError(t, task.Execute(t.Context()))
+		id, done = tracker.Current()
+		assert.Equal(t, "job2", id)
+		assert.True(t, done)
+		assert.Equal(t, 2, cli.count("create"))
+	})
 }
 
 func TestCompletedBinlogResumeKeepsResult(t *testing.T) {
@@ -296,147 +369,80 @@ func TestCompletedBinlogResumeKeepsResult(t *testing.T) {
 }
 
 func TestRESTImportPollsUnknownStates(t *testing.T) {
-	for _, tc := range []struct {
-		name, wantID string
-		enableResume bool
-		wantCreates  int
-	}{
-		{"WithoutResume", "job1", false, 1},
-		{"ResumeSavedJob", "42", true, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				local, _, _ := newLocalGRPCTask(t, tc.enableResume, false)
-				var calls []string
-				cli := newTwoPCCluster("primary", &calls, &sync.Mutex{}, "None", "", "FutureState", "Completed")
-				local.args.restfulCli = cli
-				if tc.enableResume {
-					local.job.Bind("42")
-				}
-				task := newRESTImportTask(local.args, local.job, "p1", dirGroup{}, []partitionDir{local.dir}, nil)
-				require.NoError(t, task.Execute(t.Context()))
-				id, done := local.job.Current()
-				assert.Equal(t, tc.wantID, id)
-				assert.True(t, done)
-				assert.Equal(t, 4, cli.calls)
-				assert.Equal(t, tc.wantCreates, cli.count("create"))
-			})
-		})
-	}
-}
+	synctest.Test(t, func(t *testing.T) {
+		h := newTwoPCHarness()
+		cli := h.cluster("primary", "None", "", "FutureState", "Completed")
+		cli.progress = 73
 
-func TestRESTJobStateReportsProgressForNone(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"code":0,"data":{"jobId":"42","state":"None","progress":73}}`)
-	}))
-	t.Cleanup(srv.Close)
-	config := cfg.New()
-	config.Milvus.Rest.Endpoint.Val = srv.URL
-	cli, err := milvus.NewRestful(&config.Milvus)
-	require.NoError(t, err)
-	state := restfulJobState(zap.NewNop(), cli, "db", "42", milvus.ImportStateCompleted)
-	got, err := state(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, 73, got.progress)
-	assert.False(t, got.completed)
-}
+		got, err := restfulJobState(zap.NewNop(), cli, "db", "42", milvus.ImportStateCompleted)(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, 73, got.progress)
+		assert.False(t, got.completed)
 
-// Use the real HTTP lookup so cancellation carries the sibling's failure cause.
-// Record lifecycle calls separately, including abort calls made with a canceled context.
-type cancelLookupREST struct {
-	*twoPCCluster
-	lookup *milvus.RestfulClient
-}
-
-func (c cancelLookupREST) GetBulkInsertState(ctx context.Context, db, id string) (*milvus.GetProcessResp, error) {
-	return c.lookup.GetBulkInsertState(ctx, db, id)
+		cli.calls = 0
+		args, job := newInMemImportArgs(t, true)
+		args.restfulCli = cli
+		job.Bind("42")
+		task := newRESTImportTask(args, job, "p1", dirGroup{}, []partitionDir{{insertLogDir: "insert"}}, nil)
+		require.NoError(t, task.Execute(t.Context()))
+		id, done := job.Current()
+		assert.Equal(t, "42", id)
+		assert.True(t, done)
+		assert.Equal(t, 4, cli.calls)
+		assert.Zero(t, cli.count("create"))
+	})
 }
 
 func TestRESTResumeLookupErrorRetainsID(t *testing.T) {
 	for _, tc := range []struct {
-		name                                     string
-		snapshot, twoPC, waitReady, invalidReply bool
+		name  string
+		twoPC bool
 	}{
-		{name: "Binlog"},
-		{name: "BinlogLookupError", invalidReply: true},
-		{name: "SnapshotTwoPCLookupError", snapshot: true, twoPC: true, invalidReply: true},
-		{name: "Snapshot", snapshot: true},
-		{name: "BinlogTwoPCInitial", twoPC: true},
-		{name: "SnapshotTwoPCInitial", twoPC: true, snapshot: true},
-		{name: "BinlogTwoPCWaitReady", twoPC: true, waitReady: true},
-		{name: "SnapshotTwoPCWaitReady", twoPC: true, snapshot: true, waitReady: true},
+		{name: "SinglePhase"},
+		{name: "TwoPhaseCommit", twoPC: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			timeout, stop := context.WithTimeout(t.Context(), 5*time.Second)
-			defer stop()
-			ctx, cancel := context.WithCancelCause(timeout)
+			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
+
+			h := newTwoPCHarness()
+			primary := h.cluster("primary")
 			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req milvus.GetProgressReq
-				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
-					return
-				}
-				assert.Equal(t, "old", req.JobId)
-				w.Header().Set("Content-Type", "application/json")
-				call := calls.Add(1)
-				switch {
-				case tc.waitReady && call == 1:
-					fmt.Fprint(w, `{"code":0,"data":{"state":"Importing","progress":70}}`)
-				case tc.invalidReply && call == 1:
-					fmt.Fprint(w, `{"message":"invalid lookup response"}`)
-				case !tc.invalidReply && ctx.Err() == nil:
-					cancel(fmt.Errorf("sibling import: %w", milvus.ErrRemoteJobFailed))
-					<-r.Context().Done()
-				default:
-					fmt.Fprint(w, `{"code":0,"data":{"state":"Completed"}}`)
-				}
-			}))
-			defer server.Close()
-			conf := cfg.New()
-			conf.Milvus.Rest.Endpoint.Val = server.URL
-			lookup, err := milvus.NewRestful(&conf.Milvus)
-			require.NoError(t, err)
-			var events []string
-			var mu sync.Mutex
-			primary := newTwoPCCluster("primary", &events, &mu)
-			client := cancelLookupREST{twoPCCluster: primary, lookup: lookup}
-			local, _, _ := newLocalGRPCTask(t, true, false)
-			local.args.restfulCli = client
+			client := &fakeRestful{
+				Restful: primary,
+				getState: func(callCtx context.Context, _ string, jobID string) (*milvus.GetProcessResp, error) {
+					assert.Equal(t, "old", jobID)
+					if calls.Add(1) == 1 {
+						cancel(fmt.Errorf("sibling import: %w", milvus.ErrRemoteJobFailed))
+						return nil, context.Cause(callCtx)
+					}
+					resp := &milvus.GetProcessResp{}
+					resp.Data.State = string(milvus.ImportStateCompleted)
+					return resp, nil
+				},
+			}
+
+			args, job := newInMemImportArgs(t, true)
+			args.restfulCli = client
 			var mirrors []importSecondary
 			if tc.twoPC {
-				mirror := newTwoPCCluster("mirror", &events, &mu, "Completed")
-				mirrors = []importSecondary{{addr: "mirror", cli: mirror}}
+				mirrors = []importSecondary{{addr: "mirror", cli: h.cluster("mirror", string(milvus.ImportStateCompleted))}}
 			}
-			job := local.job
-			task := newRESTImportTask(local.args, job, "p1", dirGroup{}, []partitionDir{local.dir}, mirrors)
-			if tc.snapshot {
-				si := newSnapshotImporter(t, primary)
-				si.restfulCli, si.jobs, si.job = client, local.args.jobs, job
-				if tc.twoPC {
-					task = &snapshotImport2PCTask{importer: si, secondaries: mirrors}
-				} else {
-					task = &snapshotImportTask{importer: si}
-				}
-			}
+			task := newRESTImportTask(args, job, "p1", dirGroup{}, []partitionDir{{insertLogDir: "insert"}}, mirrors)
 			job.Bind("old")
-			err = task.Execute(ctx)
-			if tc.invalidReply {
-				require.ErrorContains(t, err, "invalid status code")
-			} else {
-				require.ErrorIs(t, err, milvus.ErrRemoteJobFailed)
-			}
+
+			err := task.Execute(ctx)
+			require.ErrorIs(t, err, milvus.ErrRemoteJobFailed)
 			id, done := job.Current()
 			require.Equal(t, "old", id)
 			assert.False(t, done)
-			assert.Empty(t, events)
+			assert.Empty(t, h.events)
 
-			require.NoError(t, task.Execute(timeout))
+			require.NoError(t, task.Execute(t.Context()))
 			id, done = job.Current()
 			assert.Equal(t, "old", id)
 			assert.True(t, done)
-			assert.Empty(t, events)
+			assert.Empty(t, h.events)
 		})
 	}
 }

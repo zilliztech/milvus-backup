@@ -218,6 +218,47 @@ const (
 	testDataVch2 = "pch1_1v0"
 )
 
+// startWaitConfirm starts cli.WaitConfirm in a goroutine inside a synctest
+// bubble and waits until the bubble settles.
+func startWaitConfirm(cli *StreamClient) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- cli.WaitConfirm(context.Background()) }()
+	synctest.Wait()
+	return done
+}
+
+// requireConfirmDone asserts WaitConfirm has already returned and returns its error.
+func requireConfirmDone(t *testing.T, done <-chan error, msg string) error {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		return err
+	default:
+		require.FailNow(t, msg)
+		return nil
+	}
+}
+
+// assertConfirmPending asserts WaitConfirm is still blocked.
+func assertConfirmPending(t *testing.T, done <-chan error, msg string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		require.FailNowf(t, msg, "returned early with err=%v", err)
+	default:
+	}
+}
+
+// waitConfirm waits for an already-confirmed stream to unblock WaitConfirm and
+// returns its error.
+func waitConfirm(t *testing.T, cli *StreamClient) error {
+	t.Helper()
+	done := startWaitConfirm(cli)
+	return requireConfirmDone(t, done, "WaitConfirm did not return after confirm")
+}
+
 func TestStreamClient_SendAndConfirm(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeReplicateStream()
@@ -239,46 +280,18 @@ func TestStreamClient_SendAndConfirm(t *testing.T) {
 				WithBroadcast([]string{testDataVch})
 			return builder.MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		synctest.Wait()
 
 		sent := fs.sentMsgs()
-		assert.Len(t, sent, 1)
+		require.Len(t, sent, 1)
 		tt, err := GetTT(sent[0])
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, uint64(1), tt)
 
 		fs.pushConfirm(tt)
-
-		done := make(chan struct{})
-		go func() { _ = cli.WaitConfirm(context.Background()); close(done) }()
-		synctest.Wait()
-		select {
-		case <-done:
-		default:
-			t.Fatal("WaitConfirm did not return after confirm")
-		}
-	})
-}
-
-func TestStreamClient_ForwardPreservesSourceTT(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fs := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
-		defer cli.Close()
-
-		synctest.Wait()
-
-		imm := buildImportMsg(t, 99, testDataVch)
-		assert.NoError(t, cli.Forward(context.Background(), "", imm))
-
-		synctest.Wait()
-
-		sent := fs.sentMsgs()
-		assert.Len(t, sent, 1)
-		tt, _ := GetTT(sent[0])
-		assert.Equal(t, uint64(99), tt, "forward must preserve the source tt")
+		assert.NoError(t, waitConfirm(t, cli))
 	})
 }
 
@@ -298,17 +311,17 @@ func TestStreamClient_BroadcastCollidingPchGetsDistinctTT(t *testing.T) {
 		err := cli.Send(context.Background(), "", func(uint64) []message.MutableMessage {
 			return buildBroadcastDDL(testDataVch, testCtrlVch)
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		synctest.Wait()
 
 		sent := fs.sentMsgs()
-		assert.Len(t, sent, 2)
+		require.Len(t, sent, 2)
 
 		tt0, err := GetTT(sent[0])
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		tt1, err := GetTT(sent[1])
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.NotEqual(t, tt0, tt1, "broadcast msgs on same pch must carry distinct wire tts")
 		assert.Less(t, tt0, tt1, "wire tts must be monotonic on the pch")
 	})
@@ -325,7 +338,7 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 
 		synctest.Wait()
 
-		assert.NoError(t, cli.Forward(context.Background(), "",
+		require.NoError(t, cli.Forward(context.Background(), "",
 			buildImportMsg(t, 10, testDataVch),
 			buildImportMsg(t, 11, testDataVch)))
 
@@ -343,21 +356,16 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 		synctest.Wait()
 
 		secondSent := second.sentMsgs()
-		assert.Len(t, secondSent, 2, "both msgs replayed on the replacement stream")
-		tt0, _ := GetTT(secondSent[0])
-		tt1, _ := GetTT(secondSent[1])
+		require.Len(t, secondSent, 2, "both msgs replayed on the replacement stream")
+		tt0, err := GetTT(secondSent[0])
+		require.NoError(t, err)
+		tt1, err := GetTT(secondSent[1])
+		require.NoError(t, err)
 		assert.Equal(t, uint64(10), tt0)
 		assert.Equal(t, uint64(11), tt1)
 
 		second.pushConfirm(11)
-		done := make(chan struct{})
-		go func() { _ = cli.WaitConfirm(context.Background()); close(done) }()
-		synctest.Wait()
-		select {
-		case <-done:
-		default:
-			t.Fatal("WaitConfirm did not return after confirm on replacement stream")
-		}
+		assert.NoError(t, waitConfirm(t, cli))
 	})
 }
 
@@ -373,7 +381,7 @@ func TestStreamClient_ConfirmDropsPrefix(t *testing.T) {
 
 		synctest.Wait()
 
-		assert.NoError(t, cli.Forward(context.Background(), "",
+		require.NoError(t, cli.Forward(context.Background(), "",
 			buildImportMsg(t, 1, testDataVch),
 			buildImportMsg(t, 2, testDataVch),
 			buildImportMsg(t, 3, testDataVch)))
@@ -385,22 +393,11 @@ func TestStreamClient_ConfirmDropsPrefix(t *testing.T) {
 		fs.pushConfirm(2)
 		synctest.Wait()
 
-		done := make(chan struct{})
-		go func() { _ = cli.WaitConfirm(context.Background()); close(done) }()
-		synctest.Wait()
-		select {
-		case <-done:
-			t.Fatal("WaitConfirm returned while tt=3 is unconfirmed")
-		default:
-		}
+		done := startWaitConfirm(cli)
+		assertConfirmPending(t, done, "WaitConfirm returned while tt=3 is unconfirmed")
 
 		fs.pushConfirm(3)
-		synctest.Wait()
-		select {
-		case <-done:
-		default:
-			t.Fatal("WaitConfirm did not return after final confirm")
-		}
+		assert.NoError(t, requireConfirmDone(t, done, "WaitConfirm did not return after final confirm"))
 	})
 }
 
@@ -444,7 +441,7 @@ func TestStreamClient_UnknownPchRejected(t *testing.T) {
 
 		// Vchannel maps to a pch that has no client.
 		err := cli.Forward(context.Background(), "", buildImportMsg(t, 1, "other-pch_1v0"))
-		assert.Error(t, err)
+		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no pch client")
 	})
 }
@@ -585,19 +582,12 @@ func TestStreamClient_WaitConfirmNoProgress(t *testing.T) {
 			defer cli.Close()
 
 			synctest.Wait()
-			assert.NoError(t, cli.Forward(context.Background(), "", buildImportMsg(t, 42, testDataVch)))
+			require.NoError(t, cli.Forward(context.Background(), "", buildImportMsg(t, 42, testDataVch)))
 
-			done := make(chan struct{})
-			go func() { _ = cli.WaitConfirm(context.Background()); close(done) }()
-			synctest.Wait()
+			done := startWaitConfirm(cli)
 
 			time.Sleep(pchNoProgressWarnAfter - time.Nanosecond)
-			synctest.Wait()
-			select {
-			case <-done:
-				t.Fatal("WaitConfirm returned before any confirm")
-			default:
-			}
+			assertConfirmPending(t, done, "WaitConfirm returned before any confirm")
 			assert.Empty(t, logs.FilterMessage("replicate stream made no progress").All())
 
 			time.Sleep(time.Nanosecond)
@@ -614,12 +604,7 @@ func TestStreamClient_WaitConfirmNoProgress(t *testing.T) {
 			assert.Equal(t, uint64(42), head["timetick"])
 
 			fs.pushConfirm(42)
-			synctest.Wait()
-			select {
-			case <-done:
-			default:
-				t.Fatal("WaitConfirm did not return after confirm")
-			}
+			assert.NoError(t, requireConfirmDone(t, done, "WaitConfirm did not return after confirm"))
 		})
 	})
 
@@ -630,19 +615,12 @@ func TestStreamClient_WaitConfirmNoProgress(t *testing.T) {
 			cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 
 			synctest.Wait()
-			assert.NoError(t, cli.Forward(context.Background(), "", buildImportMsg(t, 42, testDataVch)))
+			require.NoError(t, cli.Forward(context.Background(), "", buildImportMsg(t, 42, testDataVch)))
 
-			done := make(chan struct{})
-			go func() { _ = cli.WaitConfirm(context.Background()); close(done) }()
-			synctest.Wait()
+			done := startWaitConfirm(cli)
 
 			cli.Close()
-			synctest.Wait()
-			select {
-			case <-done:
-			default:
-				t.Fatal("WaitConfirm did not return after cancel")
-			}
+			assert.ErrorIs(t, requireConfirmDone(t, done, "WaitConfirm did not return after cancel"), context.Canceled)
 
 			aborted := logs.FilterLevelExact(zap.WarnLevel).FilterMessage("wait confirm aborted").All()
 			assert.NotEmpty(t, aborted)

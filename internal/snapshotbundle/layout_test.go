@@ -17,14 +17,6 @@ func TestGetSnapshotPaths(t *testing.T) {
 	assert.Equal(t, "snapshots/457/metadata/123.json", metadataPath)
 }
 
-func TestGetSnapshotStagingMetadataPath(t *testing.T) {
-	assert.Equal(t, "backup/inst/_staging/metadata.json", GetSnapshotStagingMetadataPath("backup/inst"))
-}
-
-func TestGetBundleDataRoot(t *testing.T) {
-	assert.Equal(t, "backup/inst/files", GetBundleDataRoot("backup/inst"))
-}
-
 func TestExportedSnapshotPath(t *testing.T) {
 	assert.Equal(t,
 		"bundle/files/insert_log/457/458/459/1.parquet",

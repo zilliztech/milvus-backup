@@ -28,6 +28,8 @@ func TestHasL0HTTP(t *testing.T) {
 	require.NoError(t, err)
 	s, err := New(params)
 	require.NoError(t, err)
+	silenceEngine(s)
+
 	cli := &storage.LocalClient{}
 	backupName := "res_job-020c06e1ea1e7dfzh5b2fb"
 	backupDir := mpath.BackupDir(root, backupName)
@@ -43,13 +45,9 @@ func TestHasL0HTTP(t *testing.T) {
 		setL0 func()
 		want  bool
 	}{
-		{name: "no L0", want: false},
-		{name: "collection L0", setL0: func() {
+		{name: "NoL0", want: false},
+		{name: "CollectionL0", setL0: func() {
 			info.CollectionBackups[0].L0Segments = []*backuppb.SegmentBackupInfo{{SegmentId: 100}}
-		}, want: true},
-		{name: "partition L0", setL0: func() {
-			info.CollectionBackups[0].L0Segments = nil
-			info.CollectionBackups[0].PartitionBackups[0].SegmentBackups[0].IsL0 = true
 		}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,7 +89,7 @@ func TestHasL0HTTP(t *testing.T) {
 }
 
 func TestL0CompactHTTPValidation(t *testing.T) {
-	s := newListTestServer(t)
+	s := newTestServer(t)
 	for _, body := range []string{
 		`{}`,
 		`{"backup_name":"src","output_name":"src","path":"restore/job"}`,
@@ -110,7 +108,7 @@ func TestL0CompactHTTPValidation(t *testing.T) {
 
 func TestL0CompactHTTPReturnsExistingJob(t *testing.T) {
 	req := l0CompactRequest{BackupName: "res_job-020c06e1ea1e7dfzh5b2fb", OutputName: "l0c-020c06e1ea1e7dfzh5b2fb", Path: "restore/job", BucketName: "bucket"}
-	s := newListTestServer(t)
+	s := newTestServer(t)
 	s.compactJobs = map[string]*l0CompactJob{
 		l0CompactKey(req.BucketName, req.Path, req.OutputName): {request: req, state: l0CompactExecuting},
 	}

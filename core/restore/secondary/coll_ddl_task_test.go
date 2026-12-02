@@ -44,46 +44,40 @@ func newTestDDLTask(collBackup *backuppb.CollectionBackupInfo, stream *recording
 	}
 }
 
-func TestCreateColl_CarriesSchemaVersionInMessageBody(t *testing.T) {
-	collBackup := newDDLTestCollBackup(7)
-	stream := &recordingStream{}
-	task := newTestDDLTask(collBackup, stream, zap.NewNop())
-
-	err := task.createColl(context.Background())
-	require.NoError(t, err)
-
-	createMessages := stream.messagesByType(strconv.Itoa(int(message.MessageTypeCreateCollection)))
-	require.NotEmpty(t, createMessages)
-	for _, msg := range createMessages {
-		req := &msgpb.CreateCollectionRequest{}
-		require.NoError(t, proto.Unmarshal(msg.GetPayload(), req))
-		assert.Equal(t, int32(7), req.GetCollectionSchema().GetVersion())
+func TestCreateColl_SchemaVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		version  int32
+		wantWarn bool
+	}{
+		{name: "VersionAboveZero", version: 7, wantWarn: true},
+		{name: "VersionZero", version: 0, wantWarn: false},
 	}
-}
 
-func TestCreateColl_WarnsWhenSchemaVersionAboveZero(t *testing.T) {
-	observedCore, observedLogs := observer.New(zapcore.WarnLevel)
-	collBackup := newDDLTestCollBackup(7)
-	stream := &recordingStream{}
-	task := newTestDDLTask(collBackup, stream, zap.New(observedCore))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			observedCore, observedLogs := observer.New(zapcore.WarnLevel)
+			stream := &recordingStream{}
+			task := newTestDDLTask(newDDLTestCollBackup(tc.version), stream, zap.New(observedCore))
 
-	err := task.createColl(context.Background())
-	require.NoError(t, err)
+			require.NoError(t, task.createColl(context.Background()))
 
-	warns := observedLogs.FilterLevelExact(zapcore.WarnLevel).All()
-	require.Len(t, warns, 1)
-	assert.Contains(t, warns[0].Message, "SCHEMA_VERSION_MISMATCH")
-	assert.Equal(t, int32(7), warns[0].ContextMap()["source_schema_version"])
-}
+			createMessages := stream.messagesByType(strconv.Itoa(int(message.MessageTypeCreateCollection)))
+			require.NotEmpty(t, createMessages)
+			for _, msg := range createMessages {
+				req := &msgpb.CreateCollectionRequest{}
+				require.NoError(t, proto.Unmarshal(msg.GetPayload(), req))
+				assert.Equal(t, tc.version, req.GetCollectionSchema().GetVersion())
+			}
 
-func TestCreateColl_NoWarnWhenSchemaVersionZero(t *testing.T) {
-	observedCore, observedLogs := observer.New(zapcore.WarnLevel)
-	collBackup := newDDLTestCollBackup(0)
-	stream := &recordingStream{}
-	task := newTestDDLTask(collBackup, stream, zap.New(observedCore))
-
-	err := task.createColl(context.Background())
-	require.NoError(t, err)
-
-	assert.Empty(t, observedLogs.FilterLevelExact(zapcore.WarnLevel).All())
+			warns := observedLogs.FilterLevelExact(zapcore.WarnLevel).All()
+			if tc.wantWarn {
+				require.Len(t, warns, 1)
+				assert.Contains(t, warns[0].Message, "SCHEMA_VERSION_MISMATCH")
+				assert.Equal(t, tc.version, warns[0].ContextMap()["source_schema_version"])
+			} else {
+				assert.Empty(t, warns)
+			}
+		})
+	}
 }

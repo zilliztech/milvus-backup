@@ -32,6 +32,7 @@ func TestTypeSchemaMetadataRoundTrip(t *testing.T) {
 
 	fields, err := Fields([]*backuppb.FieldSchema{&stored})
 	require.NoError(t, err)
+	require.Len(t, fields, 1)
 	assert.True(t, proto.Equal(nested, fields[0].GetTypeSchema()))
 	assert.True(t, fields[0].GetNullable())
 	assert.True(t, fields[0].GetElementNullable())
@@ -43,4 +44,24 @@ func TestTypeSchemaErrors(t *testing.T) {
 	assert.ErrorContains(t, err, "type_schema")
 	assert.ErrorContains(t, err, "labels")
 	assert.ErrorContains(t, err, "105")
+}
+
+// Metadata written before these fields existed restores as it always did: the
+// absent attributes decode to their zero values and nothing else changes.
+func TestOldMetadataHasNoStructAttributes(t *testing.T) {
+	var bak backuppb.CollectionSchema
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"name":"old","fields":[{"fieldID":100,"name":"id","data_type":5}],
+		  "struct_array_fields":[{"fieldID":101,"name":"items","fields":[{"fieldID":102,"name":"value","data_type":22,"element_type":5}]}]}`), &bak))
+	schema, err := Schema(&bak)
+	require.NoError(t, err)
+	require.Len(t, schema.GetFields(), 1)
+	assert.Nil(t, schema.GetFields()[0].GetTypeSchema())
+	assert.False(t, schema.GetFields()[0].GetElementNullable())
+	require.Len(t, schema.GetStructArrayFields(), 1)
+	require.Len(t, schema.GetStructArrayFields()[0].GetFields(), 1)
+	child := schema.GetStructArrayFields()[0].GetFields()[0]
+	assert.Equal(t, int64(102), child.GetFieldID())
+	assert.False(t, child.GetElementNullable())
+	assert.Nil(t, child.GetTypeSchema())
 }

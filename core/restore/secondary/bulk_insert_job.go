@@ -19,20 +19,15 @@ import (
 )
 
 const (
-	_bulkInsertTimeout          = 60 * time.Minute
-	_commitImportMessageType    = 45
-	_commitImportMessageVersion = 2
-)
-
-// Overridden in tests so the unknown-job path does not take a minute to
-// exercise.
-var (
+	_bulkInsertTimeout       = 60 * time.Minute
 	_bulkInsertCheckInterval = 3 * time.Second
 	// How long an import job may stay unknown to the target before the restore
 	// gives up on it. The job id travels inside the import message, so the
 	// target only knows the job once that message has been applied; the window
 	// covers the message still being in flight.
 	_bulkInsertUnknownJobTimeout = 1 * time.Minute
+	_commitImportMessageType     = 45
+	_commitImportMessageVersion  = 2
 )
 
 // bulkInsertJob is the lifecycle of one import job submitted over the replay

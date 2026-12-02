@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -84,31 +85,37 @@ func TestVolumeRetrieve(t *testing.T) {
 	})
 
 	t.Run("ConcurrentRetrieveAcrossExpirations", func(t *testing.T) {
-		var calls atomic.Int32
-		cli := &fakeCloudClient{
-			applyFn: func(_ context.Context, _, _ string) (*cloud.ApplyVolumeResp, error) {
-				n := int(calls.Add(1))
-				return volumeResp(n, time.Now().Add(2*time.Millisecond)), nil
-			},
-		}
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			cli := &fakeCloudClient{
+				applyFn: func(_ context.Context, _, _ string) (*cloud.ApplyVolumeResp, error) {
+					n := int(calls.Add(1))
+					return volumeResp(n, time.Now().Add(5*time.Second)), nil
+				},
+			}
 
-		vol := newVolume("cluster-1", "prefix-1", cli)
+			vol := newVolume("cluster-1", "prefix-1", cli)
 
-		const goroutines = 16
-		const iterations = 40
-		ctx := t.Context()
-		var wg sync.WaitGroup
-		for range goroutines {
-			wg.Go(func() {
-				for range iterations {
-					creds, err := vol.Retrieve(ctx)
-					assert.NoError(t, err)
-					assert.NotEmpty(t, creds.AccessKeyID)
-					assert.NotEmpty(t, creds.SessionToken)
-				}
-			})
-		}
-		wg.Wait()
+			const goroutines = 16
+			const iterations = 40
+			ctx := t.Context()
+			var wg sync.WaitGroup
+			for range goroutines {
+				wg.Go(func() {
+					for range iterations {
+						creds, err := vol.Retrieve(ctx)
+						if assert.NoError(t, err) {
+							assert.NotEmpty(t, creds.AccessKeyID)
+							assert.NotEmpty(t, creds.SessionToken)
+						}
+						time.Sleep(2 * time.Second)
+					}
+				})
+			}
+			wg.Wait()
+
+			assert.Greater(t, calls.Load(), int32(1))
+		})
 	})
 
 	t.Run("ApplyErrorIsReturned", func(t *testing.T) {
@@ -176,30 +183,36 @@ func TestVolumeToken(t *testing.T) {
 	})
 
 	t.Run("ConcurrentTokenAcrossExpirations", func(t *testing.T) {
-		var calls atomic.Int32
-		cli := &fakeCloudClient{
-			applyFn: func(_ context.Context, _, _ string) (*cloud.ApplyVolumeResp, error) {
-				n := int(calls.Add(1))
-				// oauth2.Token.Valid() subtracts a 10s expiryDelta, so add 2ms past that
-				// to exercise both cached RLock reads and concurrent Lock refreshes.
-				return volumeResp(n, time.Now().Add(10*time.Second+2*time.Millisecond)), nil
-			},
-		}
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			cli := &fakeCloudClient{
+				applyFn: func(_ context.Context, _, _ string) (*cloud.ApplyVolumeResp, error) {
+					n := int(calls.Add(1))
+					// oauth2.Token.Valid() subtracts a 10s expiryDelta, so add 5s past that
+					// to exercise both cached RLock reads and concurrent Lock refreshes.
+					return volumeResp(n, time.Now().Add(15*time.Second)), nil
+				},
+			}
 
-		vol := newVolume("cluster-1", "prefix-1", cli)
+			vol := newVolume("cluster-1", "prefix-1", cli)
 
-		const goroutines = 16
-		const iterations = 40
-		var wg sync.WaitGroup
-		for range goroutines {
-			wg.Go(func() {
-				for range iterations {
-					tok, err := vol.Token()
-					assert.NoError(t, err)
-					assert.NotEmpty(t, tok.AccessToken)
-				}
-			})
-		}
-		wg.Wait()
+			const goroutines = 16
+			const iterations = 40
+			var wg sync.WaitGroup
+			for range goroutines {
+				wg.Go(func() {
+					for range iterations {
+						tok, err := vol.Token()
+						if assert.NoError(t, err) && assert.NotNil(t, tok) {
+							assert.NotEmpty(t, tok.AccessToken)
+						}
+						time.Sleep(2 * time.Second)
+					}
+				})
+			}
+			wg.Wait()
+
+			assert.Greater(t, calls.Load(), int32(1))
+		})
 	})
 }

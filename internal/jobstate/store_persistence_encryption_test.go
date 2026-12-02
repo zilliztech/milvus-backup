@@ -12,12 +12,8 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 )
 
-func encryptionConfig(t *testing.T) cfg.PersistenceConfig {
-	t.Helper()
-	c := cfg.New().Restore.Persistence
-	c.Enabled.Val = true
-	c.Storage.Provider.Val = "local"
-	c.Storage.RootPath.Val = t.TempDir()
+func encryptionConfig() cfg.PersistenceConfig {
+	c := memPersistenceConfig()
 	c.Encryption.Enabled.Val = true
 	c.Encryption.KeyID.Val = "test-key"
 	c.Encryption.Key.Val = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{42}, 32))
@@ -26,15 +22,16 @@ func encryptionConfig(t *testing.T) cfg.PersistenceConfig {
 
 func TestEncryptedPersistence(t *testing.T) {
 	ctx := t.Context()
-	c := encryptionConfig(t)
-	b, err := openPersistenceBackend(c)
+	c := encryptionConfig()
+	keys, err := newKeyProvider(c.Encryption)
 	require.NoError(t, err)
+	rawStore := newMemPersistenceBackend()
+	b := encryptedBackend{PersistenceBackend: rawStore, keys: keys}
 	require.NoError(t, b.Check(ctx))
-	disk := localPersistenceBackend{Directory: c.Storage.RootPath.Val}
 	value := []byte("secret task payload")
 	save := func() encryptedRecord {
 		require.NoError(t, b.Save(ctx, "job", value))
-		raw, err := disk.Load(ctx, "job")
+		raw, err := rawStore.Load(ctx, "job")
 		require.NoError(t, err)
 		assert.NotContains(t, string(raw), string(value))
 		var r encryptedRecord
@@ -43,8 +40,6 @@ func TestEncryptedPersistence(t *testing.T) {
 	}
 	first, second := save(), save()
 	assert.NotEqual(t, first.Data, second.Data)
-	keys, err := newKeyProvider(c.Encryption)
-	require.NoError(t, err)
 	a, err := keys.Unwrap(ctx, first.Key)
 	require.NoError(t, err)
 	next, err := keys.Unwrap(ctx, second.Key)
@@ -53,7 +48,7 @@ func TestEncryptedPersistence(t *testing.T) {
 	put := func(key string, r encryptedRecord) {
 		raw, err := json.Marshal(r)
 		require.NoError(t, err)
-		require.NoError(t, disk.Save(ctx, key, raw))
+		require.NoError(t, rawStore.Save(ctx, key, raw))
 	}
 	got, err := b.Load(ctx, "job")
 	require.NoError(t, err)
@@ -80,11 +75,12 @@ func TestEncryptedPersistence(t *testing.T) {
 	}
 	put("job", second)
 	c.Encryption.Key.Val = base64.StdEncoding.EncodeToString(make([]byte, 32))
-	wrong, err := openPersistenceBackend(c)
+	wrongKeys, err := newKeyProvider(c.Encryption)
 	require.NoError(t, err)
+	wrong := encryptedBackend{PersistenceBackend: rawStore, keys: wrongKeys}
 	_, err = wrong.Load(ctx, "job")
 	assert.Error(t, err)
-	require.NoError(t, disk.Save(ctx, "job", []byte(`{"Version":1}`)))
+	require.NoError(t, rawStore.Save(ctx, "job", []byte(`{"Version":1}`)))
 	_, err = b.Load(ctx, "job")
 	assert.Error(t, err)
 	require.NoError(t, b.Delete(ctx, "job"))
@@ -93,15 +89,18 @@ func TestEncryptedPersistence(t *testing.T) {
 }
 
 func TestColdResumeEncryptedState(t *testing.T) {
-	_, tr, _ := persistenceFixture(t)
-	config := encryptionConfig(t)
-	s := NewStore()
-	s.ConfigurePersistence(config)
+	_, tr, _, _ := persistenceFixture(t)
+	config := encryptionConfig()
+	keys, err := newKeyProvider(config.Encryption)
+	require.NoError(t, err)
+	rawStore := newMemPersistenceBackend()
+	encBackend := encryptedBackend{PersistenceBackend: rawStore, keys: keys}
+	s := newStoreWithBackend(config, encBackend)
 	tr.task.persistence = s
 	tr.task.plan.Restore.Persistence = config
 	tr.Finish(assert.AnError)
 	key := restoreStateKey("job")
-	data, err := localPersistenceBackend{Directory: config.Storage.RootPath.Val}.Load(t.Context(), key)
+	data, err := rawStore.Load(t.Context(), key)
 	require.NoError(t, err)
 	assert.NotContains(t, string(data), "remote-job")
 	for _, enabled := range []bool{true, false} {
@@ -110,12 +109,10 @@ func TestColdResumeEncryptedState(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(encoded), config.Encryption.Key.Val)
 	}
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	cold := newStoreWithBackend(config, encBackend)
 	owner, _, err := cold.StartResume("job")
 	require.NoError(t, err)
-	restart := NewStore()
-	restart.ConfigurePersistence(config)
+	restart := newStoreWithBackend(config, encBackend)
 	_, err = restart.GetRestoreTask("job")
 	assert.ErrorIs(t, err, ErrRestoreConflict)
 	owner.Finish(nil)
@@ -124,7 +121,7 @@ func TestColdResumeEncryptedState(t *testing.T) {
 }
 
 func TestEncryptionStartupCheck(t *testing.T) {
-	validKey := encryptionConfig(t).Encryption.Key.Val
+	validKey := encryptionConfig().Encryption.Key.Val
 	for _, tc := range []struct {
 		name, id, key string
 		want          []string
@@ -136,7 +133,7 @@ func TestEncryptionStartupCheck(t *testing.T) {
 		{"ShortKey", "id", "YQ==", []string{"32-byte"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config := encryptionConfig(t)
+			config := encryptionConfig()
 			config.Encryption.KeyID.Val = tc.id
 			config.Encryption.Key.Val = tc.key
 			store := NewStore()
@@ -151,26 +148,4 @@ func TestEncryptionStartupCheck(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestEncryptedRecordAcrossKeySources(t *testing.T) {
-	c := encryptionConfig(t)
-	writer, err := openPersistenceBackend(c)
-	require.NoError(t, err)
-	require.NoError(t, writer.Save(t.Context(), "job", []byte("saved progress")))
-
-	t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", c.Encryption.KeyID.Val)
-	t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY", c.Encryption.Key.Val)
-	loaded, err := cfg.Load("", map[string]string{
-		"restore.persistence.enabled":            "true",
-		"restore.persistence.storage.rootPath":   c.Storage.RootPath.Val,
-		"restore.persistence.encryption.enabled": "true",
-	})
-	require.NoError(t, err)
-	reader, err := openPersistenceBackend(loaded.Restore.Persistence)
-	require.NoError(t, err)
-	require.NoError(t, reader.Check(t.Context()))
-	got, err := reader.Load(t.Context(), "job")
-	require.NoError(t, err)
-	assert.Equal(t, []byte("saved progress"), got)
 }

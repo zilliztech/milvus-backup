@@ -56,12 +56,23 @@ func TestRender_RoundTrip(t *testing.T) {
 }
 
 // Defaults round-trip too: an env-only config renders and loads back to the
-// same values.
+// same values. Azure-only identity keys stay out of a non-azure section:
+// emitting them, even empty, would fail validation on reload since a key
+// present in a file resolves as explicitly set.
 func TestRender_Defaults(t *testing.T) {
 	in, err := Load("", nil)
 	require.NoError(t, err)
 
-	assert.Equal(t, values(in), values(roundTrip(t, in)))
+	data, err := Render(in, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "accountName")
+	assert.NotContains(t, string(data), "sourceSASToken")
+
+	p := filepath.Join(t.TempDir(), "rendered.yaml")
+	require.NoError(t, os.WriteFile(p, data, 0o600))
+	out, err := Load(p, nil)
+	require.NoError(t, err)
+	assert.Equal(t, values(in), values(out))
 }
 
 func TestRender_Comment(t *testing.T) {
@@ -72,32 +83,6 @@ func TestRender_Comment(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, string(data), "# note about the mode")
-}
-
-// The etcd endpoints render as a YAML list, not the v1 comma-separated string.
-func TestRender_EtcdList(t *testing.T) {
-	c, err := Load(filepath.Join("testdata", "complete.yaml"), nil)
-	require.NoError(t, err)
-
-	data, err := Render(c, nil)
-	require.NoError(t, err)
-
-	assert.Contains(t, string(data), "- etcd-0:2379")
-	assert.Contains(t, string(data), "- etcd-1:2379")
-}
-
-// Azure-only identity keys stay out of a non-azure section: emitting them,
-// even empty, would fail validation on reload since a key present in a file
-// resolves as explicitly set.
-func TestRender_SkipsAzureOnlyKeys(t *testing.T) {
-	c, err := Load("", nil)
-	require.NoError(t, err)
-
-	data, err := Render(c, nil)
-	require.NoError(t, err)
-
-	assert.NotContains(t, string(data), "accountName")
-	assert.NotContains(t, string(data), "sourceSASToken")
 }
 
 // caCertPath must survive a render/load round trip wherever validate accepts

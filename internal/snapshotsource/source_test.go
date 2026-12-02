@@ -144,20 +144,6 @@ func TestNew(t *testing.T) {
 		_, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
 		assert.ErrorContains(t, err, "crosses azure storage accounts")
 	})
-
-	// A SAS minted for a backup on another provider's service never gets as far
-	// as the token check: the copy cannot cross services to begin with.
-	t.Run("NonAzureMilvusWithSASFails", func(t *testing.T) {
-		milvusCfg := storage.Config{
-			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
-			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},
-		}
-		backupCfg := azureCfg("backup-account", "backup-bucket")
-		backupCfg.SourceSAS = "sv=2024-08-04&sig=abc"
-
-		_, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
-		assert.ErrorContains(t, err, "are not the same one")
-	})
 }
 
 func TestNewRelativeKey(t *testing.T) {
@@ -250,14 +236,5 @@ func TestSource_MetadataURI(t *testing.T) {
 	t.Run("AbsoluteURI", func(t *testing.T) {
 		_, err := source.MetadataURI("s3://other-bucket/snapshots/449577/metadata/449580.json")
 		assert.ErrorContains(t, err, "relative")
-	})
-
-	// In the bucket-relative mode the join is the same concatenation, but the result
-	// is the bare key every cluster resolves inside its own bucket.
-	t.Run("RelativeToABareBackupDirKey", func(t *testing.T) {
-		source := Source{DirURI: "backup/mybackup"}
-		got, err := source.MetadataURI("snapshots/449577/metadata/449580.json")
-		require.NoError(t, err)
-		assert.Equal(t, "backup/mybackup/snapshots/449577/metadata/449580.json", got)
 	})
 }

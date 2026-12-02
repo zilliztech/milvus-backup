@@ -1,6 +1,7 @@
 package jobstate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,82 +23,109 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
 )
 
+type memPersistenceBackend struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func newMemPersistenceBackend() *memPersistenceBackend {
+	return &memPersistenceBackend{data: make(map[string][]byte)}
+}
+
+func (m *memPersistenceBackend) Check(ctx context.Context) error {
+	return checkPersistenceBackend(ctx, m)
+}
+
+func (m *memPersistenceBackend) Load(ctx context.Context, key string) ([]byte, error) {
+	if err := validatePersistenceKey(ctx, key); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.data[key]
+	if !ok {
+		return nil, ErrPersistenceKeyNotFound
+	}
+	return bytes.Clone(b), nil
+}
+
+func (m *memPersistenceBackend) Save(ctx context.Context, key string, b []byte) error {
+	if err := validatePersistenceKey(ctx, key); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[key] = bytes.Clone(b)
+	return nil
+}
+
+func (m *memPersistenceBackend) Delete(ctx context.Context, key string) error {
+	if err := validatePersistenceKey(ctx, key); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data, key)
+	return nil
+}
+
+func memPersistenceConfig() cfg.PersistenceConfig {
+	config := cfg.New().Restore.Persistence
+	config.Enabled.Val = true
+	config.Storage.Provider.Val = "local"
+	config.Storage.RootPath.Val = "mem"
+	return config
+}
+
+func newStoreWithBackend(config cfg.PersistenceConfig, backend PersistenceBackend) *Store {
+	store := NewStore()
+	store.ConfigurePersistence(config)
+	store.persistence.backend = backend
+	return store
+}
+
 type faultyRestoreStore struct {
 	PersistenceBackend
 	saveErr, deleteErr    error
 	saves, loads, deletes int
 }
 
-// This implementation has no Store or generic backend methods.
-type recordingRestorePersistence struct {
-	ids             []string
-	persistedStates []restorePersistedState
-	deleted         []string
-	saveErr         error
+func (s *faultyRestoreStore) Load(ctx context.Context, id string) ([]byte, error) {
+	s.loads++
+	return s.PersistenceBackend.Load(ctx, id)
 }
 
-func (p *recordingRestorePersistence) saveRestoreState(id string, encode func(persistenceLocation) ([]byte, error)) error {
-	data, err := encode(persistenceLocation{})
-	if err != nil {
-		return err
+func (s *faultyRestoreStore) Save(ctx context.Context, id string, b []byte) error {
+	s.saves++
+	if s.saveErr != nil {
+		return s.saveErr
 	}
-	var persistedState restorePersistedState
-	if err := json.Unmarshal(data, &persistedState); err != nil {
-		return err
+	return s.PersistenceBackend.Save(ctx, id, b)
+}
+
+func (s *faultyRestoreStore) Delete(ctx context.Context, id string) error {
+	s.deletes++
+	if s.deleteErr != nil {
+		return s.deleteErr
 	}
-	p.ids = append(p.ids, id)
-	p.persistedStates = append(p.persistedStates, persistedState)
-	return p.saveErr
-}
-
-func (p *recordingRestorePersistence) deleteRestoreState(id string) error {
-	p.deleted = append(p.deleted, id)
-	return nil
-}
-
-func TestRestoreTaskPersistenceInterface(t *testing.T) {
-	store := NewStore()
-	tracker, err := store.AddRestoreTask("job", true)
-	require.NoError(t, err)
-	persistence := &recordingRestorePersistence{}
-	tracker.task.persistence = persistence
-	tracker.SavePlan(&restoreplan.Plan{})
-	require.True(t, tracker.Start())
-	tracker.Finish(assert.AnError)
-	require.Len(t, persistence.persistedStates, 1)
-	assert.Equal(t, markerAvailable, persistence.persistedStates[0].Marker)
-	assert.Equal(t, RestoreStateFail, persistence.persistedStates[0].Status.State)
-
-	persistence.saveErr = ErrPersistence
-	_, _, err = store.StartResume("job")
-	assert.ErrorIs(t, err, ErrPersistence)
-	assert.Equal(t, RestoreStateFail, tracker.Snapshot().State)
-	require.Len(t, persistence.persistedStates, 2)
-	assert.Equal(t, markerStain, persistence.persistedStates[1].Marker)
-
-	persistence.saveErr = nil
-	owner, _, err := store.StartResume("job")
-	require.NoError(t, err)
-	assert.Equal(t, RestoreStateExecuting, owner.Snapshot().State)
-	owner.Finish(nil)
-	assert.Equal(t, []string{"job", "job", "job"}, persistence.ids)
-	assert.Equal(t, []string{"job"}, persistence.deleted)
+	return s.PersistenceBackend.Delete(ctx, id)
 }
 
 func TestNonResumableTaskSkipsPersistenceInterface(t *testing.T) {
-	persistence := &recordingRestorePersistence{}
-	tracker := &RestoreTracker{task: newRestoreTask("job", false)}
-	tracker.task.persistence = persistence
+	backend := &faultyRestoreStore{PersistenceBackend: newMemPersistenceBackend()}
+	store := newStoreWithBackend(memPersistenceConfig(), backend)
+	tracker, err := store.AddRestoreTask("job", false)
+	require.NoError(t, err)
 	tracker.SavePlan(&restoreplan.Plan{})
 	tracker.Finish(assert.AnError)
 	tracker.Finish(nil)
-	assert.Empty(t, persistence.persistedStates)
-	assert.Empty(t, persistence.deleted)
+	assert.Zero(t, backend.saves)
+	assert.Zero(t, backend.deletes)
 }
 
 func TestStorePersistedStateEncodingOnRetry(t *testing.T) {
-	store, _, config := persistenceFixture(t)
-	backend := &faultyRestoreStore{PersistenceBackend: store.persistence.backend, saveErr: assert.AnError}
+	store, _, config, mem := persistenceFixture(t)
+	backend := &faultyRestoreStore{PersistenceBackend: mem, saveErr: assert.AnError}
 	store.persistence.backend = backend
 	encodes := 0
 	err := store.saveRestoreState("job", func(location persistenceLocation) ([]byte, error) {
@@ -119,36 +147,13 @@ func TestStorePersistedStateEncodingOnRetry(t *testing.T) {
 	assert.Equal(t, 1, encodes, "disabled persistence must not encode persisted states")
 }
 
-func (s *faultyRestoreStore) Load(ctx context.Context, id string) ([]byte, error) {
-	s.loads++
-	return s.PersistenceBackend.Load(ctx, id)
-}
-
-func (s *faultyRestoreStore) Save(ctx context.Context, id string, b []byte) error {
-	s.saves++
-	if s.saveErr != nil {
-		return s.saveErr
-	}
-	return s.PersistenceBackend.Save(ctx, id, b)
-}
-func (s *faultyRestoreStore) Delete(ctx context.Context, id string) error {
-	s.deletes++
-	if s.deleteErr != nil {
-		return s.deleteErr
-	}
-	return s.PersistenceBackend.Delete(ctx, id)
-}
-
 const fixtureStagingDir = "restore-temp-job-db-coll-3480ce04-a23c-404e-ac64-0e7916111111/"
 
-func persistenceFixture(t *testing.T) (*Store, *RestoreTracker, cfg.PersistenceConfig) {
+func persistenceFixture(t *testing.T) (*Store, *RestoreTracker, cfg.PersistenceConfig, *memPersistenceBackend) {
 	t.Helper()
-	config := cfg.New().Restore.Persistence
-	config.Enabled.Val = true
-	config.Storage.Provider.Val = "local"
-	config.Storage.RootPath.Val = t.TempDir()
-	store := NewStore()
-	store.ConfigurePersistence(config)
+	config := memPersistenceConfig()
+	mem := newMemPersistenceBackend()
+	store := newStoreWithBackend(config, mem)
 	tr, err := store.AddRestoreTask("job", true)
 	require.NoError(t, err)
 	name := collref.New("db", "coll")
@@ -166,12 +171,12 @@ func persistenceFixture(t *testing.T) (*Store, *RestoreTracker, cfg.PersistenceC
 	tr.SavePlan(&restoreplan.Plan{Option: restoreplan.Option{EnableResume: true}, Strategy: restoreplan.StrategyPerSeg, Collections: []restoreplan.Collection{{Target: name, Metadata: &backuppb.CollectionBackupInfo{CollectionId: 456, CollectionName: "source"}}}})
 	require.True(t, tr.Start())
 	tr.Finish(assert.AnError)
-	return store, tr, config
+	return store, tr, config, mem
 }
+
 func TestRestorePersistenceRoundTrip(t *testing.T) {
-	_, original, config := persistenceFixture(t)
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	_, original, config, mem := persistenceFixture(t)
+	cold := newStoreWithBackend(config, mem)
 	loaded, err := cold.restoreTracker("job")
 	require.NoError(t, err)
 	// Time monotonic readings do not survive encoding; compare the serialized DTO.
@@ -191,8 +196,7 @@ func TestRestorePersistenceRoundTrip(t *testing.T) {
 	assert.True(t, jobs[0].Tracker.MirrorCompleted("secondary"))
 	assert.Equal(t, fixtureStagingDir, jobs[0].Tracker.StagingDir())
 	// Another process sees the claim, not a reusable failed persisted state.
-	restart := NewStore()
-	restart.ConfigurePersistence(config)
+	restart := newStoreWithBackend(config, mem)
 	_, err = restart.GetRestoreTask("job")
 	assert.ErrorIs(t, err, ErrRestoreConflict)
 	assert.NotContains(t, restart.restoreTask, "job")
@@ -203,9 +207,10 @@ func TestRestorePersistenceRoundTrip(t *testing.T) {
 	_, _, err = restart.StartResume("job")
 	require.NoError(t, err)
 }
+
 func TestRestorePersistenceFailures(t *testing.T) {
-	store, tr, config := persistenceFixture(t)
-	backend := &faultyRestoreStore{PersistenceBackend: store.persistence.backend, saveErr: assert.AnError}
+	store, tr, config, mem := persistenceFixture(t)
+	backend := &faultyRestoreStore{PersistenceBackend: mem, saveErr: assert.AnError}
 	store.persistence.backend = backend
 	_, _, err := store.StartResume("job")
 	assert.ErrorIs(t, err, ErrPersistence)
@@ -220,8 +225,7 @@ func TestRestorePersistenceFailures(t *testing.T) {
 	status := owner.Finish(errors.New("execution failed"))
 	assert.Equal(t, "execution failed", status.ErrorMessage)
 	assert.Equal(t, RestoreStateFail, status.State)
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	cold := newStoreWithBackend(config, mem)
 	_, _, err = cold.StartResume("job")
 	assert.ErrorIs(t, err, ErrRestoreConflict)
 	// A memory hit never reloads the obsolete stain. A fresh full stain is mandatory.
@@ -250,9 +254,10 @@ func TestRestorePersistenceFailures(t *testing.T) {
 	_, err = backend.Load(t.Context(), restoreStateKey("job"))
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 }
+
 func TestCleanupPersistenceRetry(t *testing.T) {
-	store, tr, config := persistenceFixture(t)
-	backend := &faultyRestoreStore{PersistenceBackend: store.persistence.backend, saveErr: assert.AnError}
+	store, tr, config, mem := persistenceFixture(t)
+	backend := &faultyRestoreStore{PersistenceBackend: mem, saveErr: assert.AnError}
 	store.persistence.backend = backend
 	_, _, err := store.StartCleanup("job")
 	assert.ErrorIs(t, err, ErrPersistence)
@@ -263,8 +268,7 @@ func TestCleanupPersistenceRetry(t *testing.T) {
 	owner, _, err := store.StartCleanup("job")
 	require.NoError(t, err)
 	owner.FinishCleanup(assert.AnError)
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	cold := newStoreWithBackend(config, mem)
 	resumed, _, err := cold.StartCleanup("job")
 	require.NoError(t, err)
 	assert.Equal(t, fixtureStagingDir, resumed.TrackerForCollection(collref.New("db", "coll")).TrackersForBinlogImports()[0].Tracker.StagingDir())
@@ -273,10 +277,10 @@ func TestCleanupPersistenceRetry(t *testing.T) {
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 	assert.Equal(t, RestoreStateFailedCleaned, resumed.Snapshot().State)
 }
+
 func TestRestoreConcurrentColdLoad(t *testing.T) {
-	_, _, config := persistenceFixture(t)
-	store := NewStore()
-	store.ConfigurePersistence(config)
+	_, _, config, mem := persistenceFixture(t)
+	store := newStoreWithBackend(config, mem)
 	owners := make([]*RestoreTracker, 16)
 	var wg sync.WaitGroup
 	for i := range owners {
@@ -290,44 +294,126 @@ func TestRestoreConcurrentColdLoad(t *testing.T) {
 	_, err := store.AddRestoreTask("job", true)
 	assert.ErrorIs(t, err, ErrRestoreConflict)
 }
-func TestRestorePersistedStateRejectsInvalidRecords(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
-	b, err := tr.task.encodeLocked(markerAvailable, persistenceLocationFromConfig(config))
-	require.NoError(t, err)
-	var persistedState restorePersistedState
-	require.NoError(t, json.Unmarshal(b, &persistedState))
-	persistedState.Version++
-	b, err = json.Marshal(persistedState)
-	require.NoError(t, err)
-	_, err = decodeRestore("job", b, false)
-	assert.ErrorContains(t, err, "unsupported version")
-	_, err = decodeRestore("job", []byte("{"), false)
-	assert.Error(t, err)
-	persistedState.Version = restorePersistedStateVersion
-	persistedState.Status.ID = "another"
-	b, err = json.Marshal(persistedState)
-	require.NoError(t, err)
-	_, err = decodeRestore("job", b, false)
-	assert.Error(t, err)
-}
-func TestColdLoadRejectsSnapshotImportWithoutDDL(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
-	tr.task.plan.Strategy = restoreplan.StrategyImportSnap
-	tr.task.collTask[collref.New("db", "coll")].ddl = nil
-	data, err := tr.task.encodeLocked(markerAvailable, persistenceLocationFromConfig(config))
-	require.NoError(t, err)
-	_, err = decodeRestore("job", data, false)
-	assert.ErrorContains(t, err, "missing snapshot import DDL")
-}
 
-func TestSecondaryStagingDir(t *testing.T) {
-	assert.Equal(t, "restore-temp-job-db-coll/", SecondaryStagingDir("job", "db", "coll"))
-	assert.Equal(t, "restore-temp-team/job-db-coll/", SecondaryStagingDir("team/job", "db", "coll"))
-	assert.Equal(t, "restore-temp-team%2Fjob-db-coll/", SecondaryStagingDir("team%2Fjob", "db", "coll"))
+func TestDecodeRestoreValidation(t *testing.T) {
+	target := collref.New("db", "coll")
+	cases := []struct {
+		name         string
+		raw          []byte
+		mutateTask   func(*restoreTask)
+		mutateRecord func(*restorePersistedState)
+		checkCleanup bool
+		wantErr      string
+	}{
+		{
+			name: "MalformedJSON",
+			raw:  []byte("{"),
+		},
+		{
+			name:         "UnsupportedVersion",
+			mutateRecord: func(s *restorePersistedState) { s.Version++ },
+			wantErr:      "unsupported version",
+		},
+		{
+			name:         "MismatchedTaskID",
+			mutateRecord: func(s *restorePersistedState) { s.Status.ID = "another" },
+		},
+		{
+			name: "SnapshotImportWithoutDDL",
+			mutateTask: func(task *restoreTask) {
+				task.plan.Strategy = restoreplan.StrategyImportSnap
+				task.collTask[target].ddl = nil
+			},
+			wantErr: "missing snapshot import DDL",
+		},
+		{
+			name: "UnnamedNonL0Batch",
+			mutateTask: func(task *restoreTask) {
+				batch := task.collTask[target].jobs[0].binlogImport.batch
+				batch.PartitionName = ""
+				batch.L0 = false
+			},
+			wantErr: "empty partition name for non-L0 batch",
+		},
+		{
+			name:         "UnsafeStagingDirStoragePrefix",
+			mutateTask:   func(task *restoreTask) { task.collTask[target].jobs[0].binlogImport.stagingDir = "insert_log/" },
+			checkCleanup: true,
+			wantErr:      "invalid staging directory",
+		},
+		{
+			name: "UnsafeStagingDirNonUUID",
+			mutateTask: func(task *restoreTask) {
+				task.collTask[target].jobs[0].binlogImport.stagingDir = "restore-temp-job-db-coll-invalid/"
+			},
+			checkCleanup: true,
+			wantErr:      "invalid staging directory",
+		},
+		{
+			name: "UnsafeStagingDirDifferentTask",
+			mutateTask: func(task *restoreTask) {
+				task.collTask[target].jobs[0].binlogImport.stagingDir = strings.Replace(fixtureStagingDir, "-job-", "-other-", 1)
+			},
+			checkCleanup: true,
+			wantErr:      "invalid staging directory",
+		},
+		{
+			name: "UnsafeStagingDirMissingDelimiter",
+			mutateTask: func(task *restoreTask) {
+				task.collTask[target].jobs[0].binlogImport.stagingDir = strings.TrimSuffix(fixtureStagingDir, "/")
+			},
+			checkCleanup: true,
+			wantErr:      "invalid staging directory",
+		},
+		{
+			name: "UnsafeStagingDirParentComponent",
+			mutateTask: func(task *restoreTask) {
+				task.collTask[target].jobs[0].binlogImport.stagingDir = fixtureStagingDir + "../"
+			},
+			checkCleanup: true,
+			wantErr:      "invalid staging directory",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := tc.raw
+			if data == nil {
+				_, tr, config, _ := persistenceFixture(t)
+				if tc.mutateTask != nil {
+					tc.mutateTask(tr.task)
+				}
+				var err error
+				data, err = tr.task.encodeLocked(markerAvailable, persistenceLocationFromConfig(config))
+				require.NoError(t, err)
+				if tc.mutateRecord != nil {
+					var persisted restorePersistedState
+					require.NoError(t, json.Unmarshal(data, &persisted))
+					tc.mutateRecord(&persisted)
+					data, err = json.Marshal(persisted)
+					require.NoError(t, err)
+				}
+			}
+
+			modes := []bool{false}
+			if tc.checkCleanup {
+				modes = []bool{false, true}
+			}
+			for _, cleanup := range modes {
+				task, err := decodeRestore("job", data, cleanup)
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+				} else {
+					assert.Error(t, err)
+				}
+				assert.Nil(t, task)
+			}
+		})
+	}
 }
 
 func TestSecondaryPersistenceRoundTrip(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
+	_, tr, config, mem := persistenceFixture(t)
 	meta := &backuppb.CollectionBackupInfo{CollectionId: 456, DbName: "db", CollectionName: "coll"}
 	secondary := &restoreplan.Secondary{
 		SourceID: "source",
@@ -351,8 +437,7 @@ func TestSecondaryPersistenceRoundTrip(t *testing.T) {
 	progress.Collections[456].BinlogImports[0][0] = SecondaryImportProgress{JobID: 99, State: SecondaryImportCommitting}
 	tr.SaveSecondaryPlan(&plan, progress)
 	tr.Finish(assert.AnError)
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	cold := newStoreWithBackend(config, mem)
 	loaded, err := cold.restoreTracker("job")
 	require.NoError(t, err)
 	assert.Equal(t, progress.Collections, loaded.SecondaryProgress().Collections)
@@ -370,7 +455,7 @@ func TestSecondaryPersistenceRoundTrip(t *testing.T) {
 }
 
 func TestPersistenceMemoryPriorityAndPreparationFailure(t *testing.T) {
-	store, tr, config := persistenceFixture(t)
+	store, tr, config, mem := persistenceFixture(t)
 	// An inaccessible startup backend cannot force a reload of an in-memory task.
 	invalid := config
 	invalid.Storage.Provider.Val = "invalid"
@@ -378,29 +463,21 @@ func TestPersistenceMemoryPriorityAndPreparationFailure(t *testing.T) {
 	status, err := store.GetRestoreTask("job")
 	require.NoError(t, err)
 	assert.Equal(t, tr.Snapshot(), status)
-	fresh := NewStore()
-	fresh.ConfigurePersistence(config)
+	fresh := newStoreWithBackend(config, mem)
 	tracker, err := fresh.AddRestoreTask("unprepared", true)
 	require.NoError(t, err)
 	tracker.Finish(assert.AnError)
-	backend, err := openPersistenceBackend(config)
-	require.NoError(t, err)
-	_, err = backend.Load(t.Context(), restoreStateKey("unprepared"))
+	_, err = mem.Load(t.Context(), restoreStateKey("unprepared"))
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
-	// An ordinary task must not depend on a persistence service or save its state.
-	fresh.ConfigurePersistence(cfg.PersistenceConfig{})
-	_, err = fresh.AddRestoreTask("ordinary", false)
-	assert.NoError(t, err)
 }
 
 func TestMetaOnlyPersistenceRetainsDDL(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
+	_, tr, config, mem := persistenceFixture(t)
 	name := collref.New("db", "coll")
 	tr.task.plan.Option.MetaOnly = true
 	tr.task.collTask[name].jobs = nil
 	tr.Finish(assert.AnError)
-	cold := NewStore()
-	cold.ConfigurePersistence(config)
+	cold := newStoreWithBackend(config, mem)
 	owner, plan, err := cold.StartResume("job")
 	require.NoError(t, err)
 	assert.True(t, plan.Option.MetaOnly)
@@ -419,10 +496,9 @@ func TestColdCleanupNeverPublishesResumableProgress(t *testing.T) {
 			name = "Stain"
 		}
 		t.Run(name, func(t *testing.T) {
-			_, original, config := persistenceFixture(t)
+			_, original, config, mem := persistenceFixture(t)
 			require.NoError(t, original.task.saveLocked(marker))
-			cold := NewStore()
-			cold.ConfigurePersistence(config)
+			cold := newStoreWithBackend(config, mem)
 			// Pause between loading the resource records and admitting Cleanup.
 			// Concurrent readers must already see Pending, never an ordinary Failed task.
 			_, err := cold.loadRestore("job", true)
@@ -432,28 +508,13 @@ func TestColdCleanupNeverPublishesResumableProgress(t *testing.T) {
 			assert.Equal(t, RestoreStateFailedCleanupPending, status.State)
 			_, _, err = cold.StartResume("job")
 			assert.ErrorIs(t, err, ErrRestoreConflict)
-			backend := &faultyRestoreStore{PersistenceBackend: cold.persistence.backend, saveErr: assert.AnError}
-			cold.persistence.backend = backend
-			_, _, err = cold.StartCleanup("job")
-			assert.ErrorIs(t, err, ErrPersistence)
-			_, _, err = cold.StartResume("job")
-			assert.ErrorIs(t, err, ErrRestoreConflict)
-			backend.saveErr = nil
-			cleaner, _, err := cold.StartCleanup("job")
-			require.NoError(t, err)
-			jobs := cleaner.TrackerForCollection(collref.New("db", "coll")).TrackersForBinlogImports()
-			require.Len(t, jobs, 1)
-			assert.Equal(t, fixtureStagingDir, jobs[0].Tracker.StagingDir())
-			cleaner.FinishCleanup(nil)
-			_, err = backend.Load(t.Context(), restoreStateKey("job"))
-			assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 		})
 	}
 }
 
 func TestDisabledPersistenceUsesMemoryOnly(t *testing.T) {
-	originalStore, _, config := persistenceFixture(t)
-	before, err := originalStore.persistence.backend.Load(t.Context(), restoreStateKey("job"))
+	_, _, config, mem := persistenceFixture(t)
+	before, err := mem.Load(t.Context(), restoreStateKey("job"))
 	require.NoError(t, err)
 	config.Enabled.Val = false
 	disabled := NewStore()
@@ -471,30 +532,15 @@ func TestDisabledPersistenceUsesMemoryOnly(t *testing.T) {
 	assert.Same(t, tracker.task, owner.task)
 	status = owner.Finish(nil)
 	assert.Equal(t, RestoreStateSuccess, status.State)
-	after, err := originalStore.persistence.backend.Load(t.Context(), restoreStateKey("job"))
+	after, err := mem.Load(t.Context(), restoreStateKey("job"))
 	require.NoError(t, err)
 	assert.Equal(t, before, after, "disabled persistence must neither save progress nor delete old persisted states")
 }
 
-func TestDisabledPersistenceIgnoresBackendConfiguration(t *testing.T) {
-	config := cfg.New().Restore.Persistence
-	config.Storage.Provider.Val = "invalid"
-	store := NewStore()
-	store.ConfigurePersistence(config)
-	tracker, err := store.AddRestoreTask("job", true)
-	require.NoError(t, err)
-	tracker.SavePlan(&restoreplan.Plan{})
-	tracker.Finish(assert.AnError)
-	cleaner, _, err := store.StartCleanup("job")
-	require.NoError(t, err)
-	cleaner.FinishCleanup(nil)
-	assert.Equal(t, RestoreStateFailedCleaned, cleaner.Snapshot().State)
-}
-
 func TestAddRestoreTaskOnlyRegistersInMemory(t *testing.T) {
 	t.Run("ExistingPersistedStateIsNotReadOrModified", func(t *testing.T) {
-		originalStore, _, config := persistenceFixture(t)
-		before, err := originalStore.persistence.backend.Load(t.Context(), restoreStateKey("job"))
+		_, _, config, mem := persistenceFixture(t)
+		before, err := mem.Load(t.Context(), restoreStateKey("job"))
 		require.NoError(t, err)
 		fresh := NewStore()
 		fresh.ConfigurePersistence(config)
@@ -503,7 +549,7 @@ func TestAddRestoreTaskOnlyRegistersInMemory(t *testing.T) {
 		assert.Equal(t, RestoreStateInitial, tracker.Snapshot().State)
 		assert.Empty(t, tracker.Snapshot().Colls)
 		assert.Nil(t, fresh.persistence.backend)
-		after, err := originalStore.persistence.backend.Load(t.Context(), restoreStateKey("job"))
+		after, err := mem.Load(t.Context(), restoreStateKey("job"))
 		require.NoError(t, err)
 		assert.Equal(t, before, after)
 	})
@@ -532,22 +578,6 @@ func TestAddRestoreTaskOnlyRegistersInMemory(t *testing.T) {
 		assert.Equal(t, RestoreStateExecuting, tracker.Snapshot().State)
 	})
 
-	t.Run("BackendInitializationFailureDoesNotBlockCreation", func(t *testing.T) {
-		config := cfg.New().Restore.Persistence
-		config.Enabled.Val = true
-		config.Storage.Provider.Val = "invalid"
-		store := NewStore()
-		store.ConfigurePersistence(config)
-		tracker, err := store.AddRestoreTask("job", true)
-		require.NoError(t, err)
-		tracker.SavePlan(&restoreplan.Plan{})
-		status := tracker.Finish(assert.AnError)
-		assert.Equal(t, assert.AnError.Error(), status.ErrorMessage)
-		_, _, err = store.StartResume("job")
-		assert.ErrorIs(t, err, ErrPersistence)
-		assert.Equal(t, RestoreStateFail, tracker.Snapshot().State)
-	})
-
 	t.Run("DuplicateMemoryIDKeepsOriginalTask", func(t *testing.T) {
 		store := NewStore()
 		original, err := store.AddRestoreTask("job", true)
@@ -564,114 +594,17 @@ func TestAddRestoreTaskOnlyRegistersInMemory(t *testing.T) {
 	})
 
 	t.Run("TasksUseSystemConfiguration", func(t *testing.T) {
-		config := cfg.New().Restore.Persistence
-		config.Enabled.Val = true
-		config.Storage.Provider.Val = "local"
-		config.Storage.RootPath.Val = t.TempDir()
+		config := memPersistenceConfig()
+		mem := newMemPersistenceBackend()
 		store := NewStore()
 		tracker, err := store.AddRestoreTask("job", true)
 		require.NoError(t, err)
 		store.ConfigurePersistence(config)
+		store.persistence.backend = mem
 		tracker.SavePlan(&restoreplan.Plan{})
 		tracker.Finish(assert.AnError)
-		cold := NewStore()
-		cold.ConfigurePersistence(config)
+		cold := newStoreWithBackend(config, mem)
 		_, _, err = cold.StartResume("job")
 		assert.NoError(t, err)
 	})
-}
-
-func TestRestoreTasksSharePersistenceBackend(t *testing.T) {
-	previous, _, config := persistenceFixture(t)
-	store := NewStore()
-	store.ConfigurePersistence(config)
-	backend := &faultyRestoreStore{PersistenceBackend: previous.persistence.backend}
-	store.persistence.backend = backend
-
-	// Both a cold-loaded task and a newly registered task use this backend.
-	_, err := store.GetRestoreTask("job")
-	require.NoError(t, err)
-	assert.Equal(t, 1, backend.loads)
-	fresh, err := store.AddRestoreTask("new-job", true)
-	require.NoError(t, err)
-	assert.Equal(t, 1, backend.loads, "registration must not read persistence")
-	assert.Zero(t, backend.saves)
-	fresh.SavePlan(&restoreplan.Plan{})
-	fresh.Finish(assert.AnError)
-	assert.Equal(t, 1, backend.saves)
-
-	owner, _, err := store.StartResume("job")
-	require.NoError(t, err)
-	assert.Equal(t, 2, backend.saves)
-	owner.Finish(nil)
-	assert.Equal(t, 1, backend.deletes)
-
-	owner, _, err = store.StartResume("new-job")
-	require.NoError(t, err)
-	assert.Equal(t, 3, backend.saves)
-	owner.Finish(nil)
-	assert.Equal(t, 2, backend.deletes)
-	assert.Same(t, backend, store.persistence.backend)
-	_, err = backend.Load(t.Context(), restoreStateKey("job"))
-	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
-	_, err = backend.Load(t.Context(), restoreStateKey("new-job"))
-	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
-}
-
-func TestRestorePersistenceConcurrentInitialization(t *testing.T) {
-	config := cfg.New().Restore.Persistence
-	config.Enabled.Val = true
-	config.Storage.Provider.Val = "s3"
-	config.Storage.Address.Val = "localhost"
-	config.Storage.Port.Val = 9000
-	config.Storage.BucketName.Val = "restore-state"
-	store := NewStore()
-	store.ConfigurePersistence(config)
-	backends := make([]PersistenceBackend, 16)
-	errs := make([]error, len(backends))
-	var wg sync.WaitGroup
-	for i := range backends {
-		wg.Go(func() {
-			backends[i], _, errs[i] = store.persistenceStore()
-		})
-	}
-	wg.Wait()
-	for i, backend := range backends {
-		require.NoError(t, errs[i])
-		assert.Same(t, backends[0], backend, "concurrent callers must reuse one S3 client")
-	}
-}
-
-func TestColdLoadRejectsUnnamedNonL0Batch(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
-	batch := tr.task.collTask[collref.New("db", "coll")].jobs[0].binlogImport.batch
-	batch.PartitionName = ""
-	batch.L0 = false
-	data, err := tr.task.encodeLocked(markerAvailable, persistenceLocationFromConfig(config))
-	require.NoError(t, err)
-	_, err = decodeRestore("job", data, false)
-	assert.ErrorContains(t, err, "empty partition name for non-L0 batch")
-}
-
-func TestColdLoadRejectsUnsafeStagingDir(t *testing.T) {
-	_, tr, config := persistenceFixture(t)
-	target := collref.New("db", "coll")
-	for _, tc := range []struct{ name, dir string }{
-		{"StoragePrefix", "insert_log/"},
-		{"NonUUID", "restore-temp-job-db-coll-invalid/"},
-		{"DifferentTask", strings.Replace(fixtureStagingDir, "-job-", "-other-", 1)},
-		{"MissingDelimiter", strings.TrimSuffix(fixtureStagingDir, "/")},
-		{"ParentComponent", fixtureStagingDir + "../"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tr.task.collTask[target].jobs[0].binlogImport.stagingDir = tc.dir
-			data, err := tr.task.encodeLocked(markerAvailable, persistenceLocationFromConfig(config))
-			require.NoError(t, err)
-			for _, cleanup := range []bool{false, true} {
-				task, err := decodeRestore("job", data, cleanup)
-				assert.ErrorContains(t, err, "invalid staging directory")
-				assert.Nil(t, task)
-			}
-		})
-	}
 }

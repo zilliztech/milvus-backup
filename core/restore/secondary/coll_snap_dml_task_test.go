@@ -23,7 +23,7 @@ func newTestSnapDMLTask(t *testing.T, collBackup *backuppb.CollectionBackupInfo,
 	args := snapDMLTaskArgs{
 		TaskID:    "task-1",
 		PchTS:     newTestPchTS(collBackup.GetVirtualChannelNames()),
-		StreamCli: stream, RestfulCli: &completedRestful{},
+		StreamCli: stream, RestfulCli: &fakeRestful{},
 	}
 	task, err := newCollSnapDMLTask(args, collBackup,
 		"s3://backup-bucket/backup/mybackup/bundle/snapshots/123/metadata/456.json",
@@ -186,7 +186,7 @@ func TestCollSnapDMLTask_Execute_CommitsOverTheStream(t *testing.T) {
 	}, nil)
 	stream := &recordingStream{}
 	task := newTestSnapDMLTask(t, collBackup, stream)
-	restful := &sequencedRestful{states: []milvus.ImportState{
+	restful := &fakeRestful{states: []milvus.ImportState{
 		milvus.ImportStateUncommitted,
 		milvus.ImportStateCompleted,
 	}}
@@ -201,14 +201,14 @@ func TestCollSnapDMLTask_Execute_CommitsOverTheStream(t *testing.T) {
 	importType := strconv.Itoa(int(message.MessageTypeImport))
 	commitType := strconv.Itoa(_commitImportMessageType)
 	assert.Equal(t, []string{importType, importType, commitType, commitType}, messageTypes)
-	assert.Equal(t, 2, restful.calls)
+	assert.Equal(t, 2, restful.callCount())
 }
 
 func TestCollSnapDMLTask_Execute_FailedJob(t *testing.T) {
 	collBackup := newTestCollBackup(newTestVChannels(), nil, nil)
 	stream := &recordingStream{}
 	task := newTestSnapDMLTask(t, collBackup, stream)
-	task.restfulCli = &sequencedRestful{states: []milvus.ImportState{milvus.ImportStateFailed}}
+	task.restfulCli = &fakeRestful{states: []milvus.ImportState{milvus.ImportStateFailed}}
 
 	err := task.Execute(context.Background())
 	assert.ErrorContains(t, err, "bulk insert failed")

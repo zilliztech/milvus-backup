@@ -81,10 +81,20 @@ func TestListResolve(t *testing.T) {
 }
 
 func TestListDisplay(t *testing.T) {
-	l := newList()
-	require.NoError(t, l.Resolve(&Source{}))
+	t.Run("CommaJoined", func(t *testing.T) {
+		l := &List{Val: []string{"a:2379", "b:2379"}, Used: Used{Kind: SourceConfigFile, Key: "milvus.etcd.endpoints"}}
 
-	entry := l.Display("Milvus.Etcd.Endpoints")
-	assert.Equal(t, "Milvus.Etcd.Endpoints", entry.Name)
-	assert.Equal(t, "localhost:2379", entry.Value)
+		entry := l.Display("Milvus.Etcd.Endpoints")
+		assert.Equal(t, "Milvus.Etcd.Endpoints", entry.Name)
+		assert.Equal(t, "a:2379,b:2379", entry.Value)
+		assert.Equal(t, SourceConfigFile, entry.Source)
+		assert.Equal(t, "milvus.etcd.endpoints", entry.SourceKey)
+	})
+
+	t.Run("SecretMasked", func(t *testing.T) {
+		l := &List{Val: []string{"s1", "s2"}, Opts: SecretValue, Used: Used{Kind: SourceEnv, Key: "secret_list"}}
+
+		entry := l.Display("Secret.List")
+		assert.Equal(t, "****", entry.Value)
+	})
 }

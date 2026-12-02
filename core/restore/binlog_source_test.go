@@ -1,7 +1,6 @@
 package restore
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -16,13 +15,18 @@ import (
 
 // newTestStorageClient builds a storage client of the given provider without
 // touching any backend: a configured region keeps construction off the network.
-func newTestStorageClient(t *testing.T, provider string) storage.Client {
-	cli, err := storage.NewClient(context.Background(), storage.Config{
+func newTestStorageClient(t *testing.T, provider string, bucket ...string) storage.Client {
+	t.Helper()
+	storeCfg := storage.Config{
 		Provider:   provider,
 		Endpoint:   "localhost:9000",
 		Region:     "us-east-1",
 		Credential: storage.Credential{Type: storage.Static, AK: "a", SK: "b"},
-	})
+	}
+	if len(bucket) > 0 {
+		storeCfg.Bucket = bucket[0]
+	}
+	cli, err := storage.NewClient(t.Context(), storeCfg)
 	require.NoError(t, err)
 	return cli
 }
@@ -45,7 +49,7 @@ func segs10() []*backuppb.SegmentBackupInfo {
 }
 
 func TestL0DirGroups(t *testing.T) {
-	src := newBinlogSource(&backuppb.CollectionBackupInfo{CollectionId: 1}, &Option{}, "backup/", nil, zap.NewNop())
+	src := newBinlogSource(&backuppb.CollectionBackupInfo{CollectionId: 1}, &Option{}, t.TempDir()+"/", nil, zap.NewNop())
 
 	groups, err := src.l0DirGroups(segs10())
 	require.NoError(t, err)
@@ -67,7 +71,7 @@ func TestNotL0DirGroups(t *testing.T) {
 		return newBinlogSource(
 			&backuppb.CollectionBackupInfo{CollectionId: 1},
 			option,
-			"backup/",
+			t.TempDir()+"/",
 			newTestStorageClient(t, cfg.ProviderLocal),
 			zap.NewNop())
 	}
@@ -81,7 +85,7 @@ func TestNotL0DirGroups(t *testing.T) {
 			part.SegmentBackups = append(part.SegmentBackups, seg)
 		}
 
-		groups, err := src.notL0DirGroups(context.Background(), part)
+		groups, err := src.notL0DirGroups(t.Context(), part)
 		require.NoError(t, err)
 
 		// one group per (vchannel, storage version) pair, 5 dirs each; no
@@ -106,7 +110,7 @@ func TestNotL0DirGroups(t *testing.T) {
 		part := &backuppb.PartitionBackupInfo{PartitionId: 1, PartitionName: "p1", Size: 10}
 		part.SegmentBackups = segs10()
 
-		groups, err := src.notL0DirGroups(context.Background(), part)
+		groups, err := src.notL0DirGroups(t.Context(), part)
 		require.NoError(t, err)
 
 		require.Len(t, groups, 1)
@@ -123,7 +127,7 @@ func TestNotL0DirGroups(t *testing.T) {
 		part := &backuppb.PartitionBackupInfo{PartitionId: 1}
 		part.SegmentBackups = segs10()
 
-		_, err := src.notL0DirGroups(context.Background(), part)
+		_, err := src.notL0DirGroups(t.Context(), part)
 		assert.ErrorContains(t, err, "truncate binlog by ts is not supported")
 	})
 }

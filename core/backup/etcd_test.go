@@ -3,13 +3,46 @@ package backup
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+// fakeKV implements etcdReader with an in-memory map for prefix Get and a
+// healthy Status. Any other method would panic via the embedded nil interface,
+// surfacing accidental use.
+type fakeKV struct {
+	clientv3.KV
+
+	data map[string][]byte
+
+	// gotKeys records every prefix asked for, so a test can assert which
+	// collections were read rather than only what came back.
+	gotKeys []string
+}
+
+func (f *fakeKV) Get(_ context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	f.gotKeys = append(f.gotKeys, key)
+
+	resp := &clientv3.GetResponse{}
+	for k, v := range f.data {
+		if strings.HasPrefix(k, key) {
+			resp.Kvs = append(resp.Kvs, &mvccpb.KeyValue{Key: []byte(k), Value: v})
+		}
+	}
+
+	return resp, nil
+}
+
+func (f *fakeKV) Status(context.Context, string) (*clientv3.StatusResponse, error) {
+	return &clientv3.StatusResponse{}, nil
+}
 
 // blockingEtcd stands in for an endpoint that accepts the connection and then
 // never answers -- the failure mode reported in #1216. Every call returns only
@@ -74,15 +107,16 @@ func TestEtcdMeta_Probe(t *testing.T) {
 	})
 
 	t.Run("SilentEndpointDoesNotBlock", func(t *testing.T) {
-		etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
-		etcd.timeout = 100 * time.Millisecond
+		synctest.Test(t, func(t *testing.T) {
+			etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
 
-		start := time.Now()
-		err := etcd.probe(context.Background())
-		require.Error(t, err)
-		assert.Less(t, time.Since(start), time.Second)
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Contains(t, err.Error(), "127.0.0.1:2379")
+			start := time.Now()
+			err := etcd.probe(context.Background())
+			require.Error(t, err)
+			assert.Equal(t, _etcdRequestTimeout, time.Since(start))
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Contains(t, err.Error(), "127.0.0.1:2379")
+		})
 	})
 
 	t.Run("NoEndpoint", func(t *testing.T) {
@@ -93,16 +127,17 @@ func TestEtcdMeta_Probe(t *testing.T) {
 
 func TestEtcdMeta_GetPrefix(t *testing.T) {
 	t.Run("SilentEndpointDoesNotBlock", func(t *testing.T) {
-		etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
-		etcd.timeout = 100 * time.Millisecond
+		synctest.Test(t, func(t *testing.T) {
+			etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
 
-		start := time.Now()
-		_, err := etcd.getPrefix(context.Background(), "by-dev/meta/field-index/1/")
-		require.Error(t, err)
-		assert.Less(t, time.Since(start), time.Second)
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Contains(t, err.Error(), "127.0.0.1:2379")
-		assert.Contains(t, err.Error(), "by-dev/meta/field-index/1/")
+			start := time.Now()
+			_, err := etcd.getPrefix(context.Background(), "by-dev/meta/field-index/1/")
+			require.Error(t, err)
+			assert.Equal(t, _etcdRequestTimeout, time.Since(start))
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Contains(t, err.Error(), "127.0.0.1:2379")
+			assert.Contains(t, err.Error(), "by-dev/meta/field-index/1/")
+		})
 	})
 }
 
@@ -118,11 +153,11 @@ func TestEtcdMeta_ProbeWithRealClient(t *testing.T) {
 	defer cli.Close()
 
 	etcd := newEtcdMeta(cli, []string{endpoint})
-	etcd.timeout = time.Second
+	etcd.timeout = 100 * time.Millisecond
 
 	start := time.Now()
 	err = etcd.probe(context.Background())
 	require.Error(t, err)
-	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Less(t, time.Since(start), time.Second)
 	assert.Contains(t, err.Error(), endpoint)
 }

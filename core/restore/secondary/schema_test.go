@@ -16,7 +16,7 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 )
 
-func structEvolvedSchema(t *testing.T) *backuppb.CollectionSchema {
+func structEvolvedSchema(t *testing.T) (*backuppb.CollectionSchema, []byte) {
 	t.Helper()
 	nested, err := proto.Marshal(&schemapb.TypeSchema{Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
 		Kind:     &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64}}},
@@ -34,24 +34,19 @@ func structEvolvedSchema(t *testing.T) *backuppb.CollectionSchema {
 			{FieldID: 105, Name: "value", DataType: backuppb.DataType_Array, ElementType: backuppb.DataType_Array,
 				ElementNullable: true, Nullable: true, TypeSchema: nested},
 		}}},
-	}
+	}, nested
 }
 
 // A secondary restore bypasses the proxy, so its WAL messages must already
 // carry the struct attributes the primary path gets from the server-side
 // qualification: element_nullable and the recursive type_schema.
 func TestSecondaryMessagesCarryStructSchema(t *testing.T) {
-	nested, err := proto.Marshal(&schemapb.TypeSchema{Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
-		Kind:     &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{Kind: &schemapb.TypeSchema_LeafType{LeafType: schemapb.DataType_Int64}}},
-		Nullable: true,
-	}}, Nullable: true})
-	require.NoError(t, err)
-
 	for _, name := range []string{"CollectionDDL", "BinlogImport", "SnapshotImport"} {
 		t.Run(name, func(t *testing.T) {
 			stream := &recordingStream{}
 			coll := newTestCollBackup(newTestVChannels(), []*backuppb.PartitionBackupInfo{{PartitionId: 10, PartitionName: "_default"}}, nil)
-			coll.Schema = structEvolvedSchema(t)
+			var nested []byte
+			coll.Schema, nested = structEvolvedSchema(t)
 
 			switch name {
 			case "CollectionDDL":
@@ -96,6 +91,7 @@ func TestSecondaryMessagesCarryStructSchema(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, nested, got, name)
 
+				require.Len(t, schema.GetStructArrayFields(), 1, name)
 				structure := schema.GetStructArrayFields()[0]
 				require.Len(t, structure.GetFields(), 1)
 				sub := structure.GetFields()[0]

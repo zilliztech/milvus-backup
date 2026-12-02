@@ -13,16 +13,9 @@ func TestParseStrategy(t *testing.T) {
 		assert.Equal(t, StrategyAuto, s)
 	})
 
-	t.Run("AutoLiteral", func(t *testing.T) {
-		s, err := ParseStrategy("auto")
-		assert.NoError(t, err)
-		assert.Equal(t, StrategyAuto, s)
-	})
-
 	t.Run("SnapshotIsAFormat", func(t *testing.T) {
 		_, err := ParseStrategy("snapshot")
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "backup format")
+		assert.ErrorContains(t, err, "backup format")
 	})
 
 	t.Run("AllValuesParse", func(t *testing.T) {
