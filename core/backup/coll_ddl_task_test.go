@@ -25,7 +25,7 @@ func TestCollDDLTask_convSchema(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name:               "name",
 		Description:        "description",
-		AutoID:             true,
+		AutoID:             true, //nolint:staticcheck // SA1019: testing deprecated field
 		EnableDynamicField: true,
 		Version:            7,
 		Properties:         []*commonpb.KeyValuePair{{Key: "k1", Value: "v1"}, {Key: "k2", Value: "v2"}},

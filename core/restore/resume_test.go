@@ -363,7 +363,7 @@ func (s *blockedResumeServer) Connect(ctx context.Context, _ *milvuspb.ConnectRe
 	}
 	select {
 	case <-s.release:
-		return &milvuspb.ConnectResponse{Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_UnexpectedError, Reason: "injected execution failure"}}, nil
+		return &milvuspb.ConnectResponse{Status: &commonpb.Status{Code: 1, Reason: "injected execution failure"}}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
