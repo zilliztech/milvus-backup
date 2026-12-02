@@ -84,12 +84,15 @@ func DeleteWithCallback(ctx context.Context, cli Client, prefix string, onDelete
 	}
 
 	if bd, ok := cli.(batchDeleter); ok {
-		err := deleteInBatches(ctx, cli, bd, prefix, onDeleted)
-		if !errors.Is(err, errBatchDeleteUnsupported) {
+		switch err := deleteInBatches(ctx, cli, bd, prefix, onDeleted); {
+		case err == nil:
+			return nil
+		case errors.Is(err, errBatchDeleteUnsupported):
+			log.Warn("storage: multi-object delete unsupported, degrade to per-key deletion",
+				zap.String("prefix", prefix), zap.Error(err))
+		default:
 			return err
 		}
-		log.Warn("storage: multi-object delete unsupported, degrade to per-key deletion",
-			zap.String("prefix", prefix), zap.Error(err))
 	}
 
 	return deletePerKey(ctx, cli, prefix, onDeleted)
