@@ -11,64 +11,42 @@ import (
 )
 
 func TestGetBackupTaskExecute(t *testing.T) {
-	t.Run("ByName", func(t *testing.T) {
-		mgr := jobstate.NewStore()
-		_, err := mgr.AddBackupTask("task-1", "backup1")
-		require.NoError(t, err)
+	mgr := jobstate.NewStore()
+	_, err := mgr.AddBackupTask("task-1", "backup1")
+	require.NoError(t, err)
+	_, err = mgr.AddBackupTask("task-2", "backup2")
+	require.NoError(t, err)
+	uc := NewGetBackupTask(mgr)
 
-		uc := NewGetBackupTask(mgr)
-		task, err := uc.Execute(context.Background(), GetBackupTaskRequest{Name: "backup1"})
+	tests := []struct {
+		name      string
+		req       GetBackupTaskRequest
+		wantID    string
+		wantName  string
+		wantErr   bool
+		wantErrIs error
+	}{
+		{"ByName", GetBackupTaskRequest{Name: "backup1"}, "task-1", "backup1", false, nil},
+		{"ByID", GetBackupTaskRequest{ID: "task-1"}, "task-1", "backup1", false, nil},
+		{"IDWinsOverName", GetBackupTaskRequest{ID: "task-1", Name: "backup2"}, "task-1", "backup1", false, nil},
+		{"UnknownNameIsTaskNotFound", GetBackupTaskRequest{Name: "unknown"}, "", "", true, jobstate.ErrTaskNotFound},
+		{"UnknownIDIsTaskNotFound", GetBackupTaskRequest{ID: "unknown"}, "", "", true, jobstate.ErrTaskNotFound},
+		{"RejectsEmptyNameAndID", GetBackupTaskRequest{}, "", "", true, nil},
+	}
 
-		require.NoError(t, err)
-		assert.Equal(t, "task-1", task.ID)
-		assert.Equal(t, "backup1", task.Name)
-	})
-
-	t.Run("ByID", func(t *testing.T) {
-		mgr := jobstate.NewStore()
-		_, err := mgr.AddBackupTask("task-1", "backup1")
-		require.NoError(t, err)
-
-		uc := NewGetBackupTask(mgr)
-		task, err := uc.Execute(context.Background(), GetBackupTaskRequest{ID: "task-1"})
-
-		require.NoError(t, err)
-		assert.Equal(t, "task-1", task.ID)
-	})
-
-	t.Run("IDWinsOverName", func(t *testing.T) {
-		mgr := jobstate.NewStore()
-		_, err := mgr.AddBackupTask("task-1", "backup1")
-		require.NoError(t, err)
-		_, err = mgr.AddBackupTask("task-2", "backup2")
-		require.NoError(t, err)
-
-		uc := NewGetBackupTask(mgr)
-		task, err := uc.Execute(context.Background(), GetBackupTaskRequest{ID: "task-1", Name: "backup2"})
-
-		require.NoError(t, err)
-		assert.Equal(t, "task-1", task.ID)
-		assert.Equal(t, "backup1", task.Name)
-	})
-
-	t.Run("UnknownNameIsTaskNotFound", func(t *testing.T) {
-		uc := NewGetBackupTask(jobstate.NewStore())
-		_, err := uc.Execute(context.Background(), GetBackupTaskRequest{Name: "backup1"})
-
-		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
-	})
-
-	t.Run("UnknownIDIsTaskNotFound", func(t *testing.T) {
-		uc := NewGetBackupTask(jobstate.NewStore())
-		_, err := uc.Execute(context.Background(), GetBackupTaskRequest{ID: "task-1"})
-
-		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
-	})
-
-	t.Run("RejectsEmptyNameAndID", func(t *testing.T) {
-		uc := NewGetBackupTask(jobstate.NewStore())
-		_, err := uc.Execute(context.Background(), GetBackupTaskRequest{})
-
-		assert.Error(t, err)
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task, err := uc.Execute(context.Background(), tt.req)
+			if tt.wantErr {
+				require.Error(t, err)
+				if tt.wantErrIs != nil {
+					assert.ErrorIs(t, err, tt.wantErrIs)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, task.ID)
+			assert.Equal(t, tt.wantName, task.Name)
+		})
+	}
 }

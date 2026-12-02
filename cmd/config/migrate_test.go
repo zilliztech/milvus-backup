@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,16 +45,16 @@ func TestMigrate_StdoutIsCleanDocument(t *testing.T) {
 	stdout, _, err := runMigrate(t, writeV1(t, "milvus:\n  address: milvus-proxy\n"))
 	require.NoError(t, err)
 
-	assert.True(t, len(stdout) > 0)
-	assert.Equal(t, "configVersion: v2", stdout[:len("configVersion: v2")])
+	assert.True(t, strings.HasPrefix(stdout, "configVersion: v2"), "stdout should start with v2 header: %q", stdout)
 	assert.Contains(t, stdout, "address: milvus-proxy")
 }
 
 func TestMigrate_Output(t *testing.T) {
 	src := writeV1(t, "milvus:\n  address: milvus-proxy\n")
-	out := filepath.Join(t.TempDir(), "v2.yaml")
 
 	t.Run("WritesFile", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "v2.yaml")
+
 		stdout, stderr, err := runMigrate(t, src, "--output", out)
 		require.NoError(t, err)
 
@@ -66,14 +67,28 @@ func TestMigrate_Output(t *testing.T) {
 	})
 
 	t.Run("RefusesToOverwriteWithoutForce", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "v2.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("existing"), 0o600))
+
 		_, _, err := runMigrate(t, src, "--output", out)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "already exists")
+
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		assert.Equal(t, "existing", string(data))
 	})
 
 	t.Run("ForceOverwrites", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "v2.yaml")
+		require.NoError(t, os.WriteFile(out, []byte("existing"), 0o600))
+
 		_, _, err := runMigrate(t, src, "--output", out, "--force")
 		require.NoError(t, err)
+
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "configVersion: v2")
 	})
 }
 

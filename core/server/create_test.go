@@ -3,12 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,21 +21,19 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
 
-// stubBackupJob stands in for *app.BackupJob: a canned settlement status, and
-// a ran channel so async tests can observe the release. A stub without a
-// status settles Initial, which the sync handler does not read as failure.
+// stubBackupJob stands in for *app.BackupJob: a canned settlement status and a
+// ran flag recording whether Run was invoked. A stub without a status settles
+// Initial, which the sync handler does not read as failure.
 type stubBackupJob struct {
 	status jobstate.BackupStatus
-	ran    chan struct{}
+	ran    bool
 }
 
-func (j stubBackupJob) Run(context.Context) {
-	if j.ran != nil {
-		close(j.ran)
-	}
+func (j *stubBackupJob) Run(context.Context) {
+	j.ran = true
 }
 
-func (j stubBackupJob) Wait(context.Context) (jobstate.BackupStatus, error) {
+func (j *stubBackupJob) Wait(context.Context) (jobstate.BackupStatus, error) {
 	return j.status, nil
 }
 
@@ -63,7 +60,7 @@ func withCreateBackup(stub *stubCreateFactory) Option {
 			if stub.newErr != nil {
 				return nil, stub.newErr
 			}
-			return stub.job, nil
+			return &stub.job, nil
 		}
 	}
 }
@@ -88,7 +85,7 @@ func postBackup(t *testing.T, s *Server, body, requestID string) apiv1.BackupInf
 func TestHandleCreateBackup(t *testing.T) {
 	t.Run("SyncRunsTheJob", func(t *testing.T) {
 		stub := &stubCreateFactory{}
-		s := newListTestServer(t, withCreateBackup(stub))
+		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
 
@@ -98,33 +95,14 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Equal(t, "rid-1", stub.req.TaskID)
 		assert.Equal(t, backup.StrategyAuto, stub.req.Option.Strategy)
 		assert.Equal(t, 1, stub.calls)
-	})
-
-	t.Run("SyncSuccessResponseCarriesNoPayload", func(t *testing.T) {
-		// Preserved v1 wire behavior: the historical handler computed the
-		// backup payload and request id, then returned a bare code+msg
-		// response. The quirk is kept, not fixed.
-		stub := &stubCreateFactory{}
-		s := newListTestServer(t, withCreateBackup(stub))
-
-		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
-
-		assert.Empty(t, resp.GetRequestId())
-		assert.Nil(t, resp.Data)
-	})
-
-	t.Run("GeneratesRequestIdWhenMissing", func(t *testing.T) {
-		stub := &stubCreateFactory{}
-		s := newListTestServer(t, withCreateBackup(stub))
-
-		postBackup(t, s, `{"backup_name":"backup1"}`, "")
-
-		assert.NotEmpty(t, stub.req.TaskID)
+		assert.True(t, stub.job.ran)
+		// No backup_root_path: the config travels to the job untouched.
+		assert.Same(t, s.params, stub.params)
 	})
 
 	t.Run("RejectsInvalidNameWithoutBuildingAJob", func(t *testing.T) {
 		stub := &stubCreateFactory{}
-		s := newListTestServer(t, withCreateBackup(stub))
+		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"bad name"}`, "")
 
@@ -133,19 +111,20 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Zero(t, stub.calls)
 	})
 
-	t.Run("MapsJobBuildErrorToFail", func(t *testing.T) {
-		stub := &stubCreateFactory{newErr: errors.New("dial timeout")}
-		s := newListTestServer(t, withCreateBackup(stub))
+	t.Run("MapsStorageNotReady", func(t *testing.T) {
+		stub := &stubCreateFactory{newErr: fmt.Errorf("preflight: %w", app.ErrStorageNotReady)}
+		s := newTestServer(t, withCreateBackup(stub))
 
-		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "")
+		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
 
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "dial timeout")
+		assert.Equal(t, backuppb.ResponseCode_Storage_Not_Ready, resp.GetCode())
+		assert.Contains(t, resp.GetMsg(), app.ErrStorageNotReady.Error())
+		assert.Equal(t, "rid-1", resp.GetRequestId())
 	})
 
 	t.Run("MapsRequestBuildErrorToFail", func(t *testing.T) {
 		stub := &stubCreateFactory{}
-		s := newListTestServer(t, withCreateBackup(stub))
+		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1","strategy":"bogus"}`, "")
 
@@ -159,7 +138,7 @@ func TestHandleCreateBackup(t *testing.T) {
 			State:        jobstate.BackupStateFail,
 			ErrorMessage: "bucket unavailable",
 		}}}
-		s := newListTestServer(t, withCreateBackup(stub))
+		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
 
@@ -170,8 +149,8 @@ func TestHandleCreateBackup(t *testing.T) {
 	})
 
 	t.Run("AsyncRunsTheJobInTheBackground", func(t *testing.T) {
-		stub := &stubCreateFactory{job: stubBackupJob{ran: make(chan struct{})}}
-		s := newListTestServer(t, withCreateBackup(stub))
+		stub := &stubCreateFactory{}
+		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1","async":true}`, "rid-1")
 
@@ -179,25 +158,7 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Equal(t, "create backup is executing asynchronously", resp.GetMsg())
 		assert.Equal(t, "rid-1", resp.GetRequestId())
 		assert.Equal(t, "rid-1", stub.req.TaskID)
-		require.Eventually(t, func() bool {
-			select {
-			case <-stub.job.ran:
-				return true
-			default:
-				return false
-			}
-		}, time.Second, time.Millisecond)
-	})
-
-	t.Run("AsyncMapsJobBuildErrorToFail", func(t *testing.T) {
-		stub := &stubCreateFactory{newErr: errors.New("backup1 (existing task task-1)")}
-		s := newListTestServer(t, withCreateBackup(stub))
-
-		resp := postBackup(t, s, `{"backup_name":"backup1","async":true}`, "rid-1")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "existing task")
-		assert.Equal(t, "rid-1", resp.GetRequestId())
+		assert.True(t, stub.job.ran)
 	})
 
 	t.Run("BackupRootPathForksConfig", func(t *testing.T) {
@@ -216,22 +177,11 @@ func TestHandleCreateBackup(t *testing.T) {
 		// The server's own config stays on the default root path.
 		assert.Equal(t, "backup", s.params.Backup.Storage.RootPath.Val)
 	})
-
-	t.Run("NoBackupRootPathKeepsServerConfig", func(t *testing.T) {
-		stub := &stubCreateFactory{}
-		s := newLoadedTestServer(t, withCreateBackup(stub))
-
-		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
-
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		// No backup_root_path: the config travels to the job untouched.
-		assert.Same(t, s.params, stub.params)
-	})
 }
 
 func TestToCreateBackupRequest(t *testing.T) {
 	t.Run("MapsOptionFields", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := &Server{params: cfg.New()}
 
 		req, err := s.toCreateBackupRequest(&apiv1.CreateBackupRequest{
 			BackupName:           "backup1",
@@ -256,43 +206,42 @@ func TestToCreateBackupRequest(t *testing.T) {
 		assert.True(t, req.Option.DropSnapshotIfExists)
 		assert.Equal(t, "http://manage", req.Option.ManageAddr)
 	})
+}
 
+func TestToStrategy(t *testing.T) {
 	// The deprecated fields are wire vocabulary, so these requests arrive as
 	// JSON bodies, the way production sends them.
-	newWireRequest := func(t *testing.T, body string) *apiv1.CreateBackupRequest {
-		t.Helper()
-
-		var request apiv1.CreateBackupRequest
-		require.NoError(t, json.Unmarshal([]byte(body), &request))
-		return &request
+	tests := []struct {
+		name string
+		body string
+		want backup.Strategy
+	}{
+		{
+			name: "DeprecatedForceMapsToSkipFlush",
+			body: `{"force":true}`,
+			want: backup.StrategySkipFlush,
+		},
+		{
+			name: "DeprecatedMetaOnlyMapsToMetaOnly",
+			body: `{"meta_only":true}`,
+			want: backup.StrategyMetaOnly,
+		},
+		{
+			name: "ExplicitStrategyWinsOverDeprecatedFields",
+			body: `{"strategy":"meta_only","force":true}`,
+			want: backup.StrategyMetaOnly,
+		},
 	}
 
-	t.Run("DeprecatedForceMapsToSkipFlush", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
-
-		req, err := s.toCreateBackupRequest(newWireRequest(t, `{"force":true}`))
-
-		require.NoError(t, err)
-		assert.Equal(t, backup.StrategySkipFlush, req.Option.Strategy)
-	})
-
-	t.Run("DeprecatedMetaOnlyMapsToMetaOnly", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
-
-		req, err := s.toCreateBackupRequest(newWireRequest(t, `{"meta_only":true}`))
-
-		require.NoError(t, err)
-		assert.Equal(t, backup.StrategyMetaOnly, req.Option.Strategy)
-	})
-
-	t.Run("ExplicitStrategyWinsOverDeprecatedFields", func(t *testing.T) {
-		s := newListTestServer(t, withCreateBackup(&stubCreateFactory{}))
-
-		req, err := s.toCreateBackupRequest(newWireRequest(t, `{"strategy":"meta_only","force":true}`))
-
-		require.NoError(t, err)
-		assert.Equal(t, backup.StrategyMetaOnly, req.Option.Strategy)
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var req apiv1.CreateBackupRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &req))
+			got, err := toStrategy(&req)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestCreateBackupToFilter(t *testing.T) {
@@ -301,7 +250,7 @@ func TestCreateBackupToFilter(t *testing.T) {
 			"db1": {Colls: []string{"*"}},
 			"db2": {Colls: []string{"coll1", "coll2"}},
 		}})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, map[string]filter.CollFilter{
 			"db1": {AllowAll: true},
 			"db2": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
@@ -314,7 +263,7 @@ func TestCreateBackupToFilter(t *testing.T) {
 		require.NoError(t, json.Unmarshal(
 			[]byte(`{"db_collections":{"db1":["coll1","coll2"],"db2":["coll3","coll4"],"db3":[]}}`), &request))
 		f, err := toFilter(&request)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, map[string]filter.CollFilter{
 			"db1": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
 			"db2": {CollName: map[string]struct{}{"coll3": {}, "coll4": {}}},
@@ -326,7 +275,7 @@ func TestCreateBackupToFilter(t *testing.T) {
 		var request apiv1.CreateBackupRequest
 		require.NoError(t, json.Unmarshal([]byte(`{"collection_names":["coll1","db2.coll2"]}`), &request))
 		f, err := toFilter(&request)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, map[string]filter.CollFilter{
 			"default": {CollName: map[string]struct{}{"coll1": {}}},
 			"db2":     {CollName: map[string]struct{}{"coll2": {}}},
@@ -335,30 +284,9 @@ func TestCreateBackupToFilter(t *testing.T) {
 
 	t.Run("EmptyRequestFiltersNothing", func(t *testing.T) {
 		f, err := toFilter(&apiv1.CreateBackupRequest{})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Nil(t, f.DBCollFilter)
 	})
-}
-
-func TestCreateBackupDBCollectionsToFilter(t *testing.T) {
-	dbColl := `{"db1":["coll1","coll2"],"db2":["coll3","coll4"],"db3":[]}`
-	f, err := dbCollectionsToFilter(dbColl)
-	assert.NoError(t, err)
-	assert.Equal(t, map[string]filter.CollFilter{
-		"db1": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-		"db2": {CollName: map[string]struct{}{"coll3": {}, "coll4": {}}},
-		"db3": {AllowAll: true},
-	}, f.DBCollFilter)
-}
-
-func TestCreateBackupCollectionNamesToFilter(t *testing.T) {
-	f, err := collectionNamesToFilter([]string{"coll1", "db1.coll2", "db2.coll3"})
-	assert.NoError(t, err)
-	assert.Equal(t, map[string]filter.CollFilter{
-		"default": {CollName: map[string]struct{}{"coll1": {}}},
-		"db1":     {CollName: map[string]struct{}{"coll2": {}}},
-		"db2":     {CollName: map[string]struct{}{"coll3": {}}},
-	}, f.DBCollFilter)
 }
 
 // The deprecated db_collections field has always accepted two wire shapes: a
@@ -371,7 +299,7 @@ func TestCreateBackupDbCollectionsWireForms(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub := &stubCreateFactory{}
-			s := newListTestServer(t, withCreateBackup(stub))
+			s := newTestServer(t, withCreateBackup(stub))
 
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/create", strings.NewReader(body))

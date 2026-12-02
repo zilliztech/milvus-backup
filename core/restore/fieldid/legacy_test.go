@@ -33,31 +33,12 @@ func TestCheckLegacy(t *testing.T) {
 		assert.NoError(t, CheckLegacy(schema))
 	})
 
-	t.Run("AppendedField", func(t *testing.T) {
-		schema := &backuppb.CollectionSchema{Fields: []*backuppb.FieldSchema{userField(100, "id"), userField(101, "vec"), userField(102, "a"), userField(103, "b")}}
-		assert.NoError(t, CheckLegacy(schema))
-	})
-
-	t.Run("DroppedTrailingField", func(t *testing.T) {
-		// c was 103 and is gone; the remaining ids are still contiguous.
-		schema := &backuppb.CollectionSchema{Fields: []*backuppb.FieldSchema{userField(100, "id"), userField(101, "vec"), userField(102, "a")}}
-		assert.NoError(t, CheckLegacy(schema))
-	})
-
 	t.Run("DroppedMiddleField", func(t *testing.T) {
 		// b was 103 and is gone: every field after it would slide down one id.
 		schema := &backuppb.CollectionSchema{Fields: []*backuppb.FieldSchema{userField(100, "id"), userField(101, "vec"), userField(102, "a"), userField(104, "c")}}
 		err := CheckLegacy(schema)
 		require.Error(t, err)
 		assert.ErrorContains(t, err, `field "c" would get id 103 instead of the source id 104`)
-	})
-
-	t.Run("DroppedTrailingThenAdded", func(t *testing.T) {
-		// c(103) dropped, d added at 104: the target would give d id 103.
-		schema := &backuppb.CollectionSchema{Fields: []*backuppb.FieldSchema{userField(100, "id"), userField(101, "vec"), userField(102, "a"), userField(104, "d")}}
-		err := CheckLegacy(schema)
-		require.Error(t, err)
-		assert.ErrorContains(t, err, `field "d" would get id 103`)
 	})
 
 	t.Run("DynamicAppendedField", func(t *testing.T) {

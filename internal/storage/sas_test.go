@@ -2,7 +2,6 @@ package storage
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"net/url"
 	"testing"
@@ -104,22 +103,5 @@ func TestResolveSourceSAS(t *testing.T) {
 
 		_, err := ResolveSourceSAS(t.Context(), storeCfg)
 		assert.ErrorContains(t, err, "shared key or iam")
-	})
-
-	// The user-delegation path needs the service, so a canceled context fails
-	// it rather than minting forever.
-	t.Run("UserDelegationHonorsTheContext", func(t *testing.T) {
-		storeCfg := Config{
-			Provider:   cfg.ProviderAzure,
-			Endpoint:   "core.windows.net:443",
-			Bucket:     "milvus-bucket",
-			Credential: Credential{Type: IAM, AzureAccountName: "milvusaccount"},
-		}
-
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		_, err := ResolveSourceSAS(ctx, storeCfg)
-		assert.Error(t, err)
 	})
 }

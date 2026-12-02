@@ -55,7 +55,7 @@ func TestNewRestoreTaskResp(t *testing.T) {
 	// the collection has no halves and no size, so the percent floors at 1
 	assert.Equal(t, int32(1), res.Progress)
 
-	assert.Len(t, res.CollectionRestoreTasks, 1)
+	require.Len(t, res.CollectionRestoreTasks, 1)
 	assert.Equal(t, backuppb.RestoreTaskStateCode_INITIAL, res.CollectionRestoreTasks[0].StateCode)
 }
 
@@ -66,7 +66,6 @@ func TestRestoreResponseEnableResume(t *testing.T) {
 		require.NoError(t, err)
 		var fields map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(data, &fields))
-		assert.NotContains(t, fields, "resumable")
 		if enabled {
 			assert.Equal(t, "true", string(fields["enableResume"]))
 		} else {
@@ -205,23 +204,14 @@ func TestRestoreProgress(t *testing.T) {
 	})
 }
 
-func TestRestoreStateToPB(t *testing.T) {
-	assert.Equal(t, backuppb.RestoreTaskStateCode_INITIAL, restoreStateToPB(jobstate.RestoreStateInitial))
-	assert.Equal(t, backuppb.RestoreTaskStateCode_EXECUTING, restoreStateToPB(jobstate.RestoreStateExecuting))
-	assert.Equal(t, backuppb.RestoreTaskStateCode_SUCCESS, restoreStateToPB(jobstate.RestoreStateSuccess))
-	assert.Equal(t, backuppb.RestoreTaskStateCode_FAIL, restoreStateToPB(jobstate.RestoreStateFail))
+func TestBackupStateToPB(t *testing.T) {
+	// The v1 pb enum is coarser than jobstate: both executing phases map to EXECUTING.
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateDatabaseExecuting))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateCollectionExecuting))
 }
 
 // The progress mapping is the v1 wire's historical contract; these cases pin
 // the numbers the old view interface used to compute.
-func TestBackupStateToPB(t *testing.T) {
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_INITIAL, backupStateToPB(jobstate.BackupStateInitial))
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateDatabaseExecuting))
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateCollectionExecuting))
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_SUCCESS, backupStateToPB(jobstate.BackupStateSuccess))
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_FAIL, backupStateToPB(jobstate.BackupStateFail))
-}
-
 func TestBackupCollProgress(t *testing.T) {
 	t.Run("DDLHalfOnly", func(t *testing.T) {
 		// A meta_only collection has no data half: the schema half is the

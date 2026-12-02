@@ -198,18 +198,25 @@ minio:
 	// workload identity): the account name is still carried to build the blob
 	// URL, but no account key exists to migrate.
 	t.Run("AzureUseIAM", func(t *testing.T) {
-		out, _ := migrateRun(t, v1Source(t, `
+		out, report := migrateRun(t, v1Source(t, `
 minio:
   storageType: azure
   useIAM: true
   accessKeyID: myaccount
   bucketName: mycontainer
+  backupAccessKeyID: backupaccount
+  backupBucketName: backups
 `))
+		assert.NoError(t, report.Err())
 		s := out.Milvus.Storage
 		assert.Equal(t, cfg.ProviderAzure, s.Provider.Val)
 		assert.Equal(t, "myaccount", s.AccountName.Val)
 		assert.Equal(t, cfg.AuthDefault, s.Auth.Type.Val)
 		assert.Equal(t, "", s.Auth.AccountKey.Val)
+		// The backup side inherits useIAM from the primary in v1, so it must land
+		// on default too rather than demand an account key.
+		assert.Equal(t, cfg.AuthDefault, out.Backup.Storage.Auth.Type.Val)
+		assert.Equal(t, "backupaccount", out.Backup.Storage.AccountName.Val)
 	})
 
 	t.Run("GCPNative", func(t *testing.T) {
@@ -287,11 +294,6 @@ func TestMigrate_CrossStorage(t *testing.T) {
 		assert.Equal(t, cfg.TransferStreaming, out.Transfer.Mode.Val)
 	})
 
-	t.Run("FalseAuto", func(t *testing.T) {
-		out, _ := migrateRun(t, v1Source(t, "minio:\n  crossStorage: false\n"))
-		assert.Equal(t, cfg.TransferAuto, out.Transfer.Mode.Val)
-	})
-
 	// The behavior change only matters when the two backends differ.
 	t.Run("WarnsOnlyWhenBackendsDiffer", func(t *testing.T) {
 		same, report := migrateRun(t, v1Source(t, "minio:\n  crossStorage: false\n"))
@@ -344,13 +346,7 @@ func TestMigrate_EnvSecretDeferred(t *testing.T) {
 	assert.Contains(t, report.Comments["milvus.storage.auth.secretaccesskey"], "MILVUS_STORAGE_AUTH_SECRET_ACCESS_KEY")
 	assert.NoError(t, report.Err()) // the empty required secret is expected, not an error
 
-	var warned bool
-	for _, w := range report.Warnings {
-		if strings.Contains(w, "MILVUS_STORAGE_AUTH_SECRET_ACCESS_KEY") {
-			warned = true
-		}
-	}
-	assert.True(t, warned, "expected a warning naming the v2 env var")
+	assert.Contains(t, strings.Join(report.Warnings, "\n"), "MILVUS_STORAGE_AUTH_SECRET_ACCESS_KEY")
 }
 
 // A non-secret v1 environment variable is baked into the migrated file: the

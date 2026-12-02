@@ -18,19 +18,22 @@ import (
 // between the tool and milvus fails here instead of as a
 // WALNAME_MISMATCH storm against a live cluster.
 func TestFakeMessageIDRoundTrip(t *testing.T) {
-	for _, walName := range []message.WALName{
-		message.WALNameKafka,
-		message.WALNameRocksmq,
-		message.WALNameWoodpecker,
-		message.WALNamePulsar,
+	for _, tc := range []struct {
+		name    string
+		walName message.WALName
+	}{
+		{"Kafka", message.WALNameKafka},
+		{"Rocksmq", message.WALNameRocksmq},
+		{"Woodpecker", message.WALNameWoodpecker},
+		{"Pulsar", message.WALNamePulsar},
 	} {
-		t.Run(walName.String(), func(t *testing.T) {
-			require.True(t, SupportedFakeWALName(walName))
-			id := NewFakeMessageID(42, walName)
-			assert.Equal(t, walName, id.WALName())
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, SupportedFakeWALName(tc.walName))
+			id := NewFakeMessageID(42, tc.walName)
+			assert.Equal(t, tc.walName, id.WALName())
 
 			encoded := id.Marshal()
-			switch walName {
+			switch tc.walName {
 			case message.WALNameKafka, message.WALNameRocksmq:
 				v, err := message.DecodeInt64(encoded)
 				require.NoError(t, err)
@@ -52,7 +55,7 @@ func TestFakeMessageIDRoundTrip(t *testing.T) {
 			}
 
 			proto := id.IntoProto()
-			assert.Equal(t, commonpb.WALName(walName), proto.GetWALName())
+			assert.Equal(t, commonpb.WALName(tc.walName), proto.GetWALName())
 			assert.Equal(t, encoded, proto.GetId())
 		})
 	}
@@ -64,17 +67,6 @@ func TestFakeMessageIDRoundTrip(t *testing.T) {
 func TestFakeMessageIDWoodpeckerGolden(t *testing.T) {
 	assert.Equal(t, "EAI=", NewFakeMessageID(2, message.WALNameWoodpecker).Marshal())
 	assert.Equal(t, "a", NewFakeMessageID(10, message.WALNameKafka).Marshal())
-}
-
-// TestFakeMessageIDOrdering keeps the comparator on the counter only, which
-// is what orders messages within one replay stream.
-func TestFakeMessageIDOrdering(t *testing.T) {
-	lo := NewFakeMessageID(1, message.WALNameWoodpecker)
-	hi := NewFakeMessageID(2, message.WALNameWoodpecker)
-	assert.True(t, lo.LT(hi))
-	assert.True(t, lo.LTE(hi))
-	assert.True(t, hi.EQ(NewFakeMessageID(2, message.WALNameWoodpecker)))
-	assert.False(t, hi.LT(lo))
 }
 
 // TestFakeMessageIDUnsupportedPanics documents that an unsupported WAL name

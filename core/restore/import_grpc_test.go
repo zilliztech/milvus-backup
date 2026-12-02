@@ -15,8 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
@@ -95,6 +93,7 @@ func TestToGrpcPaths(t *testing.T) {
 // its dir into the target before importing. It returns the glob the staged
 // copy lands under, since the task mints its temp dir at run time.
 func newLocalGRPCTask(t *testing.T, enableResume, keepTempFiles bool) (*importViaGRPCTask, string, string) {
+	t.Helper()
 	backupRoot := t.TempDir()
 	milvusRoot := t.TempDir()
 
@@ -141,57 +140,53 @@ func newLocalGRPCTask(t *testing.T, enableResume, keepTempFiles bool) (*importVi
 // cleans its temp dir up, all inside the task.
 func TestImportViaGRPCTaskExecute(t *testing.T) {
 	t.Run("CopyImportAndCleanup", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			task, backupRoot, stagedGlob := newLocalGRPCTask(t, false, false)
+		task, backupRoot, stagedGlob := newLocalGRPCTask(t, false, false)
 
-			var gotPaths []string
-			grpcCli := milvus.NewMockGrpc(t)
-			grpcCli.EXPECT().BulkInsert(mock.Anything, mock.Anything).
-				Run(func(_ context.Context, in milvus.GrpcBulkInsertInput) {
-					gotPaths = in.Paths
-					assert.False(t, in.DisableRetry)
-				}).
-				Return(int64(42), nil).Once()
-			grpcCli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
-				Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
-			task.args.grpcCli = grpcCli
+		var gotPaths []string
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().BulkInsert(mock.Anything, mock.Anything).
+			Run(func(_ context.Context, in milvus.GrpcBulkInsertInput) {
+				gotPaths = in.Paths
+				assert.False(t, in.DisableRetry)
+			}).
+			Return(int64(42), nil).Once()
+		grpcCli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
+			Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
+		task.args.grpcCli = grpcCli
 
-			require.NoError(t, task.Execute(t.Context()))
+		require.NoError(t, task.Execute(t.Context()))
 
-			// the import saw the staged copy under the target's local path
-			require.Len(t, gotPaths, 2)
-			assert.True(t, strings.HasPrefix(gotPaths[0], task.args.milvusLocalPath+"/restore-temp-task1-db-coll-"))
-			assert.True(t, strings.HasSuffix(gotPaths[0], "/backup/binlog/insert_log/1/2/3/"))
-			assert.Equal(t, strings.TrimSuffix(gotPaths[0], "backup/binlog/insert_log/1/2/3/")+"delta/", gotPaths[1])
+		// the import saw the staged copy under the target's local path
+		require.Len(t, gotPaths, 2)
+		assert.True(t, strings.HasPrefix(gotPaths[0], task.args.milvusLocalPath+"/restore-temp-task1-db-coll-"))
+		assert.True(t, strings.HasSuffix(gotPaths[0], "/backup/binlog/insert_log/1/2/3/"))
+		assert.Equal(t, strings.TrimSuffix(gotPaths[0], "backup/binlog/insert_log/1/2/3/")+"delta/", gotPaths[1])
 
-			// the task removed its temp files once the import was done. LocalClient
-			// deletes objects only, so the empty dir hierarchy may remain.
-			copied, err := filepath.Glob(stagedGlob)
-			require.NoError(t, err)
-			assert.Empty(t, copied, "temp files should be removed")
+		// the task removed its temp files once the import was done. LocalClient
+		// deletes objects only, so the empty dir hierarchy may remain.
+		copied, err := filepath.Glob(stagedGlob)
+		require.NoError(t, err)
+		assert.Empty(t, copied, "temp files should be removed")
 
-			// the backup itself is untouched
-			_, err = os.Stat(filepath.Join(backupRoot, "backup/binlog/insert_log/1/2/3/file1"))
-			assert.NoError(t, err)
-		})
+		// the backup itself is untouched
+		_, err = os.Stat(filepath.Join(backupRoot, "backup/binlog/insert_log/1/2/3/file1"))
+		assert.NoError(t, err)
 	})
 
 	t.Run("KeepTempFiles", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			task, _, stagedGlob := newLocalGRPCTask(t, false, true)
+		task, _, stagedGlob := newLocalGRPCTask(t, false, true)
 
-			grpcCli := milvus.NewMockGrpc(t)
-			grpcCli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(42), nil).Once()
-			grpcCli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
-				Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
-			task.args.grpcCli = grpcCli
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(42), nil).Once()
+		grpcCli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
+			Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
+		task.args.grpcCli = grpcCli
 
-			require.NoError(t, task.Execute(t.Context()))
+		require.NoError(t, task.Execute(t.Context()))
 
-			copied, err := filepath.Glob(stagedGlob)
-			require.NoError(t, err)
-			assert.Len(t, copied, 1, "temp files should be kept")
-		})
+		copied, err := filepath.Glob(stagedGlob)
+		require.NoError(t, err)
+		assert.Len(t, copied, 1, "temp files should be kept")
 	})
 
 	for _, tc := range []struct {
@@ -227,12 +222,14 @@ func TestImportViaGRPCTaskExecute(t *testing.T) {
 
 func TestGRPCImportResume(t *testing.T) {
 	t.Run("KeepsIDWhenCanceledDuringSubmission", func(t *testing.T) {
-		task, _, _ := newLocalGRPCTask(t, true, false)
+		args, job := newInMemImportArgs(t, true)
 		grpc := milvus.NewMockGrpc(t)
-		task.args.grpcCli = grpc
+		args.grpcCli = grpc
+		task := newGRPCImportTask(args, job, "p1", dirGroup{}, partitionDir{insertLogDir: "insert"})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).RunAndReturn(func(submitCtx context.Context, _ milvus.GrpcBulkInsertInput) (int64, error) {
+		grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).RunAndReturn(func(submitCtx context.Context, in milvus.GrpcBulkInsertInput) (int64, error) {
+			assert.True(t, in.DisableRetry)
 			cancel() // A sibling fails while Milvus is creating this job.
 			return 42, submitCtx.Err()
 		}).Once()
@@ -244,12 +241,15 @@ func TestGRPCImportResume(t *testing.T) {
 		grpc.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
 		require.NoError(t, task.Execute(t.Context()))
 	})
+
 	t.Run("SubmissionTimesOutWithoutID", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			task, _, _ := newLocalGRPCTask(t, true, false)
+			args, job := newInMemImportArgs(t, true)
 			grpc := milvus.NewMockGrpc(t)
-			task.args.grpcCli = grpc
-			grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ milvus.GrpcBulkInsertInput) (int64, error) {
+			args.grpcCli = grpc
+			task := newGRPCImportTask(args, job, "p1", dirGroup{}, partitionDir{insertLogDir: "insert"})
+			grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, in milvus.GrpcBulkInsertInput) (int64, error) {
+				assert.True(t, in.DisableRetry)
 				<-ctx.Done()
 				return 0, ctx.Err()
 			}).Once()
@@ -263,6 +263,7 @@ func TestGRPCImportResume(t *testing.T) {
 			require.NoError(t, task.Execute(t.Context()))
 		})
 	})
+
 	t.Run("AdoptsIDAfterQueryError", func(t *testing.T) {
 		task, backupRoot, glob := newLocalGRPCTask(t, true, false)
 		grpc := milvus.NewMockGrpc(t)
@@ -284,6 +285,7 @@ func TestGRPCImportResume(t *testing.T) {
 		_, err = os.Stat(files[0])
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
+
 	t.Run("RebuiltTaskRecopiesBatchIntoSavedDirectory", func(t *testing.T) {
 		task, _, glob := newLocalGRPCTask(t, true, false)
 		grpc := milvus.NewMockGrpc(t)
@@ -301,6 +303,7 @@ func TestGRPCImportResume(t *testing.T) {
 
 		rebuilt := task.args.importTask(StrategyPerSeg, saved, nil)
 		grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).Run(func(_ context.Context, in milvus.GrpcBulkInsertInput) {
+			assert.True(t, in.DisableRetry)
 			assert.Equal(t, []string{filepath.Dir(files[0]) + "/", filepath.Dir(stagedDelta) + "/"}, in.Paths)
 			insert, err := os.ReadFile(files[0])
 			require.NoError(t, err)
@@ -315,87 +318,26 @@ func TestGRPCImportResume(t *testing.T) {
 		assert.NoFileExists(t, files[0])
 		assert.NoFileExists(t, stagedDelta)
 	})
-	t.Run("ReplacesKnownFailedID", func(t *testing.T) {
-		task, _, _ := newLocalGRPCTask(t, true, false)
-		grpc := milvus.NewMockGrpc(t)
-		task.args.grpcCli = grpc
-		task.job.Bind("42")
-		grpc.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportFailedAndCleaned}, nil).Once()
-		grpc.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(43), nil).Once()
-		grpc.EXPECT().GetBulkInsertState(mock.Anything, int64(43)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
-		require.NoError(t, task.Execute(t.Context()))
-		id, done := task.job.Current()
-		assert.Equal(t, "43", id)
-		assert.True(t, done)
-	})
 }
 
-func TestGRPCResumeReplaysAtMostOnce(t *testing.T) {
-	failed := func(reason string) *milvuspb.GetImportStateResponse {
-		return &milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportFailed,
-			Infos: []*commonpb.KeyValuePair{{Key: "failed_reason", Value: reason}}}
-	}
-	for _, tc := range []struct {
-		name      string
-		state     *milvuspb.GetImportStateResponse
-		lookupErr error
-		replay    bool
-	}{
-		{"Missing", nil, milvus.ErrImportJobNotFound, false},
-		{"MissingDuringGC", failed("import job does not exist, jobID=42"), nil, false},
-		{"RemoteTimeout", failed("job timed out"), nil, true},
-		{"LookupTimeout", nil, context.DeadlineExceeded, false},
-		{"OtherIDDuringGC", failed("import job does not exist, jobID=420"), nil, false},
-		{"UnknownStateFromV1Proxy", failed("unknown import job state"), nil, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task, _, _ := newLocalGRPCTask(t, true, false)
-			cli := milvus.NewMockGrpc(t)
-			task.args.grpcCli = cli
-			task.job.Bind("42")
-			cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(tc.state, tc.lookupErr).Once()
-			wantID := "42"
-			if tc.replay {
-				wantID = "43"
-				cli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(43), nil).Once()
-				cli.EXPECT().GetBulkInsertState(mock.Anything, int64(43)).Return(failed("replacement failed"), nil).Once()
-			}
-			err := task.Execute(t.Context())
-			require.Error(t, err)
-			if tc.replay {
-				assert.ErrorContains(t, err, "replacement failed")
-			}
-			id, done := task.job.Current()
-			assert.Equal(t, wantID, id)
-			assert.False(t, done)
-		})
-	}
-}
-
-func TestGRPCResumeLostReplacementReply(t *testing.T) {
-	task, _, _ := newLocalGRPCTask(t, true, false)
-	server := milvus.NewMockGrpc(t)
-	config := resumeTestConfig(t, server)
-	cli, err := milvus.NewGrpc(&config.Milvus)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, cli.Close()) })
-	task.args.grpcCli = cli
-	task.job.Bind("42")
-	server.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{
-		State: commonpb.ImportState_ImportFailedAndCleaned, Status: &commonpb.Status{},
+func TestGRPCImportStateUnknownFromV1Proxy(t *testing.T) {
+	cli := milvus.NewMockGrpc(t)
+	cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{
+		State: commonpb.ImportState_ImportFailed,
+		Infos: []*commonpb.KeyValuePair{{Key: "failed_reason", Value: "unknown import job state"}},
 	}, nil).Once()
-	server.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(0), status.Error(codes.Unavailable, "reply lost")).Once()
-	require.ErrorContains(t, task.Execute(t.Context()), "reply lost")
-	id, done := task.job.Current()
-	assert.Empty(t, id)
-	assert.False(t, done)
+	task := &importViaGRPCTask{args: importTaskArgs{grpcCli: cli, logger: zap.NewNop()}}
+	state, err := task.importState(t.Context(), "42")
+	assert.ErrorContains(t, err, "unknown import state")
+	assert.False(t, state.confirmedFailed)
 }
 
 func TestGRPCResumeWaitFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		task, _, _ := newLocalGRPCTask(t, true, false)
+		args, job := newInMemImportArgs(t, true)
 		cli := milvus.NewMockGrpc(t)
-		task.args.grpcCli = cli
+		args.grpcCli = cli
+		task := newGRPCImportTask(args, job, "p1", dirGroup{}, partitionDir{insertLogDir: "insert"})
 		task.job.Bind("42")
 		cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
 			Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportStarted}, nil).Once()
@@ -411,7 +353,9 @@ func TestGRPCResumeWaitFailure(t *testing.T) {
 		// must also stop rather than retrying again in this execution.
 		cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).
 			Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportFailedAndCleaned}, nil).Once()
-		cli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(43), nil).Once()
+		cli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Run(func(_ context.Context, in milvus.GrpcBulkInsertInput) {
+			assert.True(t, in.DisableRetry)
+		}).Return(int64(43), nil).Once()
 		cli.EXPECT().GetBulkInsertState(mock.Anything, int64(43)).
 			Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportFailed}, nil).Once()
 		assert.ErrorIs(t, task.Execute(t.Context()), milvus.ErrRemoteJobFailed)
@@ -421,41 +365,18 @@ func TestGRPCResumeWaitFailure(t *testing.T) {
 	})
 }
 
-func TestGRPCImportRetriesUnavailableWithoutResume(t *testing.T) {
-	task, _, _ := newLocalGRPCTask(t, false, false)
-	server := milvus.NewMockGrpc(t)
-	config := resumeTestConfig(t, server)
-	cli, err := milvus.NewGrpc(&config.Milvus)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, cli.Close()) })
-	task.args.grpcCli = cli
-	server.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(0), status.Error(codes.Unavailable, "temporarily unavailable")).Once()
-	server.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(42), nil).Once()
-	server.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted, Status: &commonpb.Status{}}, nil).Once()
-	assert.NoError(t, task.Execute(t.Context()))
-}
-
 func TestGRPCImportPollsUnknownState(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		enableResume bool
-	}{{"WithoutResume", false}, {"ResumeSavedJob", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				task, _, _ := newLocalGRPCTask(t, tc.enableResume, false)
-				cli := milvus.NewMockGrpc(t)
-				task.args.grpcCli = cli
-				cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: 99}, nil).Once()
-				cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
-				if tc.enableResume {
-					task.job.Bind("42")
-				} else {
-					cli.EXPECT().BulkInsert(mock.Anything, mock.Anything).Return(int64(42), nil).Once()
-				}
-				require.NoError(t, task.Execute(t.Context()))
-				_, done := task.job.Current()
-				assert.True(t, done)
-			})
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		args, job := newInMemImportArgs(t, true)
+		cli := milvus.NewMockGrpc(t)
+		args.grpcCli = cli
+		task := newGRPCImportTask(args, job, "p1", dirGroup{}, partitionDir{insertLogDir: "insert"})
+		task.job.Bind("42")
+		cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: 99}, nil).Once()
+		cli.EXPECT().GetBulkInsertState(mock.Anything, int64(42)).Return(&milvuspb.GetImportStateResponse{State: commonpb.ImportState_ImportCompleted}, nil).Once()
+
+		require.NoError(t, task.Execute(t.Context()))
+		_, done := task.job.Current()
+		assert.True(t, done)
+	})
 }

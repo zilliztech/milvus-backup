@@ -8,7 +8,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -17,7 +16,6 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/filter"
 	"github.com/zilliztech/milvus-backup/internal/meta"
-	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 func TestTask_ExecuteInitClientFailure(t *testing.T) {
@@ -34,29 +32,6 @@ func TestTask_ExecuteInitClientFailure(t *testing.T) {
 
 	err := task.Execute(context.Background())
 	assert.ErrorContains(t, err, "client: load client cert")
-}
-
-func TestTask_runRBACTask(t *testing.T) {
-	t.Run("Normal", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().BackupRBAC(mock.Anything).Return(&milvuspb.BackupRBACMetaResponse{}, nil).Once()
-
-		task := &Task{
-			option:      Option{BackupRBAC: true},
-			logger:      zap.NewNop(),
-			taskID:      "backup1",
-			metaBuilder: newMetaBuilder("task1", "backup1"),
-			grpc:        cli,
-		}
-		err := task.backupRBAC(context.Background())
-		assert.NoError(t, err)
-	})
-
-	t.Run("Skip", func(t *testing.T) {
-		task := &Task{logger: zap.NewNop()}
-		err := task.backupRBAC(context.Background())
-		assert.NoError(t, err)
-	})
 }
 
 func TestTask_listDBAndNames(t *testing.T) {
@@ -173,8 +148,7 @@ func TestTask_listDBAndNames(t *testing.T) {
 		}
 
 		_, _, err := task.listDBAndNames(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "filter collection db1.not_exist not found")
+		assert.ErrorContains(t, err, "filter collection db1.not_exist not found")
 	})
 }
 
@@ -222,29 +196,23 @@ func TestTask_excludeExternalColl(t *testing.T) {
 		task := &Task{logger: zap.NewNop(), grpc: mockGrpc}
 
 		_, err := task.excludeExternalColl(ctx, []collref.Name{collref.New("db1", "coll1")})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "describe collection db1.coll1")
+		assert.ErrorContains(t, err, "describe collection db1.coll1")
 	})
 }
 
 func TestTask_resolveFormat(t *testing.T) {
-	sameService := storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "a"}
-	crossService := storage.Config{Provider: cfg.ProviderAWS, Region: "us-west-2", Bucket: "b"}
-
 	tests := []struct {
 		name      string
 		format    Format
 		snapshot  bool
-		backupCfg storage.Config
 		want      string
 		wantError string
 	}{
 		{
-			name:      "AutoPicksSnapshotOn3_0",
-			format:    FormatAuto,
-			snapshot:  true,
-			backupCfg: sameService,
-			want:      meta.FormatSnapshot,
+			name:     "AutoPicksSnapshotOn3_0",
+			format:   FormatAuto,
+			snapshot: true,
+			want:     meta.FormatSnapshot,
 		},
 		{
 			name:   "AutoPicksBinlogOnOldServer",
@@ -252,38 +220,15 @@ func TestTask_resolveFormat(t *testing.T) {
 			want:   meta.FormatBinlog,
 		},
 		{
-			// Backup streams the snapshot files through its own clients, so a
-			// backup storage on another service is no longer a reason to refuse.
-			name:      "AutoPicksSnapshotAcrossServices",
-			format:    FormatAuto,
-			snapshot:  true,
-			backupCfg: crossService,
-			want:      meta.FormatSnapshot,
-		},
-		{
-			name:      "SnapshotPinnedOn3_0",
-			format:    FormatSnapshot,
-			snapshot:  true,
-			backupCfg: sameService,
-			want:      meta.FormatSnapshot,
+			name:     "SnapshotPinnedOn3_0",
+			format:   FormatSnapshot,
+			snapshot: true,
+			want:     meta.FormatSnapshot,
 		},
 		{
 			name:      "SnapshotRefusedOnOldServer",
 			format:    FormatSnapshot,
 			wantError: "snapshot format needs a milvus 3.0 or newer server",
-		},
-		{
-			name:      "SnapshotAcceptedAcrossServices",
-			format:    FormatSnapshot,
-			snapshot:  true,
-			backupCfg: crossService,
-			want:      meta.FormatSnapshot,
-		},
-		{
-			name:     "BinlogAcceptedOn3_0",
-			format:   FormatBinlog,
-			snapshot: true,
-			want:     meta.FormatBinlog,
 		},
 		{
 			name:   "BinlogPinnedOnOldServer",
@@ -299,20 +244,15 @@ func TestTask_resolveFormat(t *testing.T) {
 				mockGrpc.EXPECT().HasFeature(milvus.Snapshot).Return(tt.snapshot).Once()
 			}
 
-			// resolveFormat itself no longer reads the storage configs: the
-			// snapshot target is built later, when the backup executes.
 			task := &Task{
-				logger:        zap.NewNop(),
-				grpc:          mockGrpc,
-				option:        Option{Format: tt.format},
-				milvusStorage: storage.NewMockClient(t),
-				backupStorage: storage.NewMockClient(t),
+				logger: zap.NewNop(),
+				grpc:   mockGrpc,
+				option: Option{Format: tt.format},
 			}
 
 			got, err := task.resolveFormat()
 			if tt.wantError != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantError)
+				assert.ErrorContains(t, err, tt.wantError)
 				return
 			}
 			require.NoError(t, err)

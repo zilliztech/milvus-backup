@@ -197,12 +197,11 @@ func TestNewBackupJobPreflight(t *testing.T) {
 	})
 }
 
-// stubBackupTask stands in for the backup run. The job owns the settlement,
-// so the stub is a plain tasklet: whatever it answers is what the job
-// records, which is exactly the property under test.
-type stubBackupTask struct{ err error }
+// stubTasklet stands in for a job's underlying tasklet so job lifecycle tests
+// can control settlement without cloud storage or Milvus behind the run.
+type stubTasklet struct{ err error }
 
-func (s stubBackupTask) Execute(context.Context) error { return s.err }
+func (s stubTasklet) Execute(context.Context) error { return s.err }
 
 func newStubBackupJob(t *testing.T, store *jobstate.Store, taskID string, task tasklet.Tasklet) *BackupJob {
 	t.Helper()
@@ -214,7 +213,7 @@ func newStubBackupJob(t *testing.T, store *jobstate.Store, taskID string, task t
 func TestBackupJobRun(t *testing.T) {
 	t.Run("SuccessSettlesTheStatus", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubBackupJob(t, store, "task-1", stubBackupTask{})
+		job := newStubBackupJob(t, store, "task-1", stubTasklet{})
 
 		// Run is fire-and-forget; the outcome is read back through Wait.
 		job.Run(context.Background())
@@ -232,7 +231,7 @@ func TestBackupJobRun(t *testing.T) {
 
 	t.Run("FailureLandsInTheStatus", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubBackupJob(t, store, "task-1", stubBackupTask{err: errors.New("boom")})
+		job := newStubBackupJob(t, store, "task-1", stubTasklet{err: errors.New("boom")})
 
 		job.Run(context.Background())
 		status, err := job.Wait(context.Background())
@@ -247,7 +246,7 @@ func TestBackupJobRun(t *testing.T) {
 func TestBackupJobWait(t *testing.T) {
 	t.Run("StopsWhenContextCanceled", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubBackupJob(t, store, "task-1", stubBackupTask{})
+		job := newStubBackupJob(t, store, "task-1", stubTasklet{})
 
 		// The job never runs, so only the context can release the wait.
 		ctx, cancel := context.WithCancel(context.Background())

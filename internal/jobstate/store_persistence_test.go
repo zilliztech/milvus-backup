@@ -1,6 +1,7 @@
 package jobstate
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -26,10 +27,16 @@ import (
 )
 
 func TestLocalPersistenceBackend(t *testing.T) {
-	store := localPersistenceBackend{Directory: t.TempDir()}
+	store := localPersistenceBackend{Directory: filepath.Join(t.TempDir(), "state")}
 	id := "job"
 	_, err := store.Load(t.Context(), id)
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
+
+	require.NoError(t, store.Check(t.Context()))
+	entries, err := os.ReadDir(store.Directory)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "the check must remove its probe")
+
 	require.NoError(t, store.Save(t.Context(), id, []byte("first")))
 	require.NoError(t, store.Save(t.Context(), id, []byte("replacement")))
 	b, err := store.Load(t.Context(), id)
@@ -43,7 +50,19 @@ func TestLocalPersistenceBackend(t *testing.T) {
 	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
 	require.NoError(t, store.Delete(t.Context(), id))
 	assert.NoError(t, store.Delete(t.Context(), id))
+
+	for _, key := range []string{"restore/job", "backup/job"} {
+		value := []byte{0, 255, 1, '\n'}
+		require.NoError(t, store.Save(t.Context(), key, value))
+		got, err := store.Load(t.Context(), key)
+		require.NoError(t, err)
+		assert.Equal(t, value, got)
+	}
+	require.NoError(t, store.Check(t.Context()))
+	_, err = store.Load(t.Context(), "backup/job")
+	assert.NoError(t, err, "checking must not touch task data")
 }
+
 func persistenceTestStorage(t *testing.T, server *httptest.Server) cfg.StorageConfig {
 	t.Helper()
 	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
@@ -93,8 +112,8 @@ func TestS3PersistenceBackend(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c := encryptionConfig(t)
-	c.Encryption.Enabled.Val = false
+	c := cfg.New().Restore.Persistence
+	c.Enabled.Val = true
 	c.Storage = persistenceTestStorage(t, server)
 	store, err := openPersistenceBackend(c)
 	require.NoError(t, err)
@@ -114,24 +133,6 @@ func TestS3PersistenceBackend(t *testing.T) {
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 }
 
-func TestLocalPersistenceCheck(t *testing.T) {
-	backend := localPersistenceBackend{Directory: filepath.Join(t.TempDir(), "state")}
-	require.NoError(t, backend.Check(t.Context()))
-	entries, err := os.ReadDir(backend.Directory)
-	require.NoError(t, err)
-	assert.Empty(t, entries, "the check must remove its probe")
-	for _, key := range []string{"restore/job", "backup/job"} {
-		value := []byte{0, 255, 1, '\n'}
-		require.NoError(t, backend.Save(t.Context(), key, value))
-		got, err := backend.Load(t.Context(), key)
-		require.NoError(t, err)
-		assert.Equal(t, value, got)
-	}
-	require.NoError(t, backend.Check(t.Context()))
-	_, err = backend.Load(t.Context(), "backup/job")
-	assert.NoError(t, err, "checking must not touch task data")
-}
-
 func TestPersistenceRejectsInvalidKeys(t *testing.T) {
 	local := localPersistenceBackend{Directory: t.TempDir()}
 	s3 := &objectPersistenceBackend{}
@@ -148,77 +149,119 @@ func TestPersistenceRejectsInvalidKeys(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
+type checkStubBackend struct {
+	mu                       sync.Mutex
+	objects                  map[string][]byte
+	calls                    []string
+	saveErr, loadErr, delErr error
+	corrupt                  bool
+}
+
+func (b *checkStubBackend) Check(ctx context.Context) error {
+	return checkPersistenceBackend(ctx, b)
+}
+
+func (b *checkStubBackend) Save(_ context.Context, key string, data []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, "save")
+	if b.saveErr != nil {
+		return b.saveErr
+	}
+	b.objects[key] = bytes.Clone(data)
+	return nil
+}
+
+func (b *checkStubBackend) Load(_ context.Context, key string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, "load")
+	if b.loadErr != nil {
+		return nil, b.loadErr
+	}
+	if b.corrupt {
+		return []byte("different bytes"), nil
+	}
+	data, ok := b.objects[key]
+	if !ok {
+		return nil, ErrPersistenceKeyNotFound
+	}
+	return bytes.Clone(data), nil
+}
+
+func (b *checkStubBackend) Delete(_ context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, "delete")
+	if b.delErr != nil {
+		return b.delErr
+	}
+	delete(b.objects, key)
+	return nil
+}
+
 func TestS3PersistenceCheck(t *testing.T) {
-	for _, tc := range []struct {
-		name, denied, want string
-		corrupt            bool
-	}{
-		{name: "Healthy"},
-		{name: "Encrypted"},
-		{name: "WriteDenied", denied: http.MethodPut, want: "save"},
-		{name: "ReadDenied", denied: http.MethodGet, want: "load"},
-		{name: "DeleteDenied", denied: http.MethodDelete, want: "delete"},
-		{name: "ContentMismatch", corrupt: true, want: "mismatch"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			objects := make(map[string][]byte)
-			var calls []string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				defer mu.Unlock()
-				assert.True(t, strings.HasPrefix(r.URL.Path, "/state/records/.persistence-check-"))
-				calls = append(calls, r.Method)
-				if r.Method == tc.denied {
-					w.WriteHeader(http.StatusForbidden)
-					_, _ = fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
-					return
-				}
-				switch r.Method {
-				case http.MethodPut:
-					var reader io.Reader = r.Body
-					if strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") || strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
-						reader = httputil.NewChunkedReader(r.Body)
-					}
-					data, err := io.ReadAll(reader)
-					assert.NoError(t, err)
-					if tc.name == "Encrypted" {
-						assert.Contains(t, string(data), `"encryptionVersion":1`)
-						assert.Contains(t, string(data), `"wrappedKey"`)
-					}
-					objects[r.URL.Path] = data
-					w.Header().Set("ETag", `"etag"`)
-				case http.MethodGet:
-					data := objects[r.URL.Path]
-					if tc.corrupt {
-						data = []byte("different bytes")
-					}
-					w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
-					w.Header().Set("Content-Length", fmt.Sprint(len(data)))
-					_, _ = w.Write(data)
-				case http.MethodDelete:
-					delete(objects, r.URL.Path)
-					w.WriteHeader(http.StatusNoContent)
-				}
-			}))
-			t.Cleanup(server.Close)
-			c := encryptionConfig(t)
-			c.Encryption.Enabled.Val = tc.name == "Encrypted"
-			c.Storage = persistenceTestStorage(t, server)
-			c.Storage.RootPath.Val = "records/"
-			backend, err := openPersistenceBackend(c)
-			require.NoError(t, err)
-			err = backend.Check(t.Context())
-			if tc.want == "" {
-				assert.NoError(t, err)
-			} else {
-				assert.ErrorContains(t, err, tc.want)
-			}
+	t.Run("Encrypted", func(t *testing.T) {
+		var mu sync.Mutex
+		objects := make(map[string][]byte)
+		var calls []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			defer mu.Unlock()
-			assert.Equal(t, http.MethodDelete, calls[len(calls)-1], "even a failed probe must attempt cleanup")
-			if tc.denied != http.MethodDelete {
-				assert.Empty(t, objects)
+			assert.True(t, strings.HasPrefix(r.URL.Path, "/state/records/.persistence-check-"))
+			calls = append(calls, r.Method)
+			switch r.Method {
+			case http.MethodPut:
+				var reader io.Reader = r.Body
+				if strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") || strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+					reader = httputil.NewChunkedReader(r.Body)
+				}
+				data, err := io.ReadAll(reader)
+				assert.NoError(t, err)
+				assert.Contains(t, string(data), `"encryptionVersion":1`)
+				assert.Contains(t, string(data), `"wrappedKey"`)
+				objects[r.URL.Path] = data
+				w.Header().Set("ETag", `"etag"`)
+			case http.MethodGet:
+				data := objects[r.URL.Path]
+				w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				_, _ = w.Write(data)
+			case http.MethodDelete:
+				delete(objects, r.URL.Path)
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}))
+		t.Cleanup(server.Close)
+		c := encryptionConfig()
+		c.Storage = persistenceTestStorage(t, server)
+		c.Storage.RootPath.Val = "records/"
+		backend, err := openPersistenceBackend(c)
+		require.NoError(t, err)
+		assert.NoError(t, backend.Check(t.Context()))
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{http.MethodPut, http.MethodGet, http.MethodDelete}, calls)
+		assert.Empty(t, objects)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		backend *checkStubBackend
+		want    string
+	}{
+		{name: "WriteDenied", backend: &checkStubBackend{objects: map[string][]byte{}, saveErr: assert.AnError}, want: "save"},
+		{name: "ReadDenied", backend: &checkStubBackend{objects: map[string][]byte{}, loadErr: assert.AnError}, want: "load"},
+		{name: "DeleteDenied", backend: &checkStubBackend{objects: map[string][]byte{}, delErr: assert.AnError}, want: "delete"},
+		{name: "ContentMismatch", backend: &checkStubBackend{objects: map[string][]byte{}, corrupt: true}, want: "mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.backend.Check(t.Context())
+			assert.ErrorContains(t, err, tc.want)
+			require.NotEmpty(t, tc.backend.calls)
+			assert.Equal(t, "delete", tc.backend.calls[len(tc.backend.calls)-1], "even a failed probe must attempt cleanup")
+			if tc.backend.delErr == nil {
+				assert.Empty(t, tc.backend.objects)
 			}
 		})
 	}
@@ -265,13 +308,10 @@ func (b *startupCheckBackend) Check(ctx context.Context) error {
 }
 
 func TestInitializePersistence(t *testing.T) {
-	config := cfg.New().Restore.Persistence
-	config.Enabled.Val = true
-	config.Storage.Provider.Val = "local"
-	config.Storage.RootPath.Val = t.TempDir()
+	config := memPersistenceConfig()
 	store := NewStore()
 	store.ConfigurePersistence(config)
-	backend := &startupCheckBackend{PersistenceBackend: localPersistenceBackend{Directory: config.Storage.RootPath.Val}, err: assert.AnError}
+	backend := &startupCheckBackend{PersistenceBackend: newMemPersistenceBackend(), err: assert.AnError}
 	store.persistence.backend = backend
 	var wg sync.WaitGroup
 	for range 8 {

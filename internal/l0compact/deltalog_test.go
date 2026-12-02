@@ -9,6 +9,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestClassifyVersion(t *testing.T) {
+	cases := map[int64]StorageKind{0: KindV1, 1: KindV1, 2: KindV2, 3: KindV2}
+	for v, want := range cases {
+		got, err := ClassifyVersion(v)
+		assert.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+
+	_, err := ClassifyVersion(4)
+	assert.Error(t, err, "want fail-fast on version 4")
+}
+
+// Milvus stores nullable in the descriptor extras as a bool, next to string
+// entries such as original_size, so the extra map is heterogeneous. See
+// NewInsertBinlogWriter in milvus' internal/storage/binlog_writer.go.
+func TestEnvelopeNonStringExtras(t *testing.T) {
+	payload := []byte("PARQUET-BYTES-STANDIN")
+	blob, err := BuildV1Envelope(eventInsert, 5, 100, map[string]any{
+		"original_size": "12345",
+		"nullable":      true,
+	}, payload)
+	require.NoError(t, err)
+
+	desc, events, err := parseV1Envelope(blob)
+	require.NoError(t, err)
+	assert.Equal(t, "12345", desc.Extras["original_size"])
+	assert.Equal(t, true, desc.Extras["nullable"])
+	require.Len(t, events, 1)
+	assert.Equal(t, payload, events[0].Payload)
+}
+
 func TestDeltalogV1JSONRoundTrip(t *testing.T) {
 	in := []DeleteEntry{{PK: PrimaryKey{Type: PKInt64, Int: 42}, Ts: 100}}
 	blob, err := WriteDeltalog(in, KindV1, PKInt64)
@@ -58,12 +89,23 @@ func buildDeltaEvent(payload []byte) []byte {
 }
 
 func TestDeltalogV1MultiFieldRead(t *testing.T) {
-	// multi-field variant: envelope with version=MULTI_FIELD wrapping a 2-col parquet.
-	payload, err := WriteParquetPKTs([]PrimaryKey{{Type: PKInt64, Int: 9}}, []uint64{3}, PKInt64)
+	// multi-field variant: envelope with version=MULTI_FIELD (alongside a bool extra)
+	// wrapping a 2-col parquet.
+	payload, err := WriteParquetPKTs(
+		[]PrimaryKey{{Type: PKInt64, Int: 9}, {Type: PKInt64, Int: 10}},
+		[]uint64{3, 4},
+		PKInt64,
+	)
 	require.NoError(t, err)
-	blob, err := BuildV1Envelope(eventDelete, 5 /*Int64*/, 0, map[string]any{"version": "MULTI_FIELD"}, payload)
+	blob, err := BuildV1Envelope(eventDelete, 5 /*Int64*/, 0, map[string]any{
+		"version":  "MULTI_FIELD",
+		"nullable": false,
+	}, payload)
 	require.NoError(t, err)
 	out, err := ReadDeltalog(blob, KindV1, PKInt64)
 	require.NoError(t, err)
-	assert.Equal(t, []DeleteEntry{{PK: PrimaryKey{Type: PKInt64, Int: 9}, Ts: 3}}, out)
+	assert.Equal(t, []DeleteEntry{
+		{PK: PrimaryKey{Type: PKInt64, Int: 9}, Ts: 3},
+		{PK: PrimaryKey{Type: PKInt64, Int: 10}, Ts: 4},
+	}, out)
 }

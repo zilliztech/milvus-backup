@@ -5,134 +5,87 @@ import (
 	"context"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"testing"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestLocalClient_BucketExist(t *testing.T) {
+func TestLocalClient_CRUD(t *testing.T) {
+	dir := t.TempDir()
 	cli := &LocalClient{}
-	exist, err := cli.BucketExist(context.Background(), "")
-	assert.NoError(t, err)
-	assert.True(t, exist)
-}
+	ctx := context.Background()
 
-func TestLocalClient_CreateBucket(t *testing.T) {
-	cli := &LocalClient{}
-	err := cli.CreateBucket(context.Background())
-	assert.NoError(t, err)
-}
+	key := filepath.Join(dir, "src", "test.txt")
+	payload := []byte("hello")
 
-func TestLocalClient_UploadObject(t *testing.T) {
-	key := path.Join(t.TempDir(), "test.txt")
-	cli := &LocalClient{}
-	err := cli.UploadObject(context.Background(), UploadObjectInput{
+	// Upload creates parent directories and writes the payload.
+	require.NoError(t, cli.UploadObject(ctx, UploadObjectInput{
 		Key:  key,
-		Body: bytes.NewReader([]byte{0}),
-		Size: 1,
-	})
-
-	assert.NoError(t, err)
+		Body: bytes.NewReader(payload),
+		Size: int64(len(payload)),
+	}))
 	assert.FileExists(t, key)
 
-	file, err := os.Open(key)
-	assert.NoError(t, err)
-	defer file.Close()
-
-	info, err := file.Stat()
-	assert.NoError(t, err)
-	assert.Equal(t, int64(1), info.Size())
-
-	content, err := io.ReadAll(file)
-	assert.NoError(t, err)
-	assert.Equal(t, []byte{0}, content)
-}
-
-func TestLocalClient_DeleteObject(t *testing.T) {
-	key := path.Join(t.TempDir(), "test.txt")
-	err := os.WriteFile(key, []byte{0}, 0644)
-	assert.NoError(t, err)
-	assert.FileExists(t, key)
-
-	cli := &LocalClient{}
-	err = cli.DeleteObject(context.Background(), key)
-	assert.NoError(t, err)
-	assert.NoFileExists(t, key)
-}
-
-func TestLocalClient_HeadObject(t *testing.T) {
-	key := path.Join(t.TempDir(), "test.txt")
-	err := os.WriteFile(key, []byte{0}, 0644)
-	assert.NoError(t, err)
-	assert.FileExists(t, key)
-
-	cli := &LocalClient{}
-	attr, err := cli.HeadObject(context.Background(), key)
-	assert.NoError(t, err)
+	// Head reports key and file size.
+	attr, err := cli.HeadObject(ctx, key)
+	require.NoError(t, err)
 	assert.Equal(t, key, attr.Key)
-	assert.Equal(t, int64(1), attr.Length)
-}
+	assert.Equal(t, int64(len(payload)), attr.Length)
 
-func TestLocalClient_GetObject(t *testing.T) {
-	key := path.Join(t.TempDir(), "test.txt")
-	err := os.WriteFile(key, []byte{0}, 0644)
-	assert.NoError(t, err)
-	assert.FileExists(t, key)
-
-	cli := &LocalClient{}
-	obj, err := cli.GetObject(context.Background(), key)
-	assert.NoError(t, err)
-	defer obj.Body.Close()
-
-	assert.Equal(t, int64(1), obj.Length)
+	// Get streams back the uploaded bytes.
+	obj, err := cli.GetObject(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(payload)), obj.Length)
 	content, err := io.ReadAll(obj.Body)
-	assert.NoError(t, err)
-	assert.Equal(t, []byte{0}, content)
-}
+	require.NoError(t, obj.Body.Close())
+	require.NoError(t, err)
+	assert.Equal(t, payload, content)
 
-func TestLocalClient_CopyObject(t *testing.T) {
-	srcKey := path.Join(t.TempDir(), "test.txt")
-	err := os.WriteFile(srcKey, []byte{0}, 0644)
-	assert.NoError(t, err)
-	assert.FileExists(t, srcKey)
-
-	destKey := path.Join(t.TempDir(), "backup", "test.txt")
-	cli := &LocalClient{}
+	// Copy creates destination parent directories and copies content.
+	destKey := filepath.Join(dir, "backup", "test.txt")
 	assert.NoFileExists(t, destKey)
-	err = cli.CopyObject(context.Background(), CopyObjectInput{SrcCli: cli, SrcAttr: ObjectAttr{Key: srcKey, Length: 1}, DestKey: destKey})
-	assert.NoError(t, err)
-	assert.FileExists(t, destKey)
+	require.NoError(t, cli.CopyObject(ctx, CopyObjectInput{
+		SrcCli:  cli,
+		SrcAttr: ObjectAttr{Key: key, Length: int64(len(payload))},
+		DestKey: destKey,
+	}))
+	copied, err := os.ReadFile(destKey)
+	require.NoError(t, err)
+	assert.Equal(t, payload, copied)
+
+	// Delete removes the file.
+	require.NoError(t, cli.DeleteObject(ctx, key))
+	assert.NoFileExists(t, key)
 }
 
 func TestLocalClient_NewObjectIter(t *testing.T) {
 	dir := t.TempDir()
 
 	keys := []string{
-		path.Join(dir, "backup", "meta", "test.txt"),
-		path.Join(dir, "backup", "meta", "test2.txt"),
-		path.Join(dir, "backup", "meta", "test3.txt"),
-		path.Join(dir, "backup", "binlogs", "test.txt"),
-		path.Join(dir, "backup", "binlogs", "test2.txt"),
-		path.Join(dir, "backup", "binlogs", "test3.txt"),
+		filepath.Join(dir, "backup", "meta", "test.txt"),
+		filepath.Join(dir, "backup", "meta", "test2.txt"),
+		filepath.Join(dir, "backup", "meta", "test3.txt"),
+		filepath.Join(dir, "backup", "binlogs", "test.txt"),
+		filepath.Join(dir, "backup", "binlogs", "test2.txt"),
+		filepath.Join(dir, "backup", "binlogs", "test3.txt"),
 	}
 
 	for _, key := range keys {
-		err := os.MkdirAll(path.Dir(key), 0755)
-		assert.NoError(t, err)
-		err = os.WriteFile(key, []byte{0}, 0644)
-		assert.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(key), 0o755))
+		require.NoError(t, os.WriteFile(key, []byte{0}, 0o644))
 	}
 
 	t.Run("PrefixIsFile", func(t *testing.T) {
 		cli := &LocalClient{}
-		file := path.Join(dir, "backup", "meta", "test.txt")
+		file := filepath.Join(dir, "backup", "meta", "test.txt")
 
 		for _, recursive := range []bool{false, true} {
 			var entries []ObjectAttr
 			for entry, err := range cli.NewObjectIter(context.Background(), file, recursive) {
-				assert.NoError(t, err)
+				require.NoError(t, err)
 				entries = append(entries, entry)
 			}
 			assert.Equal(t, []ObjectAttr{{Key: file, Length: 1}}, entries)
@@ -144,8 +97,8 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 
 		for _, recursive := range []bool{false, true} {
 			var count int
-			for _, err := range cli.NewObjectIter(context.Background(), path.Join(dir, "not_exist"), recursive) {
-				assert.NoError(t, err)
+			for _, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "not_exist"), recursive) {
+				require.NoError(t, err)
 				count++
 			}
 			assert.Equal(t, 0, count)
@@ -156,7 +109,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 		// The sequence is lazy: a prefix whose path crosses a regular file
 		// (ENOTDIR) must surface the stat error on the first iteration.
 		cli := &LocalClient{}
-		for _, err := range cli.NewObjectIter(context.Background(), path.Join(dir, "backup", "meta", "test.txt", "nested"), true) {
+		for _, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup", "meta", "test.txt", "nested"), true) {
 			assert.Error(t, err)
 			return
 		}
@@ -167,8 +120,8 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 		cli := &LocalClient{}
 
 		var entries []ObjectAttr
-		for entry, err := range cli.NewObjectIter(context.Background(), path.Join(dir, "backup"), true) {
-			assert.NoError(t, err)
+		for entry, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup"), true) {
+			require.NoError(t, err)
 			entries = append(entries, entry)
 		}
 
@@ -181,13 +134,13 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 		cli := &LocalClient{}
 
 		var entries []ObjectAttr
-		for entry, err := range cli.NewObjectIter(context.Background(), path.Join(dir, "backup"), false) {
-			assert.NoError(t, err)
+		for entry, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup"), false) {
+			require.NoError(t, err)
 			entries = append(entries, entry)
 		}
 
 		assert.Len(t, entries, 2)
 		names := lo.Map(entries, func(entry ObjectAttr, _ int) string { return entry.Key })
-		assert.ElementsMatch(t, []string{path.Join(dir, "backup", "binlogs"), path.Join(dir, "backup", "meta")}, names)
+		assert.ElementsMatch(t, []string{filepath.Join(dir, "backup", "binlogs"), filepath.Join(dir, "backup", "meta")}, names)
 	})
 }

@@ -1,21 +1,21 @@
 package meta
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 )
 
-func newTestLevelBackupInfo() *levelBackupInfo {
-	return &levelBackupInfo{
+func TestLevelToTree(t *testing.T) {
+	level := &levelBackupInfo{
 		backupInfo: &backuppb.BackupInfo{Id: "backup1"},
 		collectionInfo: &backuppb.CollectionLevelBackupInfo{Infos: []*backuppb.CollectionBackupInfo{
 			{CollectionId: 1},
@@ -28,111 +28,197 @@ func newTestLevelBackupInfo() *levelBackupInfo {
 			{CollectionId: 2, PartitionId: 2},
 		}},
 		segmentInfo: &backuppb.SegmentLevelBackupInfo{Infos: []*backuppb.SegmentBackupInfo{
-			{CollectionId: 1, PartitionId: 1, SegmentId: 1},
-			{CollectionId: 1, PartitionId: 1, SegmentId: 2},
-			{CollectionId: 1, PartitionId: 2, SegmentId: 3},
-			{CollectionId: 1, PartitionId: 2, SegmentId: 4},
-
-			{CollectionId: 2, PartitionId: 1, SegmentId: 5},
-			{CollectionId: 2, PartitionId: 1, SegmentId: 6},
-			{CollectionId: 2, PartitionId: 2, SegmentId: 7},
-			{CollectionId: 2, PartitionId: 2, SegmentId: 8},
+			{CollectionId: 1, PartitionId: 1, SegmentId: 1, Size: 10},
+			{CollectionId: 1, PartitionId: 1, SegmentId: 2, Size: 20},
+			{CollectionId: 1, PartitionId: 2, SegmentId: 3, Size: 30},
+			{CollectionId: 1, PartitionId: 2, SegmentId: 4, Size: 40},
+			{CollectionId: 2, PartitionId: 1, SegmentId: 5, Size: 50},
+			{CollectionId: 2, PartitionId: 1, SegmentId: 6, Size: 60},
+			{CollectionId: 2, PartitionId: 2, SegmentId: 7, Size: 70},
+			{CollectionId: 2, PartitionId: 2, SegmentId: 8, Size: 80},
 		}},
 	}
-}
-
-func TestReadFromFull(t *testing.T) {
-	cli := storage.NewMockClient(t)
-
-	result := &backuppb.BackupInfo{Name: "backup1"}
-	byts, err := json.Marshal(result)
-	assert.NoError(t, err)
-
-	cli.EXPECT().
-		GetObject(mock.Anything, "backup/backup1/meta/full_meta.json").
-		Return(&storage.Object{Length: int64(len(byts)), Body: io.NopCloser(bytes.NewReader(byts))}, nil)
-
-	backupInfo, err := readFromFull(context.Background(), "backup/backup1", cli)
-	assert.NoError(t, err)
-	assert.Equal(t, "backup1", backupInfo.Name)
-}
-
-func TestLevelToTree(t *testing.T) {
-	level := newTestLevelBackupInfo()
 
 	backupInfo := levelToTree(level)
-	assert.Equal(t, "backup1", backupInfo.Id)
-	assert.Len(t, backupInfo.CollectionBackups, 2)
-	for _, collection := range backupInfo.CollectionBackups {
-		assert.Len(t, collection.PartitionBackups, 2)
-		for _, partition := range collection.PartitionBackups {
-			assert.Len(t, partition.SegmentBackups, 2)
+	assert.Equal(t, "backup1", backupInfo.GetId())
+	assert.Equal(t, int64(360), backupInfo.GetSize())
+	require.Len(t, backupInfo.GetCollectionBackups(), 2)
+
+	wantCollSizes := []int64{100, 260}
+	wantPartSizes := [][]int64{{30, 70}, {110, 150}}
+	for i, coll := range backupInfo.GetCollectionBackups() {
+		assert.Equal(t, wantCollSizes[i], coll.GetSize())
+		require.Len(t, coll.GetPartitionBackups(), 2)
+		for j, part := range coll.GetPartitionBackups() {
+			assert.Equal(t, wantPartSizes[i][j], part.GetSize())
+			assert.Len(t, part.GetSegmentBackups(), 2)
 		}
 	}
 }
 
-func TestReadFromLevel(t *testing.T) {
-	cli := storage.NewMockClient(t)
-	level := newTestLevelBackupInfo()
+func TestWriteReadRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	cli := &storage.LocalClient{}
+	backupDir := filepath.Join(t.TempDir(), "mybackup")
 
-	backupMetaBytes, err := json.Marshal(level.backupInfo)
-	assert.NoError(t, err)
-	cli.EXPECT().
-		GetObject(mock.Anything, "backup/backup1/meta/backup_meta.json").
-		Return(&storage.Object{Length: int64(len(backupMetaBytes)), Body: io.NopCloser(bytes.NewReader(backupMetaBytes))}, nil)
-	collectionMetaBytes, err := json.Marshal(level.collectionInfo)
-	assert.NoError(t, err)
-	cli.EXPECT().
-		GetObject(mock.Anything, "backup/backup1/meta/collection_meta.json").
-		Return(&storage.Object{Length: int64(len(collectionMetaBytes)), Body: io.NopCloser(bytes.NewReader(collectionMetaBytes))}, nil)
-	partitionMetaBytes, err := json.Marshal(level.partitionInfo)
-	assert.NoError(t, err)
-	cli.EXPECT().
-		GetObject(mock.Anything, "backup/backup1/meta/partition_meta.json").
-		Return(&storage.Object{Length: int64(len(partitionMetaBytes)), Body: io.NopCloser(bytes.NewReader(partitionMetaBytes))}, nil)
-	segmentMetaBytes, err := json.Marshal(level.segmentInfo)
-	assert.NoError(t, err)
-	cli.EXPECT().
-		GetObject(mock.Anything, "backup/backup1/meta/segment_meta.json").
-		Return(&storage.Object{Length: int64(len(segmentMetaBytes)), Body: io.NopCloser(bytes.NewReader(segmentMetaBytes))}, nil)
+	exist, err := Exist(ctx, cli, backupDir)
+	require.NoError(t, err)
+	assert.False(t, exist)
 
-	backupInfo, err := readFromLevel(context.Background(), "backup/backup1", cli)
-	assert.NoError(t, err)
-	assert.Equal(t, "backup1", backupInfo.Id)
-	assert.Len(t, backupInfo.CollectionBackups, 2)
-	for _, collection := range backupInfo.CollectionBackups {
-		assert.Len(t, collection.PartitionBackups, 2)
-		for _, partition := range collection.PartitionBackups {
-			assert.Len(t, partition.SegmentBackups, 2)
+	info := &backuppb.BackupInfo{
+		Id:   "bk-1",
+		Name: "mybackup",
+		Size: 360,
+		CollectionBackups: []*backuppb.CollectionBackupInfo{
+			{
+				CollectionId: 1,
+				Size:         100,
+				PartitionBackups: []*backuppb.PartitionBackupInfo{
+					{
+						CollectionId: 1, PartitionId: 11, Size: 30,
+						SegmentBackups: []*backuppb.SegmentBackupInfo{
+							{SegmentId: 101, CollectionId: 1, PartitionId: 11, Size: 10},
+							{SegmentId: 102, CollectionId: 1, PartitionId: 11, Size: 20},
+						},
+					},
+					{
+						CollectionId: 1, PartitionId: 12, Size: 70,
+						SegmentBackups: []*backuppb.SegmentBackupInfo{
+							{SegmentId: 103, CollectionId: 1, PartitionId: 12, Size: 30},
+							{SegmentId: 104, CollectionId: 1, PartitionId: 12, Size: 40},
+						},
+					},
+				},
+			},
+			{
+				CollectionId: 2,
+				Size:         260,
+				PartitionBackups: []*backuppb.PartitionBackupInfo{
+					{
+						CollectionId: 2, PartitionId: 21, Size: 110,
+						SegmentBackups: []*backuppb.SegmentBackupInfo{
+							{SegmentId: 201, CollectionId: 2, PartitionId: 21, Size: 50},
+							{SegmentId: 202, CollectionId: 2, PartitionId: 21, Size: 60},
+						},
+					},
+					{
+						CollectionId: 2, PartitionId: 22, Size: 150,
+						SegmentBackups: []*backuppb.SegmentBackupInfo{
+							{SegmentId: 203, CollectionId: 2, PartitionId: 22, Size: 70},
+							{SegmentId: 204, CollectionId: 2, PartitionId: 22, Size: 80},
+						},
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, Write(ctx, cli, backupDir, info))
+
+	exist, err = Exist(ctx, cli, backupDir)
+	require.NoError(t, err)
+	assert.True(t, exist)
+
+	assertTree := func(t *testing.T, got *backuppb.BackupInfo) {
+		t.Helper()
+		assert.Equal(t, "bk-1", got.GetId())
+		assert.Equal(t, int64(360), got.GetSize())
+		require.Len(t, got.GetCollectionBackups(), 2)
+		wantCollSizes := []int64{100, 260}
+		wantPartSizes := [][]int64{{30, 70}, {110, 150}}
+		for i, coll := range got.GetCollectionBackups() {
+			assert.Equal(t, wantCollSizes[i], coll.GetSize())
+			require.Len(t, coll.GetPartitionBackups(), 2)
+			for j, part := range coll.GetPartitionBackups() {
+				assert.Equal(t, wantPartSizes[i][j], part.GetSize())
+				assert.Len(t, part.GetSegmentBackups(), 2)
+			}
 		}
 	}
+
+	got, err := Read(ctx, cli, backupDir)
+	require.NoError(t, err)
+	assertTree(t, got)
+
+	// Remove full_meta -> Read must reassemble from leveled files and roll up sizes.
+	require.NoError(t, cli.DeleteObject(ctx, mpath.MetaKey(backupDir, mpath.FullMeta)))
+	got2, err := Read(ctx, cli, backupDir)
+	require.NoError(t, err)
+	assertTree(t, got2)
 }
 
-func TestExist(t *testing.T) {
+func TestWriteSnapshotFormat(t *testing.T) {
+	ctx := context.Background()
+	cli := &storage.LocalClient{}
+	backupDir := filepath.Join(t.TempDir(), "mybackup")
+
+	info := &backuppb.BackupInfo{
+		Id: "bk-1", Name: "mybackup", Format: FormatSnapshot,
+		CollectionBackups: []*backuppb.CollectionBackupInfo{{
+			CollectionId: 1, CollectionName: "coll",
+			SnapshotBackup: &backuppb.SnapshotBackupInfo{
+				MetadataPath: "snapshots/1/metadata/2.json",
+				TotalFiles:   3,
+				TotalBytes:   4096,
+			},
+		}},
+	}
+	require.NoError(t, Write(ctx, cli, backupDir, info))
+
+	t.Run("StopsAfterCollectionMeta", func(t *testing.T) {
+		for _, metaType := range []mpath.MetaType{mpath.FullMeta, mpath.BackupMeta, mpath.CollectionMeta} {
+			exist, err := storage.Exist(ctx, cli, mpath.MetaKey(backupDir, metaType))
+			require.NoError(t, err)
+			assert.True(t, exist, metaType)
+		}
+
+		// The partition and segment files are asserted absent rather than left
+		// unchecked. They would hold empty lists, and writing them would give this
+		// backup a second read path through levelToTree, which derives a collection's
+		// size by summing segments and would report zero for this format.
+		for _, metaType := range []mpath.MetaType{mpath.PartitionMeta, mpath.SegmentMeta} {
+			exist, err := storage.Exist(ctx, cli, mpath.MetaKey(backupDir, metaType))
+			require.NoError(t, err)
+			assert.False(t, exist, metaType)
+		}
+	})
+
+	// backup_meta.json is what marks a directory as holding a backup, in either format.
 	t.Run("Exist", func(t *testing.T) {
-		objs := []storage.ObjectAttr{
-			{Key: "backup/backup1/meta/backup_meta.json", Length: 1},
-		}
-		iter := storage.NewMockObjectIterator(objs)
-		cli := storage.NewMockClient(t)
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "backup/backup1/meta/backup_meta.json", false).
-			Return(iter)
-
-		exist, err := Exist(context.Background(), cli, "backup/backup1")
-		assert.NoError(t, err)
+		exist, err := Exist(ctx, cli, backupDir)
+		require.NoError(t, err)
 		assert.True(t, exist)
 	})
 
-	t.Run("NotExist", func(t *testing.T) {
-		iter := storage.NewMockObjectIterator([]storage.ObjectAttr{})
-		cli := storage.NewMockClient(t)
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "backup/backup1/meta/backup_meta.json", false).
-			Return(iter)
+	// The top-level view carries the format too, so a reader that only fetches
+	// backup_meta.json still knows what it is looking at.
+	t.Run("BackupMetaCarriesTheFormat", func(t *testing.T) {
+		byts, err := storage.Read(ctx, cli, mpath.MetaKey(backupDir, mpath.BackupMeta))
+		require.NoError(t, err)
 
-		exist, err := Exist(context.Background(), cli, "backup/backup1")
-		assert.NoError(t, err)
-		assert.False(t, exist)
+		var got backuppb.BackupInfo
+		require.NoError(t, json.Unmarshal(byts, &got))
+		assert.Equal(t, FormatSnapshot, got.GetFormat())
+		assert.Empty(t, got.GetCollectionBackups())
+	})
+
+	t.Run("RoundTrip", func(t *testing.T) {
+		got, err := Read(ctx, cli, backupDir)
+		require.NoError(t, err)
+		assert.Equal(t, FormatSnapshot, got.GetFormat())
+		require.Len(t, got.GetCollectionBackups(), 1)
+
+		snapshot := got.GetCollectionBackups()[0].GetSnapshotBackup()
+		require.NotNil(t, snapshot)
+		assert.Equal(t, "snapshots/1/metadata/2.json", snapshot.GetMetadataPath())
+		assert.EqualValues(t, 3, snapshot.GetTotalFiles())
+		assert.EqualValues(t, 4096, snapshot.GetTotalBytes())
+	})
+
+	// format is a string so that the stored file says what it is without the .proto
+	// to decode it — this meta is json, and an enum would land here as a bare integer.
+	t.Run("FormatIsReadableInTheStoredJSON", func(t *testing.T) {
+		byts, err := storage.Read(ctx, cli, mpath.MetaKey(backupDir, mpath.FullMeta))
+		require.NoError(t, err)
+		assert.Contains(t, string(byts), `"format":"snapshot"`)
 	})
 }

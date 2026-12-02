@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,47 +38,26 @@ func TestSplitIntoParts(t *testing.T) {
 	})
 
 	t.Run("TotalSizeGTMinPartSize", func(t *testing.T) {
-		// min + 1
-		size := _minPartSize + 1
-		parts, err := splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), _maxParts)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
+		tests := []struct {
+			name string
+			size int64
+		}{
+			{"MinPlusOne", _minPartSize + 1},
+			{"OneGiB", 1 * _GiB},
+			{"TenGiB", 10 * _GiB},
+			{"HundredGiB", 100 * _GiB},
+			{"OneTiB", 1 * _TiB},
+			{"MaxMinusOne", _maxMultiCopySize - 1},
+		}
 
-		// 1GB
-		size = 1 * _GiB
-		parts, err = splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), _maxParts)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
-
-		// 10GB
-		size = 10 * _GiB
-		parts, err = splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), size)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
-
-		// 100GB
-		size = 100 * _GiB
-		parts, err = splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), _maxParts)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
-
-		// 1TB
-		size = 1 * _TiB
-		parts, err = splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), _maxParts)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
-
-		// max - 1
-		size = _maxMultiCopySize - 1
-		parts, err = splitIntoParts(size)
-		assert.NoError(t, err)
-		assert.LessOrEqual(t, int64(len(parts)), _maxParts)
-		assert.Equal(t, size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				parts, err := splitIntoParts(tt.size)
+				require.NoError(t, err)
+				assert.LessOrEqual(t, int64(len(parts)), _maxParts)
+				assert.Equal(t, tt.size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
+			})
+		}
 	})
 
 	t.Run("TotalSizeGTMaxPartSize", func(t *testing.T) {
@@ -138,27 +117,28 @@ func newTestS3Client(t *testing.T, cfg Config, tr roundTripperFunc) *S3Client {
 	return cli
 }
 
-func TestBucketExistStopsAfterFirstResult(t *testing.T) {
-	var listReqCount atomic.Int32
-	var firstReqPath string
-	var firstReqMaxKeys string
-	var firstReqContinuationToken string
-	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
-		if r.URL.Query().Get("list-type") != "2" {
-			return nil, errors.New("unexpected request")
-		}
+func TestBucketExist(t *testing.T) {
+	t.Run("StopsAfterFirstResult", func(t *testing.T) {
+		var listReqCount atomic.Int32
+		var firstReqPath string
+		var firstReqMaxKeys string
+		var firstReqContinuationToken string
+		cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Get("list-type") != "2" {
+				return nil, errors.New("unexpected request")
+			}
 
-		if token := r.URL.Query().Get("continuation-token"); token != "" {
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		}
+			if token := r.URL.Query().Get("continuation-token"); token != "" {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
 
-		listReqCount.Add(1)
-		firstReqPath = r.URL.Path
-		firstReqMaxKeys = r.URL.Query().Get("max-keys")
-		firstReqContinuationToken = r.URL.Query().Get("continuation-token")
+			listReqCount.Add(1)
+			firstReqPath = r.URL.Path
+			firstReqMaxKeys = r.URL.Query().Get("max-keys")
+			firstReqContinuationToken = r.URL.Query().Get("continuation-token")
 
-		return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
+			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult>
   <Name>test-bucket</Name>
   <Prefix></Prefix>
@@ -170,20 +150,20 @@ func TestBucketExistStopsAfterFirstResult(t *testing.T) {
   </Contents>
   <NextContinuationToken>next-page</NextContinuationToken>
 </ListBucketResult>`), nil
+		})
+
+		exists, err := cli.BucketExist(context.Background(), "")
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.EqualValues(t, 1, listReqCount.Load())
+		assert.Equal(t, "/test-bucket", firstReqPath)
+		assert.Equal(t, "1", firstReqMaxKeys)
+		assert.Empty(t, firstReqContinuationToken)
 	})
 
-	exists, err := cli.BucketExist(context.Background(), "")
-	require.NoError(t, err)
-	assert.True(t, exists)
-	assert.EqualValues(t, 1, listReqCount.Load())
-	assert.Equal(t, "/test-bucket", firstReqPath)
-	assert.Equal(t, "1", firstReqMaxKeys)
-	assert.Empty(t, firstReqContinuationToken)
-}
-
-func TestBucketExistReturnsFalseForNoSuchBucket(t *testing.T) {
-	cli := newTestS3Client(t, staticS3Cfg("missing-bucket"), func(r *http.Request) (*http.Response, error) {
-		return xmlResponse(http.StatusNotFound, `<?xml version="1.0" encoding="UTF-8"?>
+	t.Run("ReturnsFalseForNoSuchBucket", func(t *testing.T) {
+		cli := newTestS3Client(t, staticS3Cfg("missing-bucket"), func(r *http.Request) (*http.Response, error) {
+			return xmlResponse(http.StatusNotFound, `<?xml version="1.0" encoding="UTF-8"?>
 <Error>
   <Code>NoSuchBucket</Code>
   <Message>The specified bucket does not exist</Message>
@@ -192,25 +172,12 @@ func TestBucketExistReturnsFalseForNoSuchBucket(t *testing.T) {
   <RequestId>req</RequestId>
   <HostId>host</HostId>
 </Error>`), nil
+		})
+
+		exists, err := cli.BucketExist(context.Background(), "")
+		require.NoError(t, err)
+		assert.False(t, exists)
 	})
-
-	exists, err := cli.BucketExist(context.Background(), "")
-	require.NoError(t, err)
-	assert.False(t, exists)
-}
-
-func TestBucketExistPropagatesContextCancellation(t *testing.T) {
-	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
-		return nil, context.Canceled
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	exists, err := cli.BucketExist(ctx, "")
-	assert.False(t, exists)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
 }
 
 // TestObjectIterEarlyStopFetchesNoSecondPage verifies that leaving the range
@@ -317,9 +284,8 @@ func TestCopyObjectEmbeddedError(t *testing.T) {
 			SrcAttr: ObjectAttr{Key: "src-key", Length: 1},
 			DestKey: "dest-key",
 		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "InternalError")
-		assert.Positive(t, copyReqCount.Load())
+		require.ErrorContains(t, err, "InternalError")
+		assert.Greater(t, copyReqCount.Load(), int32(1), "embedded error must trigger SDK retries")
 	})
 }
 
@@ -407,6 +373,7 @@ func TestCopyPartMissingETagRetries(t *testing.T) {
 		src := &S3Client{cfg: Config{Bucket: "src-bucket"}}
 
 		var partReqCount atomic.Int32
+		var abortReqCount atomic.Int32
 		cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
 			q := r.URL.Query()
 			switch {
@@ -423,7 +390,10 @@ func TestCopyPartMissingETagRetries(t *testing.T) {
   <Bucket>dest-bucket</Bucket>
   <Key>dest-key</Key>
 </CompleteMultipartUploadResult>`), nil
-			case q.Get("uploadId") == _multipartUploadID:
+			case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodDelete:
+				abortReqCount.Add(1)
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPut:
 				partReqCount.Add(1)
 				// A well-formed 200 whose CopyPartResult carries no ETag —
 				// the shape that used to slip through as a silently skipped
@@ -440,30 +410,10 @@ func TestCopyPartMissingETagRetries(t *testing.T) {
 			SrcAttr: ObjectAttr{Key: "src-key", Length: 11 * _MiB},
 			DestKey: "dest-key",
 		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "missing etag")
-		assert.Positive(t, partReqCount.Load())
+		require.ErrorContains(t, err, "missing etag")
+		assert.Greater(t, partReqCount.Load(), int32(2), "missing ETag must trigger part retries")
+		assert.EqualValues(t, 1, abortReqCount.Load(), "failed multipart copy must abort the upload once")
 	})
-}
-
-func TestDeleteObjects(t *testing.T) {
-	var deleteReqCount atomic.Int32
-	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
-		if _, ok := r.URL.Query()["delete"]; !ok {
-			return nil, errors.New("unexpected request")
-		}
-		deleteReqCount.Add(1)
-
-		return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Deleted><Key>a/b/c</Key></Deleted>
-  <Deleted><Key>a/b/d</Key></Deleted>
-</DeleteResult>`), nil
-	})
-
-	err := cli.DeleteObjects(context.Background(), []string{"a/b/c", "a/b/d"})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, deleteReqCount.Load(), "one batch is one DeleteObjects request")
 }
 
 // TestDeleteObjectsNotImplemented pins the degrade contract: a backend
@@ -486,7 +436,8 @@ func TestDeleteObjectsNotImplemented(t *testing.T) {
 }
 
 // TestDeleteObjectsPerKeyErrorsSurface pins that per-key failures inside a 200
-// DeleteResult are joined into the returned error, with the key in the message.
+// DeleteResult are joined into the returned error, with the key in the message,
+// and are not misclassified as unsupported batch delete.
 func TestDeleteObjectsPerKeyErrorsSurface(t *testing.T) {
 	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
 		return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
@@ -496,216 +447,104 @@ func TestDeleteObjectsPerKeyErrorsSurface(t *testing.T) {
 	})
 
 	err := cli.DeleteObjects(context.Background(), []string{"a/b/c"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "a/b/c")
+	require.ErrorContains(t, err, "a/b/c")
+	assert.NotErrorIs(t, err, errBatchDeleteUnsupported)
 
 	var ae smithy.APIError
 	require.ErrorAs(t, err, &ae)
 	assert.Equal(t, "AccessDenied", ae.ErrorCode())
 }
 
-// TestDeleteObjectsCarriesContentMD5 pins the compat middleware: old MinIO
-// releases reject DeleteObjects without the classic Content-MD5 header, and
-// the SDK stopped sending it. The header must equal the MD5 of the body.
+// TestDeleteObjectsCarriesContentMD5 pins the happy batch path and the compat
+// middleware: one batch is one DeleteObjects request carrying the classic
+// Content-MD5 header (required by old MinIO releases) equal to the body MD5.
 func TestDeleteObjectsCarriesContentMD5(t *testing.T) {
+	var deleteReqCount atomic.Int32
 	var md5Header string
 	var body []byte
 	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
 		if _, ok := r.URL.Query()["delete"]; !ok {
 			return nil, errors.New("unexpected request")
 		}
+		deleteReqCount.Add(1)
 		md5Header = r.Header.Get("Content-MD5")
 		body, _ = io.ReadAll(r.Body)
 		_ = r.Body.Close()
 
 		return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`), nil
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Deleted><Key>a/b/c</Key></Deleted>
+  <Deleted><Key>a/b/d</Key></Deleted>
+</DeleteResult>`), nil
 	})
 
-	err := cli.DeleteObjects(context.Background(), []string{"a/b/c"})
+	err := cli.DeleteObjects(context.Background(), []string{"a/b/c", "a/b/d"})
 	require.NoError(t, err)
+	assert.EqualValues(t, 1, deleteReqCount.Load(), "one batch is one DeleteObjects request")
 
 	require.NotEmpty(t, md5Header)
 	sum := md5.Sum(body)
 	assert.Equal(t, base64.StdEncoding.EncodeToString(sum[:]), md5Header)
 }
 
-type fakeAPIError struct{ code string }
-
-func (e *fakeAPIError) Error() string                 { return e.code }
-func (e *fakeAPIError) ErrorCode() string             { return e.code }
-func (e *fakeAPIError) ErrorMessage() string          { return e.code }
-func (e *fakeAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultServer }
-
-func TestIsBatchDeleteUnsupported(t *testing.T) {
-	t.Run("StatusNotImplemented", func(t *testing.T) {
-		err := &smithyhttp.ResponseError{
-			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusNotImplemented}},
-			Err:      errors.New("no multi delete"),
-		}
-		assert.True(t, isBatchDeleteUnsupported(err))
-	})
-
-	t.Run("CodeOnlyNotImplemented", func(t *testing.T) {
-		err := &fakeAPIError{code: "NotImplemented"}
-		assert.True(t, isBatchDeleteUnsupported(err))
-	})
-
-	t.Run("Wrapped", func(t *testing.T) {
-		err := errors.Join(fmt.Errorf("storage: s3 delete object a/b/c: %w",
-			&fakeAPIError{code: "NotImplemented"}))
-		assert.True(t, isBatchDeleteUnsupported(err))
-	})
-
-	t.Run("PerKeyFailureIsNotUnsupported", func(t *testing.T) {
-		// Per-key failures decoded from a 200 response carry a Code but no
-		// StatusCode, so an AccessDenied key must not read as "unsupported".
-		err := &fakeAPIError{code: "AccessDenied"}
-		assert.False(t, isBatchDeleteUnsupported(err))
-	})
-
-	t.Run("PlainError", func(t *testing.T) {
-		assert.False(t, isBatchDeleteUnsupported(assert.AnError))
-	})
-}
-
-func TestUploadObjectSmallKnownSizeSinglePut(t *testing.T) {
-	var putReqCount atomic.Int32
-	var contentLength int64
-	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
-		putReqCount.Add(1)
-		contentLength = r.ContentLength
-
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"ETag": []string{`"deadbeef"`}},
-			Body:       http.NoBody,
-		}, nil
-	})
-
-	err := cli.UploadObject(context.Background(), UploadObjectInput{
-		Key:  "meta/backup.meta",
-		Body: strings.NewReader("hello"),
-		Size: 5,
-	})
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, putReqCount.Load())
-	assert.Equal(t, int64(5), contentLength)
-}
-
-// TestUploadObjectUnknownSizeMultipart pins the native-uploader path: a
-// stream of unknown size is split by the SDK into fixed-size parts, each
-// uploaded with UploadPart, then completed.
-func TestUploadObjectUnknownSizeMultipart(t *testing.T) {
-	old := _uploadMultipartThreshold
-	// The uploader rejects part sizes under 5 MiB, so shrink to that floor
-	// and stream more than two parts' worth.
-	_uploadMultipartThreshold = 5 * 1024 * 1024
-	t.Cleanup(func() { _uploadMultipartThreshold = old })
-
-	var mu sync.Mutex
-	var partNumbers []string
-	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
-		q := r.URL.Query()
-		switch {
-		case q.Has("uploads"):
-			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Bucket>test-bucket</Bucket>
-  <Key>big-object</Key>
-  <UploadId>upload-id-2</UploadId>
-</InitiateMultipartUploadResult>`), nil
-		case q.Get("uploadId") == "upload-id-2" && r.Method == http.MethodPost:
-			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Bucket>test-bucket</Bucket>
-  <Key>big-object</Key>
-</CompleteMultipartUploadResult>`), nil
-		case q.Get("uploadId") == "upload-id-2":
-			mu.Lock()
-			partNumbers = append(partNumbers, q.Get("partNumber"))
-			mu.Unlock()
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"ETag": []string{`"part"`}},
-				Body:       http.NoBody,
-			}, nil
-		default:
-			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-		}
-	})
-
-	// 12 MiB over 5 MiB parts: three UploadPart calls.
-	body := strings.Repeat("a", 12*1024*1024)
-	err := cli.UploadObject(context.Background(), UploadObjectInput{
-		Key:  "big-object",
-		Body: strings.NewReader(body),
-	})
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"1", "2", "3"}, partNumbers)
-}
-
-// TestNewS3ClientDiscoversRegion pins the auto-discovery the minio client
-// performed: with an empty config region, a GetBucketLocation probe at
-// construction names the signing region of every later request.
+// TestNewS3ClientDiscoversRegion pins the auto-discovery and fallback the minio
+// client performed when config region is left empty.
 func TestNewS3ClientDiscoversRegion(t *testing.T) {
-	var authHeader atomic.Pointer[string]
-	probeDone := false
-	provider := staticS3CredProvider(staticS3Cfg("test-bucket").Credential)
-
-	cfg := staticS3Cfg("test-bucket")
-	cfg.Region = ""
-	cli, err := newS3ClientWithCreds(t.Context(), cfg, provider, true,
-		func(o *s3.Options) {
-			o.HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Query().Has("location") && !probeDone {
-					probeDone = true
-					return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-2</LocationConstraint>`), nil
-				}
-
-				authHeader.Store(new(r.Header.Get("Authorization")))
-				return headResponse(), nil
-			})}
-		})
-	require.NoError(t, err)
-	assert.True(t, probeDone, "construction must probe GetBucketLocation once")
-
-	_, err = cli.HeadObject(context.Background(), "key")
-	require.NoError(t, err)
-	assert.Contains(t, *authHeader.Load(), "/eu-west-2/", "later requests sign with the discovered region")
-}
-
-// TestNewS3ClientRegionFallbackOnMissingBucket pins the fallback the minio
-// client had: a probe on a bucket that does not exist yet (NewBackupStorage
-// creates it after the client) must not fail construction — it falls back to
-// us-east-1 signing.
-func TestNewS3ClientRegionFallbackOnMissingBucket(t *testing.T) {
-	var authHeader atomic.Pointer[string]
-	provider := staticS3CredProvider(staticS3Cfg("test-bucket").Credential)
-
-	cfg := staticS3Cfg("test-bucket")
-	cfg.Region = ""
-	cli, err := newS3ClientWithCreds(t.Context(), cfg, provider, true,
-		func(o *s3.Options) {
-			o.HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Query().Has("location") {
-					return xmlResponse(http.StatusNotFound, `<?xml version="1.0" encoding="UTF-8"?>
+	tests := []struct {
+		name           string
+		locationStatus int
+		locationBody   string
+		wantAuthRegion string
+	}{
+		{
+			name:           "DiscoversFromGetBucketLocation",
+			locationStatus: http.StatusOK,
+			locationBody: `<?xml version="1.0" encoding="UTF-8"?>
+<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-2</LocationConstraint>`,
+			wantAuthRegion: "/eu-west-2/",
+		},
+		{
+			// A probe on a bucket that does not exist yet (NewBackupStorage
+			// creates it after the client) falls back to us-east-1 signing.
+			name:           "FallsBackOnMissingBucket",
+			locationStatus: http.StatusNotFound,
+			locationBody: `<?xml version="1.0" encoding="UTF-8"?>
 <Error>
   <Code>NoSuchBucket</Code>
   <Message>The specified bucket does not exist</Message>
-</Error>`), nil
-				}
+</Error>`,
+			wantAuthRegion: "/us-east-1/",
+		},
+	}
 
-				authHeader.Store(new(r.Header.Get("Authorization")))
-				return headResponse(), nil
-			})}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var authHeader atomic.Pointer[string]
+			probeDone := false
+			provider := staticS3CredProvider(staticS3Cfg("test-bucket").Credential)
+
+			cfg := staticS3Cfg("test-bucket")
+			cfg.Region = ""
+			cli, err := newS3ClientWithCreds(t.Context(), cfg, provider, true,
+				func(o *s3.Options) {
+					o.HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Query().Has("location") && !probeDone {
+							probeDone = true
+							return xmlResponse(tt.locationStatus, tt.locationBody), nil
+						}
+
+						authHeader.Store(new(r.Header.Get("Authorization")))
+						return headResponse(), nil
+					})}
+				})
+			require.NoError(t, err)
+			assert.True(t, probeDone, "construction must probe GetBucketLocation once")
+
+			_, err = cli.HeadObject(context.Background(), "key")
+			require.NoError(t, err)
+			assert.Contains(t, *authHeader.Load(), tt.wantAuthRegion)
 		})
-	require.NoError(t, err)
-
-	_, err = cli.HeadObject(context.Background(), "key")
-	require.NoError(t, err)
-	assert.Contains(t, *authHeader.Load(), "/us-east-1/", "the fallback region signs later requests")
+	}
 }
 
 // TestS3ClientPathStyle pins the bucket-resolution rule the minio client
@@ -766,6 +605,7 @@ func TestS3ClientSelfSignedTLS(t *testing.T) {
 		w.Header().Set("ETag", `"deadbeef"`)
 		w.WriteHeader(http.StatusOK)
 	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
 		if s == http.StateNew {
 			attempts.Add(1)

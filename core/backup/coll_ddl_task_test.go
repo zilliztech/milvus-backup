@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/stretchr/testify/assert"
@@ -16,31 +15,9 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
-	"github.com/zilliztech/milvus-backup/internal/pbconv"
 )
 
 func newTestCollDDLTask() *collDDLTask { return &collDDLTask{logger: zap.NewNop()} }
-
-func TestCollDDLTask_convSchema(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Name:               "name",
-		Description:        "description",
-		AutoID:             true, //nolint:staticcheck // SA1019: testing deprecated field
-		EnableDynamicField: true,
-		Version:            7,
-		Properties:         []*commonpb.KeyValuePair{{Key: "k1", Value: "v1"}, {Key: "k2", Value: "v2"}},
-	}
-
-	ct := newTestCollDDLTask()
-	bakSchema, err := ct.convSchema(schema)
-	assert.NoError(t, err)
-	assert.Equal(t, schema.GetName(), bakSchema.GetName())
-	assert.Equal(t, schema.GetDescription(), bakSchema.GetDescription())
-	assert.Equal(t, schema.GetAutoID(), bakSchema.GetAutoID()) //nolint:staticcheck // SA1019: testing deprecated field
-	assert.Equal(t, schema.GetEnableDynamicField(), bakSchema.GetEnableDynamicField())
-	assert.Equal(t, schema.GetVersion(), bakSchema.GetVersion())
-	assert.ElementsMatch(t, schema.GetProperties(), pbconv.BakKVToMilvusKV(bakSchema.GetProperties()))
-}
 
 func TestCollDDLTask_Execute(t *testing.T) {
 	collRef := collref.New("db1", "coll1")

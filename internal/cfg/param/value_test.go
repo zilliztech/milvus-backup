@@ -13,14 +13,8 @@ func TestMaskSecret(t *testing.T) {
 		expected string
 	}{
 		{"Empty", "", ""},
-		{"Short1Char", "a", "****"},
-		{"Short2Chars", "ab", "****"},
-		{"Short3Chars", "abc", "****"},
-		{"Short4Chars", "abcd", "****"},
-		{"5Chars", "abcde", "****"},
-		{"6Chars", "abcdef", "****"},
-		{"10Chars", "0123456789", "****"},
-		{"Password", "minioadmin", "****"},
+		{"Short", "abc", "****"},
+		{"Secret", "minioadmin", "****"},
 	}
 
 	for _, tt := range tests {

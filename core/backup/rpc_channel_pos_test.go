@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
@@ -14,6 +15,7 @@ import (
 
 func TestTask_backupRPCChannelPOS(t *testing.T) {
 	t.Run("SkipWhenFeatureNotSupported", func(t *testing.T) {
+		// no ReplicateMessage expectation, the mock fails the test if it is called
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasFeature(milvus.ReplicateMessage).Return(false)
 
@@ -22,8 +24,6 @@ func TestTask_backupRPCChannelPOS(t *testing.T) {
 			grpc:   cli,
 		}
 		task.backupRPCChannelPOS(context.Background())
-		// ReplicateMessage should not be called
-		cli.AssertNotCalled(t, "ReplicateMessage", mock.Anything, mock.Anything)
 	})
 
 	t.Run("ExecuteWhenFeatureSupported", func(t *testing.T) {
@@ -41,7 +41,7 @@ func TestTask_backupRPCChannelPOS(t *testing.T) {
 		task.backupRPCChannelPOS(context.Background())
 
 		rpcInfo := task.metaBuilder.data.RpcChannelInfo
-		assert.NotNil(t, rpcInfo)
+		require.NotNil(t, rpcInfo)
 		assert.Equal(t, "by-dev-replicate-msg", rpcInfo.Name)
 		assert.Equal(t, "pos123", rpcInfo.Position)
 	})

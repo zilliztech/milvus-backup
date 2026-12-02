@@ -25,29 +25,37 @@ func TestRestfulAuth(t *testing.T) {
 }
 
 func TestGetBulkInsertStateDiscardsPartialResponseOnRetry(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch calls.Add(1) {
-		case 1:
-			// JSON can populate message before reporting a type error on another field.
-			_, _ = w.Write([]byte(`{"message":"import job does not exist, jobID=42","code":"invalid"}`))
-			return
-		case 2:
-			_, _ = w.Write([]byte(`{"code":2100}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"code":0}`))
-	}))
-	defer srv.Close()
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		client := req.C().SetBaseURL("http://milvus.test")
+		client.Transport.WrapRoundTripFunc(func(_ http.RoundTripper) req.HttpRoundTripFunc {
+			return func(request *http.Request) (*http.Response, error) {
+				calls++
+				body := `{"code":0}`
+				switch calls {
+				case 1:
+					// JSON can populate message before reporting a type error on another field.
+					body = `{"message":"import job does not exist, jobID=42","code":"invalid"}`
+				case 2:
+					body = `{"code":2100}`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    request,
+				}, nil
+			}
+		})
 
-	cli := &RestfulClient{cli: req.C().SetBaseURL(srv.URL)}
-	resp, err := cli.GetBulkInsertState(t.Context(), "db", "42")
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, calls.Load())
-	assert.Zero(t, resp.Code)
-	assert.Empty(t, resp.Message)
-	assert.NotErrorIs(t, ImportLookupError("42", resp.Code, resp.Message), ErrImportJobNotFound)
+		cli := &RestfulClient{cli: client}
+		resp, err := cli.GetBulkInsertState(t.Context(), "db", "42")
+		require.NoError(t, err)
+		assert.Equal(t, 3, calls)
+		assert.Zero(t, resp.Code)
+		assert.Empty(t, resp.Message)
+		assert.NotErrorIs(t, ImportLookupError("42", resp.Code, resp.Message), ErrImportJobNotFound)
+	})
 }
 
 func TestGetBulkInsertStateQueryRetries(t *testing.T) {
@@ -110,21 +118,18 @@ func TestGetBulkInsertStateQueryRetries(t *testing.T) {
 }
 
 func TestBulkInsertV2InputOpts(t *testing.T) {
-	t.Run("AutoCommitByDefault", func(t *testing.T) {
+	t.Run("Defaults", func(t *testing.T) {
 		opts := (&BulkInsertV2Input{}).opts()
-		_, ok := opts["auto_commit"]
-		assert.False(t, ok)
-	})
-
-	t.Run("ManualCommitDisablesAutoCommit", func(t *testing.T) {
-		opts := (&BulkInsertV2Input{ManualCommit: true}).opts()
-		assert.Equal(t, "false", opts["auto_commit"])
+		assert.NotContains(t, opts, "auto_commit")
+		assert.NotContains(t, opts, "source_type")
+		assert.NotContains(t, opts, "external_spec")
+		assert.NotContains(t, opts, "partition_mapping")
 	})
 
 	// The snapshot source contract composes with manual commit: source_type
 	// alongside backup and auto_commit=false, with the external spec and
 	// partition mapping; the binlog-only knobs stay out.
-	t.Run("SnapshotSource", func(t *testing.T) {
+	t.Run("SnapshotWithManualCommit", func(t *testing.T) {
 		opts := (&BulkInsertV2Input{
 			SourceType:       SourceTypeSnapshot,
 			ExternalSpec:     `{"extfs":{"access_key_id":"ak"}}`,
@@ -139,13 +144,6 @@ func TestBulkInsertV2InputOpts(t *testing.T) {
 		assert.NotContains(t, opts, "storage_version")
 		assert.NotContains(t, opts, "l0_import")
 		assert.NotContains(t, opts, "end_ts")
-	})
-
-	t.Run("SnapshotKnobsAbsentByDefault", func(t *testing.T) {
-		opts := (&BulkInsertV2Input{}).opts()
-		assert.NotContains(t, opts, "source_type")
-		assert.NotContains(t, opts, "external_spec")
-		assert.NotContains(t, opts, "partition_mapping")
 	})
 }
 

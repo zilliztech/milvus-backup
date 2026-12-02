@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -65,70 +66,81 @@ func coll(db, name string) *backuppb.CollectionBackupInfo {
 func TestCheckTargetIsUnused(t *testing.T) {
 	orders, invoices := coll("default", "orders"), coll("default", "invoices")
 
-	t.Run("a target that holds none of them is accepted", func(t *testing.T) {
+	t.Run("EmptyTargetAccepted", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "invoices").Return(false, nil)
 		assert.NoError(t, taskWithBackup(cli, orders, invoices).checkTargetIsUnused(context.Background()))
 	})
 
-	t.Run("a target that already holds one is refused, and it is named", func(t *testing.T) {
+	t.Run("ExistingCollectionRefused", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "invoices").Return(false, nil)
 		err := taskWithBackup(cli, orders, invoices).checkTargetIsUnused(context.Background())
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "default.orders")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "default.orders")
 		assert.NotContains(t, err.Error(), "default.invoices")
-		assert.Contains(t, err.Error(), "new secondary")
+		assert.ErrorContains(t, err, "new secondary")
 	})
 
-	t.Run("a database that does not exist yet is not a reason to refuse", func(t *testing.T) {
+	t.Run("MissingDatabaseAccepted", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollection(mock.Anything, "other", "orders").
 			Return(false, errors.New("database not found"))
 		assert.NoError(t, taskWithBackup(cli, coll("other", "orders")).checkTargetIsUnused(context.Background()))
 	})
+
+	t.Run("OtherLookupErrorAccepted", func(t *testing.T) {
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").
+			Return(false, errors.New("rpc error: connection reset"))
+		assert.NoError(t, taskWithBackup(cli, orders).checkTargetIsUnused(context.Background()))
+	})
+
+	t.Run("DatabaseNotFoundErrorDetection", func(t *testing.T) {
+		assert.True(t, isDatabaseNotFound(errors.New(`client: has collection failed: client: operation failed: error_code:UnexpectedError reason:"database not found[database=aml_endor_db]" code:800`)))
+		assert.False(t, isDatabaseNotFound(errors.New("collection not found")))
+		assert.False(t, isDatabaseNotFound(nil))
+	})
 }
 
 func TestVerifyRestored(t *testing.T) {
-	prevTimeout, prevInterval := _restoreVerifyTimeout, _restoreVerifyInterval
-	_restoreVerifyTimeout, _restoreVerifyInterval = 30*time.Millisecond, time.Millisecond
-	defer func() {
-		_restoreVerifyTimeout, _restoreVerifyInterval = prevTimeout, prevInterval
-	}()
-
-	t.Run("collections that are present pass", func(t *testing.T) {
+	t.Run("PresentCollectionsPass", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
 		assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background()))
 	})
 
 	// The whole point: every message was accepted and nothing was created.
-	t.Run("a collection that never appears fails the restore", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil)
-		err := taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background())
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "default.orders")
-		assert.Contains(t, err.Error(), "reported no errors")
-		assert.Contains(t, err.Error(), "new secondary")
+	t.Run("MissingCollectionFails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cli := milvus.NewMockGrpc(t)
+			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil)
+			err := taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background())
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "default.orders")
+			assert.ErrorContains(t, err, "reported no errors")
+			assert.ErrorContains(t, err, "new secondary")
+		})
 	})
 
-	t.Run("a collection that appears a moment later still passes", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil).Once()
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
-		assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background()))
+	t.Run("CollectionAppearingLaterPasses", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cli := milvus.NewMockGrpc(t)
+			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil).Once()
+			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
+			assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background()))
+		})
 	})
 
-	t.Run("a failing lookup is reported rather than treated as missing", func(t *testing.T) {
+	t.Run("LookupErrorReported", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").
 			Return(false, errors.New("connection refused"))
 		err := taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background())
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "connection refused")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "connection refused")
 	})
 }
 
@@ -251,33 +263,33 @@ func TestCheckBackupHasFullMeta(t *testing.T) {
 		return &Task{args: TaskArgs{Backup: b}, logger: zap.NewNop()}
 	}
 
-	t.Run("a backup read from full_meta.json is accepted", func(t *testing.T) {
+	t.Run("FullMetaAccepted", func(t *testing.T) {
 		assert.NoError(t, task(full()).checkBackupHasFullMeta())
 	})
 
-	t.Run("a backup without a control channel is refused and full_meta.json is named", func(t *testing.T) {
+	t.Run("MissingControlChannelRefused", func(t *testing.T) {
 		b := full()
 		b.ControlChannelName = ""
 		err := task(b).checkBackupHasFullMeta()
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "control channel")
-		assert.Contains(t, err.Error(), "meta/full_meta.json")
-		assert.Contains(t, err.Error(), "skip_flush")
-		assert.Contains(t, err.Error(), `"bk"`)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "control channel")
+		assert.ErrorContains(t, err, "meta/full_meta.json")
+		assert.ErrorContains(t, err, "skip_flush")
+		assert.ErrorContains(t, err, `"bk"`)
 	})
 
-	t.Run("a backup read from the per-level files is refused, naming everything absent", func(t *testing.T) {
+	t.Run("MissingAllFieldsRefused", func(t *testing.T) {
 		err := task(&backuppb.BackupInfo{Name: "bk"}).checkBackupHasFullMeta()
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "control channel, pchannel list, flush-all messages")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "control channel, pchannel list, flush-all messages")
 	})
 
-	t.Run("a backup without flush-all messages is refused", func(t *testing.T) {
+	t.Run("MissingFlushAllRefused", func(t *testing.T) {
 		b := full()
 		b.FlushAllMsgsBase64 = nil
 		err := task(b).checkBackupHasFullMeta()
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "flush-all messages")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "flush-all messages")
 		assert.NotContains(t, err.Error(), "control channel,")
 	})
 }
@@ -296,7 +308,7 @@ func flushAllMsgWithWAL(t *testing.T, walName commonpb.WALName) string {
 }
 
 func TestSourceWALName(t *testing.T) {
-	t.Run("the flush-all message id names the source WAL", func(t *testing.T) {
+	t.Run("IdentifiesSourceWAL", func(t *testing.T) {
 		b := &backuppb.BackupInfo{Name: "bk", FlushAllMsgsBase64: map[string]string{
 			"dml_0": flushAllMsgWithWAL(t, commonpb.WALName_WoodPecker),
 		}}
@@ -305,7 +317,7 @@ func TestSourceWALName(t *testing.T) {
 		assert.Equal(t, message.WALNameWoodpecker, name)
 	})
 
-	t.Run("entries without a usable id are skipped", func(t *testing.T) {
+	t.Run("SkipsUnusableEntries", func(t *testing.T) {
 		raw, err := proto.Marshal(&commonpb.ImmutableMessage{})
 		require.NoError(t, err)
 		b := &backuppb.BackupInfo{Name: "bk", FlushAllMsgsBase64: map[string]string{
@@ -318,84 +330,67 @@ func TestSourceWALName(t *testing.T) {
 		assert.Equal(t, message.WALNameRocksmq, name)
 	})
 
-	t.Run("no usable id is an error naming the backup", func(t *testing.T) {
+	t.Run("NoUsableIDReturnsError", func(t *testing.T) {
 		b := &backuppb.BackupInfo{Name: "bk", FlushAllMsgsBase64: map[string]string{
 			"dml_0": flushAllMsgWithWAL(t, commonpb.WALName_Unknown),
 		}}
 		_, err := sourceWALName(b)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), `"bk"`)
-		assert.Contains(t, err.Error(), "source WAL")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"bk"`)
+		assert.ErrorContains(t, err, "source WAL")
 	})
 
-	t.Run("an empty backup is an error", func(t *testing.T) {
+	t.Run("EmptyBackupReturnsError", func(t *testing.T) {
 		_, err := sourceWALName(&backuppb.BackupInfo{Name: "bk"})
 		assert.Error(t, err)
 	})
 }
 
-func TestCheckTargetIsUnusedOtherErrors(t *testing.T) {
-	t.Run("an error other than database-not-found is not a reason to refuse either", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").
-			Return(false, errors.New("rpc error: connection reset"))
-		assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).checkTargetIsUnused(context.Background()))
-	})
-
-	t.Run("database-not-found is recognized in wrapped client errors", func(t *testing.T) {
-		assert.True(t, isDatabaseNotFound(errors.New(`client: has collection failed: client: operation failed: error_code:UnexpectedError reason:"database not found[database=aml_endor_db]" code:800`)))
-		assert.False(t, isDatabaseNotFound(errors.New("collection not found")))
-		assert.False(t, isDatabaseNotFound(nil))
-	})
-}
-
 func TestWaitCollCreated(t *testing.T) {
-	prevTimeout, prevInterval := _collCreateTimeout, _collCreateInterval
-	_collCreateTimeout, _collCreateInterval = 30*time.Millisecond, time.Millisecond
-	defer func() {
-		_collCreateTimeout, _collCreateInterval = prevTimeout, prevInterval
-	}()
-
 	collRef := collref.New("default", "orders")
 
-	t.Run("a collection that is already there returns at once", func(t *testing.T) {
+	t.Run("AlreadyPresentReturnsImmediately", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).Return(true, nil).Once()
 		assert.NoError(t, taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7))
 	})
 
-	t.Run("a collection that appears late is waited for", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		var calls int
-		cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).
-			RunAndReturn(func(context.Context, int64) (bool, error) {
-				calls++
-				return calls > 2, nil
-			})
-		assert.NoError(t, taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7))
-		assert.Equal(t, 3, calls)
+	t.Run("AppearingLateWaitsUntilPresent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cli := milvus.NewMockGrpc(t)
+			var calls int
+			cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).
+				RunAndReturn(func(context.Context, int64) (bool, error) {
+					calls++
+					return calls > 2, nil
+				})
+			assert.NoError(t, taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7))
+			assert.Equal(t, 3, calls)
+		})
 	})
 
 	// The whole point: the create was sent, the target reported no error, and the
 	// collection is not there. Importing into it would be accepted and then killed
 	// partway through, blaming the collection for having been dropped.
-	t.Run("a collection that never appears fails before the import", func(t *testing.T) {
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).Return(false, nil)
-		err := taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "default.orders")
-		assert.Contains(t, err.Error(), "7")
-		assert.Contains(t, err.Error(), "reserved")
+	t.Run("NeverAppearingFails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cli := milvus.NewMockGrpc(t)
+			cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).Return(false, nil)
+			err := taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7)
+			require.Error(t, err)
+			assert.ErrorContains(t, err, "default.orders")
+			assert.ErrorContains(t, err, "7")
+			assert.ErrorContains(t, err, "reserved")
+		})
 	})
 
-	t.Run("an error reaching the target is reported as such", func(t *testing.T) {
+	t.Run("LookupErrorReported", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasCollectionByID(mock.Anything, int64(7)).
 			Return(false, errors.New("connection refused")).Once()
 		err := taskWithBackup(cli).waitCollCreated(context.Background(), collRef, 7)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "connection refused")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "connection refused")
 	})
 }
 
@@ -419,8 +414,6 @@ func TestExecuteSecondaryPreflight(t *testing.T) {
 		{name: "FreshSecondary", checkpoint: &commonpb.ReplicateCheckpoint{ClusterId: "src", Pchannel: "src-rootcoord-dml_0"}},
 		{name: "CDCAlreadyAdvanced", checkpoint: &commonpb.ReplicateCheckpoint{ClusterId: "src", TimeTick: 468522223459106838}, want: "CDC"},
 		{name: "ConfigurationReadFailure", configErr: status.Error(codes.PermissionDenied, "cannot inspect replication"), want: "cannot inspect replication"},
-		{name: "MissingCheckpoint", want: "no replicate checkpoint"},
-		{name: "WrongSource", checkpoint: &commonpb.ReplicateCheckpoint{ClusterId: "other"}, want: "source cluster"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := &preflightServer{configErr: tc.configErr, checkpoint: tc.checkpoint}

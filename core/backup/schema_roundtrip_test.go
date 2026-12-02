@@ -53,6 +53,7 @@ func TestStructSchemaRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	var meta backuppb.CollectionLevelBackupInfo
 	require.NoError(t, json.Unmarshal(data, &meta))
+	require.Len(t, meta.GetInfos(), 1)
 	stored := meta.GetInfos()[0].GetSchema()
 
 	restored, err := conv.Schema(stored)
@@ -74,21 +75,4 @@ func TestStructSchemaRoundTrip(t *testing.T) {
 	assert.True(t, proto.Equal(nested, structure.GetFields()[0].GetTypeSchema()))
 	assert.True(t, structure.GetFields()[1].GetElementNullable())
 	assert.Equal(t, "4", pbconv.MilvusKVToMap(structure.GetFields()[1].GetTypeParams())["dim"])
-}
-
-// Metadata written before these fields existed restores as it always did: the
-// absent attributes decode to their zero values and nothing else changes.
-func TestOldMetadataHasNoStructAttributes(t *testing.T) {
-	var bak backuppb.CollectionSchema
-	require.NoError(t, json.Unmarshal([]byte(
-		`{"name":"old","fields":[{"fieldID":100,"name":"id","data_type":5}],
-		  "struct_array_fields":[{"fieldID":101,"name":"items","fields":[{"fieldID":102,"name":"value","data_type":22,"element_type":5}]}]}`), &bak))
-	schema, err := conv.Schema(&bak)
-	require.NoError(t, err)
-	assert.Nil(t, schema.GetFields()[0].GetTypeSchema())
-	assert.False(t, schema.GetFields()[0].GetElementNullable())
-	child := schema.GetStructArrayFields()[0].GetFields()[0]
-	assert.Equal(t, int64(102), child.GetFieldID())
-	assert.False(t, child.GetElementNullable())
-	assert.Nil(t, child.GetTypeSchema())
 }

@@ -79,20 +79,13 @@ func TestDeleteJobRun(t *testing.T) {
 
 func TestDeleteJobWait(t *testing.T) {
 	t.Run("StopsWhenContextCanceled", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
-		expectFullMeta(t, cli, "root/backup1",
-			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
-
-		store := jobstate.NewStore()
-		job, err := newDeleteJob(context.Background(), store, cli, "root",
-			DeleteBackupRequest{TaskID: "task-1", BackupName: "backup1"})
-		require.NoError(t, err)
+		job := &DeleteJob{done: make(chan struct{})}
 
 		// The job never runs, so only the context can release the wait.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, err = job.Wait(ctx)
+		_, err := job.Wait(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

@@ -89,6 +89,7 @@ func TestAddSegments(t *testing.T) {
 			PartitionBackups: []*backuppb.PartitionBackupInfo{{PartitionId: 10, CollectionId: 1}},
 		}))
 
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		coll := builder.data.GetCollectionBackups()[0]
 		assert.EqualValues(t, 4096, coll.GetSize())
 		assert.EqualValues(t, 4096, builder.data.GetSize())
@@ -126,6 +127,7 @@ func TestAddPOS(t *testing.T) {
 			CollectionId: 1, DbName: "db1", CollectionName: "coll1",
 		}))
 
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		coll := builder.data.GetCollectionBackups()[0]
 		assert.Equal(t, map[string]string{"ch1": "cp1"}, coll.GetChannelCheckpoints())
 		assert.EqualValues(t, 100, coll.GetBackupTimestamp())
@@ -133,84 +135,108 @@ func TestAddPOS(t *testing.T) {
 	})
 }
 
-func TestBuildCollectionMetaStripsSegments(t *testing.T) {
-	builder := newTestMetaBuilder(t)
+func TestBuildMeta(t *testing.T) {
+	// backup_meta.json is the top-level view, and a reader that fetches only it still has
+	// to be able to tell which format the backup is in.
+	t.Run("BackupMetaCarriesFormat", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
+		builder.setFormat(meta.FormatSnapshot)
 
-	data, err := builder.buildCollectionMeta()
-	assert.NoError(t, err)
+		byts, err := builder.buildBackupMeta()
+		require.NoError(t, err)
 
-	var result backuppb.CollectionLevelBackupInfo
-	assert.NoError(t, json.Unmarshal(data, &result))
+		var got backuppb.BackupInfo
+		require.NoError(t, json.Unmarshal(byts, &got))
+		assert.Equal(t, meta.FormatSnapshot, got.GetFormat())
+	})
 
-	assert.Len(t, result.Infos, 1)
-	coll := result.Infos[0]
-	assert.Equal(t, int64(1), coll.GetCollectionId())
-	assert.Equal(t, "coll1", coll.GetCollectionName())
-	// Partitions are kept but without nested segments
-	assert.Len(t, coll.GetPartitionBackups(), 2)
-	for _, part := range coll.GetPartitionBackups() {
-		assert.Empty(t, part.GetSegmentBackups())
-	}
-	// L0 segments must be stripped
-	assert.Empty(t, coll.GetL0Segments())
-}
+	t.Run("CollectionMetaStripsSegments", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
 
-func TestBuildPartitionMetaStripsSegments(t *testing.T) {
-	builder := newTestMetaBuilder(t)
+		data, err := builder.buildCollectionMeta()
+		require.NoError(t, err)
 
-	data, err := builder.buildPartitionMeta()
-	assert.NoError(t, err)
+		var result backuppb.CollectionLevelBackupInfo
+		require.NoError(t, json.Unmarshal(data, &result))
 
-	var result backuppb.PartitionLevelBackupInfo
-	assert.NoError(t, json.Unmarshal(data, &result))
+		require.Len(t, result.Infos, 1)
+		coll := result.Infos[0]
+		assert.Equal(t, int64(1), coll.GetCollectionId())
+		assert.Equal(t, "coll1", coll.GetCollectionName())
+		// Partitions are kept but without nested segments
+		assert.Len(t, coll.GetPartitionBackups(), 2)
+		for _, part := range coll.GetPartitionBackups() {
+			assert.Empty(t, part.GetSegmentBackups())
+		}
+		// L0 segments must be stripped
+		assert.Empty(t, coll.GetL0Segments())
+	})
 
-	assert.Len(t, result.Infos, 2)
-	for _, part := range result.Infos {
-		assert.Equal(t, int64(1), part.GetCollectionId())
-		// Must not contain nested segments
-		assert.Empty(t, part.GetSegmentBackups())
-	}
-}
+	t.Run("PartitionMetaStripsSegments", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
 
-func TestBuildSegmentMetaContainsAllSegments(t *testing.T) {
-	builder := newTestMetaBuilder(t)
+		data, err := builder.buildPartitionMeta()
+		require.NoError(t, err)
 
-	data, err := builder.buildSegmentMeta()
-	assert.NoError(t, err)
+		var result backuppb.PartitionLevelBackupInfo
+		require.NoError(t, json.Unmarshal(data, &result))
 
-	var result backuppb.SegmentLevelBackupInfo
-	assert.NoError(t, json.Unmarshal(data, &result))
+		assert.Len(t, result.Infos, 2)
+		for _, part := range result.Infos {
+			assert.Equal(t, int64(1), part.GetCollectionId())
+			// Must not contain nested segments
+			assert.Empty(t, part.GetSegmentBackups())
+		}
+	})
 
-	// 2 regular segments (L0 segments are stored at collection level, not partition level)
-	assert.Len(t, result.Infos, 2)
-	ids := make([]int64, 0, len(result.Infos))
-	for _, seg := range result.Infos {
-		ids = append(ids, seg.GetSegmentId())
-		assert.NotEmpty(t, seg.GetBinlogs())
-	}
-	assert.ElementsMatch(t, []int64{100, 101}, ids)
-}
+	t.Run("SegmentMetaContainsAllSegments", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
 
-func TestBuildFullMetaContainsEverything(t *testing.T) {
-	builder := newTestMetaBuilder(t)
+		data, err := builder.buildSegmentMeta()
+		require.NoError(t, err)
 
-	data, err := builder.buildFullMeta()
-	assert.NoError(t, err)
+		var result backuppb.SegmentLevelBackupInfo
+		require.NoError(t, json.Unmarshal(data, &result))
 
-	var result backuppb.BackupInfo
-	assert.NoError(t, json.Unmarshal(data, &result))
+		// 2 regular segments (L0 segments are stored at collection level, not partition level)
+		assert.Len(t, result.Infos, 2)
+		ids := make([]int64, 0, len(result.Infos))
+		for _, seg := range result.Infos {
+			ids = append(ids, seg.GetSegmentId())
+			assert.NotEmpty(t, seg.GetBinlogs())
+		}
+		assert.ElementsMatch(t, []int64{100, 101}, ids)
+	})
 
-	assert.Len(t, result.GetCollectionBackups(), 1)
-	coll := result.GetCollectionBackups()[0]
-	assert.Len(t, coll.GetPartitionBackups(), 2)
-	assert.Len(t, coll.GetL0Segments(), 1)
-	assert.Equal(t, int64(200), coll.GetL0Segments()[0].GetSegmentId())
+	t.Run("SequentialBuildDoesNotCorruptData", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
 
-	var totalSegs int
-	for _, part := range coll.GetPartitionBackups() {
-		totalSegs += len(part.GetSegmentBackups())
-	}
-	assert.Equal(t, 2, totalSegs)
+		// Simulate production call order: collection → partition → segment → full
+		_, err := builder.buildCollectionMeta()
+		require.NoError(t, err)
+		_, err = builder.buildPartitionMeta()
+		require.NoError(t, err)
+		_, err = builder.buildSegmentMeta()
+		require.NoError(t, err)
+
+		data, err := builder.buildFullMeta()
+		require.NoError(t, err)
+
+		var result backuppb.BackupInfo
+		require.NoError(t, json.Unmarshal(data, &result))
+
+		require.Len(t, result.GetCollectionBackups(), 1)
+		coll := result.GetCollectionBackups()[0]
+		assert.Len(t, coll.GetPartitionBackups(), 2)
+		require.Len(t, coll.GetL0Segments(), 1)
+		assert.Equal(t, int64(200), coll.GetL0Segments()[0].GetSegmentId())
+
+		var totalSegs int
+		for _, part := range coll.GetPartitionBackups() {
+			totalSegs += len(part.GetSegmentBackups())
+		}
+		assert.Equal(t, 2, totalSegs)
+	})
 }
 
 func TestAddDynamicFields(t *testing.T) {
@@ -243,10 +269,10 @@ func TestAddDynamicFields(t *testing.T) {
 			DefaultValue: defaultValue,
 			Description:  "dynamic schema",
 		}
-		assert.NoError(t, builder.addDynamicFields(map[int64]*schemapb.FieldSchema{1: dynField}))
+		require.NoError(t, builder.addDynamicFields(map[int64]*schemapb.FieldSchema{1: dynField}))
 
 		fields := builder.collectionBackups[1].GetSchema().GetFields()
-		assert.Len(t, fields, 3)
+		require.Len(t, fields, 3)
 		dyn := fields[2]
 		assert.Equal(t, int64(102), dyn.GetFieldID())
 		assert.Equal(t, "$meta", dyn.GetName())
@@ -256,9 +282,9 @@ func TestAddDynamicFields(t *testing.T) {
 
 		// Default value round-trips through base64+proto.
 		bytes, err := base64.StdEncoding.DecodeString(dyn.GetDefaultValueBase64())
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		var got schemapb.ValueField
-		assert.NoError(t, proto.Unmarshal(bytes, &got))
+		require.NoError(t, proto.Unmarshal(bytes, &got))
 		assert.Equal(t, []byte("{}"), got.GetBytesData())
 	})
 
@@ -275,7 +301,7 @@ func TestAddDynamicFields(t *testing.T) {
 		require.NoError(t, builder.addCollection(collRef, coll))
 
 		dynField := &schemapb.FieldSchema{FieldID: 101, Name: "$meta", IsDynamic: true}
-		assert.NoError(t, builder.addDynamicFields(map[int64]*schemapb.FieldSchema{1: dynField}))
+		require.NoError(t, builder.addDynamicFields(map[int64]*schemapb.FieldSchema{1: dynField}))
 
 		// Schema must be untouched when EnableDynamicField is false.
 		assert.Len(t, builder.collectionBackups[1].GetSchema().GetFields(), 1)
@@ -296,39 +322,10 @@ func TestAddDynamicFields(t *testing.T) {
 
 		// etcd has no record for collection 1.
 		err := builder.addDynamicFields(map[int64]*schemapb.FieldSchema{2: {FieldID: 101, IsDynamic: true}})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), `"coll1"`)
+		assert.ErrorContains(t, err, `"coll1"`)
 		// Schema must remain untouched on error.
 		assert.Len(t, builder.collectionBackups[1].GetSchema().GetFields(), 1)
 	})
-}
-
-func TestSequentialBuildDoesNotCorruptData(t *testing.T) {
-	builder := newTestMetaBuilder(t)
-
-	// Simulate production call order: collection → partition → segment → full
-	_, err := builder.buildCollectionMeta()
-	assert.NoError(t, err)
-	_, err = builder.buildPartitionMeta()
-	assert.NoError(t, err)
-	_, err = builder.buildSegmentMeta()
-	assert.NoError(t, err)
-
-	data, err := builder.buildFullMeta()
-	assert.NoError(t, err)
-
-	var result backuppb.BackupInfo
-	assert.NoError(t, json.Unmarshal(data, &result))
-
-	coll := result.GetCollectionBackups()[0]
-	assert.Len(t, coll.GetPartitionBackups(), 2)
-	assert.Len(t, coll.GetL0Segments(), 1)
-
-	var totalSegs int
-	for _, part := range coll.GetPartitionBackups() {
-		totalSegs += len(part.GetSegmentBackups())
-	}
-	assert.Equal(t, 2, totalSegs)
 }
 
 func newIndexExtraTestBuilder(t *testing.T) *metaBuilder {
@@ -354,9 +351,11 @@ func TestAddIndexExtraInfo(t *testing.T) {
 				CreateTime: 42,
 			},
 		}
-		assert.NoError(t, builder.addIndexExtraInfo(indexes))
+		require.NoError(t, builder.addIndexExtraInfo(indexes))
 
-		got := builder.collectionBackups[1].GetIndexInfos()[0]
+		infos := builder.collectionBackups[1].GetIndexInfos()
+		require.Len(t, infos, 1)
+		got := infos[0]
 		assert.Equal(t, int64(7), got.GetFieldId())
 		assert.Equal(t, uint64(42), got.GetCreateTime())
 		assert.True(t, got.GetIsAutoIndex())
@@ -392,7 +391,9 @@ func TestAddIndexExtraInfo(t *testing.T) {
 		}})
 		require.NoError(t, err)
 
-		got := builder.collectionBackups[1].GetIndexInfos()[0]
+		infos := builder.collectionBackups[1].GetIndexInfos()
+		require.Len(t, infos, 1)
+		got := infos[0]
 		assert.Equal(t, int64(7), got.GetFieldId())
 		require.Len(t, got.GetTypeParams(), 1)
 		require.Len(t, got.GetIndexParams(), 1)
@@ -414,8 +415,7 @@ func TestAddIndexExtraInfo(t *testing.T) {
 			{IndexInfo: &indexpb.IndexInfo{CollectionID: 999, IndexID: 100}},
 		}
 		err := builder.addIndexExtraInfo(indexes)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "collection 999 not in backup")
+		assert.ErrorContains(t, err, "collection 999 not in backup")
 	})
 
 	t.Run("IndexNotInBackupInfos", func(t *testing.T) {
@@ -425,51 +425,17 @@ func TestAddIndexExtraInfo(t *testing.T) {
 			{IndexInfo: &indexpb.IndexInfo{CollectionID: 1, IndexID: 300}},
 		}
 		err := builder.addIndexExtraInfo(indexes)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "not in backup index infos")
+		assert.ErrorContains(t, err, "not in backup index infos")
 	})
 }
 
-func TestBackupCollectionIDs(t *testing.T) {
-	builder := newIndexExtraTestBuilder(t)
-	require.NoError(t, builder.addCollection(collref.New("db1", "coll2"), &backuppb.CollectionBackupInfo{CollectionId: 2}))
-
-	assert.ElementsMatch(t, []int64{1, 2}, builder.backupCollectionIDs())
-}
-
 func TestAddSnapshot(t *testing.T) {
-	builder := newTestMetaBuilder(t)
 	collRef := collref.New("db1", "coll1")
-
 	snapshot := &backuppb.SnapshotBackupInfo{
 		MetadataPath: "snapshots/1/metadata/2.json",
 		TotalFiles:   3,
 		TotalBytes:   4096,
 	}
-	require.NoError(t, builder.addSnapshot(collRef, snapshot, 456, nil, nil))
-
-	coll := builder.data.GetCollectionBackups()[0]
-	assert.Equal(t, "snapshots/1/metadata/2.json", coll.GetSnapshotBackup().GetMetadataPath())
-	// In this format the size is what the export job reported, and backup_timestamp is
-	// the snapshot's own boundary.
-	assert.EqualValues(t, 4096, coll.GetSize())
-	assert.EqualValues(t, 456, coll.GetBackupTimestamp())
-
-	t.Run("BeforeCollectionIsDrained", func(t *testing.T) {
-		other := newMetaBuilder("task1", "backup1")
-		otherRef := collref.New("db1", "late")
-
-		// The export can finish before the collection's DDL lands; the bundle
-		// waits in the pendings and addCollection applies it.
-		require.NoError(t, other.addSnapshot(otherRef, snapshot, 789, nil, nil))
-		require.NoError(t, other.addCollection(otherRef, &backuppb.CollectionBackupInfo{CollectionId: 2, CollectionName: "late"}))
-
-		coll := other.data.GetCollectionBackups()[0]
-		assert.Equal(t, "snapshots/1/metadata/2.json", coll.GetSnapshotBackup().GetMetadataPath())
-		assert.EqualValues(t, 4096, coll.GetSize())
-		assert.EqualValues(t, 789, coll.GetBackupTimestamp())
-	})
-
 	// The DDL half reads the schema through DescribeCollection, which hides the
 	// dynamic field; the bundle's schema is the internal one and carries it.
 	bundleSchema := &schemapb.CollectionSchema{
@@ -497,6 +463,68 @@ func TestAddSnapshot(t *testing.T) {
 		}
 	}
 
+	t.Run("RecordsMetadataSizeAndTimestamp", func(t *testing.T) {
+		builder := newTestMetaBuilder(t)
+		require.NoError(t, builder.addSnapshot(collRef, snapshot, 456, nil, nil))
+
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
+		coll := builder.data.GetCollectionBackups()[0]
+		assert.Equal(t, "snapshots/1/metadata/2.json", coll.GetSnapshotBackup().GetMetadataPath())
+		// In this format the size is what the export job reported, and backup_timestamp is
+		// the snapshot's own boundary.
+		assert.EqualValues(t, 4096, coll.GetSize())
+		assert.EqualValues(t, 456, coll.GetBackupTimestamp())
+	})
+
+	t.Run("BeforeCollectionIsDrained", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+
+		// The export can finish before the collection's DDL lands; the bundle
+		// waits in the pendings and addCollection applies its metadata, dynamic
+		// field, and index extras together.
+		require.NoError(t, builder.addSnapshot(collRef, snapshot, 789, bundleSchema, []*indexpb.IndexInfo{{
+			CollectionID:    1,
+			IndexID:         100,
+			FieldID:         7,
+			TypeParams:      []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
+			IndexParams:     []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
+			UserIndexParams: []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
+		}}))
+
+		collInfo := newDynColl()
+		collInfo.IndexInfos = []*backuppb.IndexInfo{{
+			IndexId:   100,
+			FieldName: "vec",
+			IndexName: "vec_idx",
+			Params:    map[string]string{"index_type": "HNSW"},
+		}}
+		require.NoError(t, builder.addCollection(collRef, collInfo))
+
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
+		coll := builder.data.GetCollectionBackups()[0]
+		assert.Equal(t, "snapshots/1/metadata/2.json", coll.GetSnapshotBackup().GetMetadataPath())
+		assert.EqualValues(t, 4096, coll.GetSize())
+		assert.EqualValues(t, 789, coll.GetBackupTimestamp())
+
+		fields := coll.GetSchema().GetFields()
+		require.Len(t, fields, 3)
+		assert.True(t, fields[2].GetIsDynamic())
+
+		infos := coll.GetIndexInfos()
+		require.Len(t, infos, 1)
+		got := infos[0]
+		assert.Equal(t, int64(7), got.GetFieldId())
+		require.Len(t, got.GetTypeParams(), 1)
+		require.Len(t, got.GetIndexParams(), 1)
+		require.Len(t, got.GetUserIndexParams(), 1)
+		assert.Equal(t, "snapshot", got.GetTypeParams()[0].GetValue())
+		assert.Equal(t, "snapshot", got.GetIndexParams()[0].GetValue())
+		assert.Equal(t, "snapshot", got.GetUserIndexParams()[0].GetValue())
+		assert.False(t, got.GetIsAutoIndex())
+		assert.Equal(t, "vec", got.GetFieldName())
+		assert.Equal(t, map[string]string{"index_type": "HNSW"}, got.GetParams())
+	})
+
 	t.Run("RecordsTheBundlesDynamicField", func(t *testing.T) {
 		builder := newMetaBuilder("task1", "backup1")
 		require.NoError(t, builder.addCollection(collRef, newDynColl()))
@@ -505,6 +533,7 @@ func TestAddSnapshot(t *testing.T) {
 
 		// Only the dynamic field is taken: the system fields are Milvus's own and
 		// the user fields are already there from DescribeCollection.
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		fields := builder.data.GetCollectionBackups()[0].GetSchema().GetFields()
 		require.Len(t, fields, 3)
 		dyn := fields[2]
@@ -513,17 +542,6 @@ func TestAddSnapshot(t *testing.T) {
 		assert.Equal(t, backuppb.DataType_JSON, dyn.GetDataType())
 		assert.True(t, dyn.GetIsDynamic())
 		assert.True(t, dyn.GetNullable())
-	})
-
-	t.Run("DynamicFieldSurvivesThePendingOrder", func(t *testing.T) {
-		builder := newMetaBuilder("task1", "backup1")
-
-		require.NoError(t, builder.addSnapshot(collRef, snapshot, 456, bundleSchema, nil))
-		require.NoError(t, builder.addCollection(collRef, newDynColl()))
-
-		fields := builder.data.GetCollectionBackups()[0].GetSchema().GetFields()
-		require.Len(t, fields, 3)
-		assert.True(t, fields[2].GetIsDynamic())
 	})
 
 	t.Run("FailsABundleWhoseDynamicSchemaCarriesNoMetaField", func(t *testing.T) {
@@ -540,6 +558,7 @@ func TestAddSnapshot(t *testing.T) {
 		err := builder.addSnapshot(collRef, snapshot, 456, broken, nil)
 
 		assert.ErrorContains(t, err, "enables dynamic field but carries no $meta field")
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		assert.Len(t, builder.data.GetCollectionBackups()[0].GetSchema().GetFields(), 2)
 	})
 
@@ -550,94 +569,45 @@ func TestAddSnapshot(t *testing.T) {
 		plain := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk"}}}
 		require.NoError(t, builder.addSnapshot(collRef, snapshot, 456, plain, nil))
 
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		assert.Len(t, builder.data.GetCollectionBackups()[0].GetSchema().GetFields(), 2)
 	})
-}
 
-func TestAddSnapshotRejectsUnknownIndex(t *testing.T) {
-	builder := newIndexExtraTestBuilder(t)
+	t.Run("RejectsUnknownIndex", func(t *testing.T) {
+		builder := newIndexExtraTestBuilder(t)
 
-	err := builder.addSnapshot(collref.New("db1", "coll1"), &backuppb.SnapshotBackupInfo{}, 456, nil, []*indexpb.IndexInfo{{
-		CollectionID: 1,
-		IndexID:      999,
-		FieldID:      7,
-	}})
+		err := builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, nil, []*indexpb.IndexInfo{{
+			CollectionID: 1,
+			IndexID:      999,
+			FieldID:      7,
+		}})
 
-	assert.ErrorContains(t, err, "snapshot index 999 of collection 1 not in backup index infos")
-}
-
-func TestAddSnapshotRejectsIndexMissingFromSnapshot(t *testing.T) {
-	builder := newIndexExtraTestBuilder(t)
-
-	err := builder.addSnapshot(collref.New("db1", "coll1"), &backuppb.SnapshotBackupInfo{}, 456, nil, nil)
-
-	assert.ErrorContains(t, err, "index 100 of collection 1 exists in backup index infos but not in snapshot")
-}
-
-func TestAddSnapshotIndexExtraSurvivesPendingOrder(t *testing.T) {
-	builder := newMetaBuilder("task1", "backup1")
-	collRef := collref.New("db1", "coll1")
-	require.NoError(t, builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, nil, []*indexpb.IndexInfo{{
-		CollectionID:    1,
-		IndexID:         100,
-		FieldID:         7,
-		TypeParams:      []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
-		IndexParams:     []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
-		UserIndexParams: []*commonpb.KeyValuePair{{Key: "source", Value: "snapshot"}},
-	}}))
-
-	require.NoError(t, builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
-		CollectionId: 1,
-		IndexInfos: []*backuppb.IndexInfo{{
-			IndexId:   100,
-			FieldName: "vec",
-			IndexName: "vec_idx",
-			Params:    map[string]string{"index_type": "HNSW"},
-		}},
-	}))
-
-	got := builder.collectionBackups[1].GetIndexInfos()[0]
-	assert.Equal(t, int64(7), got.GetFieldId())
-	require.Len(t, got.GetTypeParams(), 1)
-	require.Len(t, got.GetIndexParams(), 1)
-	require.Len(t, got.GetUserIndexParams(), 1)
-	assert.Equal(t, "snapshot", got.GetTypeParams()[0].GetValue())
-	assert.Equal(t, "snapshot", got.GetIndexParams()[0].GetValue())
-	assert.Equal(t, "snapshot", got.GetUserIndexParams()[0].GetValue())
-	assert.False(t, got.GetIsAutoIndex())
-	assert.Equal(t, "vec", got.GetFieldName())
-	assert.Equal(t, map[string]string{"index_type": "HNSW"}, got.GetParams())
-}
-
-func TestAddCollectionRejectsUnknownPendingSnapshotIndex(t *testing.T) {
-	builder := newMetaBuilder("task1", "backup1")
-	collRef := collref.New("db1", "coll1")
-	require.NoError(t, builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, nil, []*indexpb.IndexInfo{{
-		CollectionID: 1,
-		IndexID:      999,
-		FieldID:      7,
-	}}))
-
-	err := builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
-		CollectionId: 1,
-		IndexInfos:   []*backuppb.IndexInfo{{IndexId: 100}},
+		assert.ErrorContains(t, err, "snapshot index 999 of collection 1 not in backup index infos")
 	})
 
-	assert.ErrorContains(t, err, "snapshot index 999 of collection 1 not in backup index infos")
-}
+	t.Run("RejectsIndexMissingFromSnapshot", func(t *testing.T) {
+		builder := newIndexExtraTestBuilder(t)
 
-// backup_meta.json is the top-level view, and a reader that fetches only it still has
-// to be able to tell which format the backup is in.
-func TestBuildBackupMetaCarriesFormat(t *testing.T) {
-	builder := newTestMetaBuilder(t)
-	builder.setFormat(meta.FormatSnapshot)
+		err := builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, nil, nil)
 
-	byts, err := builder.buildBackupMeta()
-	require.NoError(t, err)
+		assert.ErrorContains(t, err, "index 100 of collection 1 exists in backup index infos but not in snapshot")
+	})
 
-	var got backuppb.BackupInfo
-	require.NoError(t, json.Unmarshal(byts, &got))
-	assert.Equal(t, meta.FormatSnapshot, got.GetFormat())
+	t.Run("PendingOrderRejectsUnknownIndex", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, nil, []*indexpb.IndexInfo{{
+			CollectionID: 1,
+			IndexID:      999,
+			FieldID:      7,
+		}}))
+
+		err := builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
+			CollectionId: 1,
+			IndexInfos:   []*backuppb.IndexInfo{{IndexId: 100}},
+		})
+
+		assert.ErrorContains(t, err, "snapshot index 999 of collection 1 not in backup index infos")
+	})
 }
 
 func TestMetaBuilder_DynamicSchemaCollections(t *testing.T) {

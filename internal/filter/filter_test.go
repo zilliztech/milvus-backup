@@ -8,32 +8,6 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/collref"
 )
 
-func Test_inferFilterRuleType(t *testing.T) {
-	t.Run("Rule1", func(t *testing.T) {
-		rule, err := inferFilterRuleType("db1.*")
-		assert.NoError(t, err)
-		assert.Equal(t, 1, rule)
-	})
-
-	t.Run("Rule2", func(t *testing.T) {
-		rule, err := inferFilterRuleType("db1.coll1")
-		assert.NoError(t, err)
-		assert.Equal(t, 2, rule)
-	})
-
-	t.Run("Rule3", func(t *testing.T) {
-		rule, err := inferFilterRuleType("coll1")
-		assert.NoError(t, err)
-		assert.Equal(t, 3, rule)
-	})
-
-	t.Run("Rule4", func(t *testing.T) {
-		rule, err := inferFilterRuleType("db1.")
-		assert.NoError(t, err)
-		assert.Equal(t, 4, rule)
-	})
-}
-
 func TestFromDBColls(t *testing.T) {
 	pb := map[string][]string{
 		"db1": {"*"},
@@ -108,47 +82,31 @@ func TestFilter_AllowName(t *testing.T) {
 }
 
 func TestInferMapperRuleType(t *testing.T) {
-	t.Run("Rule1", func(t *testing.T) {
-		rule, err := InferMapperRuleType("db1.*", "db2.*")
-		assert.NoError(t, err)
-		assert.Equal(t, 1, rule)
-	})
+	tests := []struct {
+		name    string
+		k, v    string
+		want    int
+		wantErr bool
+	}{
+		{"Rule1", "db1.*", "db2.*", 1, false},
+		{"Rule2", "db1.coll1", "db2.coll2", 2, false},
+		{"Rule3", "coll1", "coll2", 3, false},
+		{"Rule4", "db1.", "db2.", 4, false},
+		{"MismatchedRule1AndRule2", "db1.*", "db2.coll1", 0, true},
+		{"MismatchedRule1AndRule3", "db1.*", "db2", 0, true},
+		{"MismatchedRule3AndRule1", "db1", "db2.*", 0, true},
+		{"Invalid", "db1.*.", "db2.*.", 0, true},
+	}
 
-	t.Run("Rule2", func(t *testing.T) {
-		rule, err := InferMapperRuleType("db1.coll1", "db2.coll2")
-		assert.NoError(t, err)
-		assert.Equal(t, 2, rule)
-	})
-
-	t.Run("Rule3", func(t *testing.T) {
-		rule, err := InferMapperRuleType("coll1", "coll2")
-		assert.NoError(t, err)
-		assert.Equal(t, 3, rule)
-	})
-
-	t.Run("Rule4", func(t *testing.T) {
-		rule, err := InferMapperRuleType("db1.", "db2.")
-		assert.NoError(t, err)
-		assert.Equal(t, 4, rule)
-	})
-
-	t.Run("MismatchedRule1AndRule2", func(t *testing.T) {
-		_, err := InferMapperRuleType("db1.*", "db2.coll1")
-		assert.Error(t, err)
-	})
-
-	t.Run("MismatchedRule1AndRule3", func(t *testing.T) {
-		_, err := InferMapperRuleType("db1.*", "db2")
-		assert.Error(t, err)
-	})
-
-	t.Run("MismatchedRule3AndRule1", func(t *testing.T) {
-		_, err := InferMapperRuleType("db1", "db2.*")
-		assert.Error(t, err)
-	})
-
-	t.Run("Invalid", func(t *testing.T) {
-		_, err := InferMapperRuleType("db1.*.", "db2.*.")
-		assert.Error(t, err)
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rule, err := InferMapperRuleType(tt.k, tt.v)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, rule)
+		})
+	}
 }

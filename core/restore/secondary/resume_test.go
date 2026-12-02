@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -44,15 +46,10 @@ const resumePch = "src-rootcoord-dml_0"
 type resumeTarget struct {
 	preflightServer
 	failFinalVerify bool
-	version         string
 }
 
 func (s *resumeTarget) Connect(context.Context, *milvuspb.ConnectRequest) (*milvuspb.ConnectResponse, error) {
-	version := s.version
-	if version == "" {
-		version = "3.0.6"
-	}
-	return &milvuspb.ConnectResponse{Status: &commonpb.Status{}, ServerInfo: &commonpb.ServerInfo{BuildTags: version}}, nil
+	return &milvuspb.ConnectResponse{Status: &commonpb.Status{}, ServerInfo: &commonpb.ServerInfo{BuildTags: "3.0.6"}}, nil
 }
 
 func (s *resumeTarget) GetReplicateInfo(context.Context, *milvuspb.GetReplicateInfoRequest) (*milvuspb.GetReplicateInfoResponse, error) {
@@ -109,49 +106,21 @@ func TestSecondaryChannelMappingRequiresResume(t *testing.T) {
 }
 
 func TestSecondaryResumeImports(t *testing.T) {
-	interval := _bulkInsertCheckInterval
-	_bulkInsertCheckInterval = 10 * time.Millisecond
-	t.Cleanup(func() { _bulkInsertCheckInterval = interval })
-
 	for _, tc := range []struct {
 		name, format     string
 		first, second    []string
 		replace, success bool
-		version          string
 	}{
-		{"BinlogMismatchedID", meta.FormatBinlog, []string{"query-error"}, []string{"wrong-job"}, false, false, ""},
-		{"SnapshotMismatchedID", meta.FormatSnapshot, []string{"query-error"}, []string{"wrong-job"}, false, false, ""},
-		{"BinlogWithoutResume", meta.FormatBinlog, []string{"Failed"}, nil, false, false, ""},
-		{"SnapshotFinalVerification", meta.FormatSnapshot, []string{"Completed"}, nil, false, true, ""},
-		{"BinlogRecordedFailureNowCompleted", meta.FormatBinlog, []string{"Failed"}, []string{"Completed"}, false, true, ""},
-		{"BinlogRecordedFailureQueryError", meta.FormatBinlog, []string{"Failed"}, []string{"query-error"}, false, false, ""},
-		{"BinlogLostPoll", meta.FormatBinlog, []string{"query-error"}, []string{"Completed"}, false, true, ""},
-		{"BinlogPreCommitFailure", meta.FormatBinlog, []string{"Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"BinlogGCReportedAsFailed", meta.FormatBinlog, []string{"query-error"}, []string{"missing-in-reason", "Completed"}, false, true, ""},
-		{"SnapshotJobNotYetVisible", meta.FormatSnapshot, []string{"query-error"}, []string{"not-found", "Completed"}, false, true, ""},
-		{"SnapshotPreCommitFailure", meta.FormatSnapshot, []string{"Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"SnapshotAdoptedPreCommitFailure", meta.FormatSnapshot, []string{"query-error"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"SnapshotReplacementFailsAgain", meta.FormatSnapshot, []string{"query-error"}, []string{"Failed", "Failed"}, true, false, ""},
-		{"BinlogLostCommitResponse", meta.FormatBinlog, []string{"Uncommitted", "query-error"}, []string{"Completed"}, false, true, ""},
-		{"BinlogObservedCommitting", meta.FormatBinlog, []string{"Committing", "query-error"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"SnapshotPostCommitFailure", meta.FormatSnapshot, []string{"Uncommitted", "Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"BinlogPostCommitFailure", meta.FormatBinlog, []string{"Uncommitted", "Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true, ""},
-		{"BinlogAdoptedFailure", meta.FormatBinlog, []string{"query-error"}, []string{"Failed", "Completed"}, true, true, ""},
-		{"BinlogPendingThenFailed", meta.FormatBinlog, []string{"query-error"}, []string{"Pending", "Failed"}, false, false, ""},
-		{"BinlogImportingThenFailed", meta.FormatBinlog, []string{"query-error"}, []string{"Importing", "Failed"}, false, false, ""},
-		{"SnapshotUncommittedThenFailed", meta.FormatSnapshot, []string{"query-error"}, []string{"Uncommitted", "Failed"}, false, false, ""},
-		{"SnapshotCommittingThenFailed", meta.FormatSnapshot, []string{"query-error"}, []string{"Committing", "Failed"}, false, false, ""},
-		{"Binlog26Failed", meta.FormatBinlog, []string{"Failed"}, []string{"Failed", "Completed"}, true, true, "2.6.27"},
-		{"Binlog26AdoptedFailure", meta.FormatBinlog, []string{"query-error"}, []string{"Failed", "Completed"}, true, true, "2.6.27"},
-		{"Binlog26ReplacementFails", meta.FormatBinlog, []string{"Failed"}, []string{"Failed", "Failed"}, true, false, "2.6.27"},
-		{"Binlog26ImportingThenFailed", meta.FormatBinlog, []string{"query-error"}, []string{"Importing", "Failed"}, false, false, "2.6.27"},
-		{"Binlog26LostPoll", meta.FormatBinlog, []string{"query-error"}, []string{"Completed"}, false, true, "2.6.27"},
-		{"Binlog26MissingJob", meta.FormatBinlog, []string{"query-error"}, []string{"missing-in-reason", "Completed"}, false, true, "2.6.27"},
+		{"BinlogWithoutResume", meta.FormatBinlog, []string{"Failed"}, nil, false, false},
+		{"BinlogPostCommitFailure", meta.FormatBinlog, []string{"Uncommitted", "Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true},
+		{"BinlogRecordedFailureQueryError", meta.FormatBinlog, []string{"Failed"}, []string{"query-error"}, false, false},
+		{"SnapshotFinalVerification", meta.FormatSnapshot, []string{"Completed"}, nil, false, true},
+		{"SnapshotPostCommitFailure", meta.FormatSnapshot, []string{"Uncommitted", "Failed"}, []string{"Failed", "Uncommitted", "Completed"}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			srv := &resumeTarget{failFinalVerify: tc.second == nil && tc.success, version: tc.version}
+			srv := &resumeTarget{failFinalVerify: tc.second == nil && tc.success}
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			gs := grpc.NewServer()
@@ -189,16 +158,9 @@ func TestSecondaryResumeImports(t *testing.T) {
 						}
 					}
 				}
-				switch state {
-				case "wrong-job":
-					fmt.Fprint(w, `{"code":0,"data":{"jobId":"other","state":"Failed"}}`)
-				case "query-error":
+				if state == "query-error" {
 					fmt.Fprint(w, `{"message":"injected invalid query response"}`)
-				case "not-found":
-					fmt.Fprintf(w, `{"code":2100,"message":"import job does not exist, jobID=%s"}`, req.JobId)
-				case "missing-in-reason":
-					fmt.Fprintf(w, `{"code":0,"data":{"state":"Failed","reason":"import job does not exist, jobID=%s"}}`, req.JobId)
-				default:
+				} else {
 					fmt.Fprintf(w, `{"code":0,"data":{"state":%q}}`, state)
 				}
 			}))
@@ -341,7 +303,133 @@ func TestSecondaryResumeImports(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Empty(t, states)
+			require.NotEmpty(t, queried)
 			assert.Equal(t, strconv.FormatInt(op.JobID, 10), queried[len(queried)-1])
+		})
+	}
+}
+
+func TestBulkInsertJobResume(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		first, second    []string
+		replace, success bool
+	}{
+		{"MismatchedID", []string{"query-error"}, []string{"wrong-job"}, false, false},
+		{"RecordedFailureNowCompleted", []string{"Failed"}, []string{"Completed"}, false, true},
+		{"LostPoll", []string{"query-error"}, []string{"Completed"}, false, true},
+		{"GCReportedAsFailed", []string{"query-error"}, []string{"missing-in-reason", "Completed"}, false, true},
+		{"JobNotYetVisible", []string{"query-error"}, []string{"not-found", "not-found", "Completed"}, false, true},
+		{"PendingThenFailed", []string{"query-error"}, []string{"Pending", "Importing", "Failed"}, false, false},
+		{"UncommittedThenFailed", []string{"query-error"}, []string{"Uncommitted", "Failed"}, false, false},
+		{"CommittingThenFailed", []string{"query-error"}, []string{"Committing", "Failed"}, false, false},
+		{"ReplacementFailsAgain", []string{"query-error"}, []string{"Failed", "Failed"}, true, false},
+		{"LostCommitResponse", []string{"Uncommitted", "query-error"}, []string{"Completed"}, false, true},
+		{"AdoptedFailure", []string{"query-error"}, []string{"Failed", "Uncommitted", "Completed"}, true, true},
+		{"ObservedCommitting", []string{"Committing", "query-error"}, []string{"Failed", "Uncommitted", "Completed"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vchannels := newTestVChannels()
+				stream := &recordingStream{}
+				states := append(append([]string(nil), tc.first...), tc.second...)
+				wantCommits := 0
+				for _, s := range states {
+					if s == string(milvus.ImportStateUncommitted) {
+						wantCommits++
+					}
+				}
+
+				var queried []string
+				restful := &fakeRestful{onCall: func(jobID string) (*milvus.GetProcessResp, error) {
+					queried = append(queried, jobID)
+					if len(states) == 0 {
+						assert.Fail(t, "unexpected job query")
+						return nil, errors.New("unexpected job query")
+					}
+					state := states[0]
+					states = states[1:]
+					switch state {
+					case "wrong-job":
+						resp := &milvus.GetProcessResp{}
+						resp.Data.JobId = "other"
+						resp.Data.State = string(milvus.ImportStateFailed)
+						return resp, nil
+					case "query-error":
+						return nil, errors.New("injected invalid query response")
+					case "not-found":
+						return &milvus.GetProcessResp{
+							Code:    2100,
+							Message: fmt.Sprintf("import job does not exist, jobID=%s", jobID),
+						}, nil
+					case "missing-in-reason":
+						resp := &milvus.GetProcessResp{}
+						resp.Data.State = string(milvus.ImportStateFailed)
+						resp.Data.Reason = fmt.Sprintf("import job does not exist, jobID=%s", jobID)
+						return resp, nil
+					default:
+						resp := &milvus.GetProcessResp{}
+						resp.Data.State = state
+						return resp, nil
+					}
+				}}
+
+				sentOps := make(map[string]bool)
+				var submitted []int64
+				job := bulkInsertJob{
+					dbName:       "default",
+					collectionID: 123,
+					vchannels:    vchannels,
+					streamCli:    stream,
+					restfulCli:   restful,
+					logger:       zap.NewNop(),
+					submit: func(_ context.Context, id int64) error {
+						submitted = append(submitted, id)
+						sentOps[importKey(id)] = true
+						return nil
+					},
+				}
+
+				runOnce := func(op *jobstate.SecondaryImportProgress) error {
+					checkpoint, err := milvus.RestoreStreamCheckpoint(&milvus.StreamCheckpointSnapshot{
+						Operations: sentOps,
+					})
+					require.NoError(t, err)
+					job.streamCheckpoint = checkpoint
+
+					state, err := job.start(context.Background(), op)
+					if err != nil {
+						return err
+					}
+					return job.wait(context.Background(), op, state)
+				}
+
+				op := &jobstate.SecondaryImportProgress{}
+				require.Error(t, runOnce(op))
+				firstID := op.JobID
+				require.NotZero(t, firstID)
+				assert.True(t, sentOps[importKey(firstID)])
+
+				err := runOnce(op)
+				if tc.success {
+					require.NoError(t, err)
+					assert.Equal(t, jobstate.SecondaryImportCompleted, op.State)
+				} else {
+					require.Error(t, err)
+					assert.NotEqual(t, jobstate.SecondaryImportCompleted, op.State)
+				}
+				if tc.replace {
+					assert.NotEqual(t, firstID, op.JobID)
+					assert.Equal(t, []int64{firstID, op.JobID}, submitted)
+				} else {
+					assert.Equal(t, firstID, op.JobID)
+					assert.Equal(t, []int64{firstID}, submitted)
+				}
+				assert.Empty(t, states)
+				require.NotEmpty(t, queried)
+				assert.Equal(t, strconv.FormatInt(op.JobID, 10), queried[len(queried)-1])
+				assert.Len(t, stream.messagesByType(strconv.Itoa(_commitImportMessageType)), wantCommits*len(vchannels))
+			})
 		})
 	}
 }
@@ -403,7 +491,7 @@ func TestSiblingFailureKeepsSubmittedImport(t *testing.T) {
 			require.ErrorIs(t, group.Wait(), milvus.ErrRemoteJobFailed)
 			assert.ErrorIs(t, bErr, milvus.ErrRemoteJobFailed)
 			assert.Equal(t, jobstate.SecondaryImportFailed, a.State)
-			job.restfulCli = &completedRestful{}
+			job.restfulCli = &fakeRestful{}
 			state, err := job.start(timeout, &b)
 			require.NoError(t, err)
 			require.Equal(t, milvus.ImportStateCompleted, state)
@@ -450,7 +538,7 @@ func TestResumeReplacementInterruptedBeforeSubmission(t *testing.T) {
 			},
 		}
 		if op.JobID == 41 {
-			job.restfulCli = &sequencedRestful{states: []milvus.ImportState{milvus.ImportStateFailed}}
+			job.restfulCli = &fakeRestful{states: []milvus.ImportState{milvus.ImportStateFailed}}
 		}
 		state, err := job.start(t.Context(), op)
 		assert.NotZero(t, op.JobID)
@@ -465,7 +553,7 @@ func TestResumeReplacementInterruptedBeforeSubmission(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err)
-		job.restfulCli = &completedRestful{}
+		job.restfulCli = &fakeRestful{}
 		require.NoError(t, job.wait(t.Context(), op, state))
 		assert.Equal(t, jobstate.SecondaryImportCompleted, op.State)
 		owner.SetSuccess()

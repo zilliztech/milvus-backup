@@ -20,6 +20,7 @@ func captureStderr(t *testing.T, fn func(lg *zap.Logger)) string {
 
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
+	defer r.Close()
 
 	orig := os.Stderr
 	os.Stderr = w

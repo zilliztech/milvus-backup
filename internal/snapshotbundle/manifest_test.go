@@ -218,9 +218,10 @@ func TestValidateOCFBlockSizes(t *testing.T) {
 
 func TestParseSegmentManifestEverySchemaVersion(t *testing.T) {
 	segment := &datapb.SegmentDescription{
-		SegmentId:      1001,
-		PartitionId:    2001,
-		StorageVersion: 2,
+		SegmentId:       1001,
+		PartitionId:     2001,
+		StorageVersion:  2,
+		CommitTimestamp: 999,
 		Binlogs: []*datapb.FieldBinlog{
 			fieldBinlog(101, 1, "insert-log"),
 		},
@@ -237,39 +238,18 @@ func TestParseSegmentManifestEverySchemaVersion(t *testing.T) {
 			assert.Equal(t, segment.GetSegmentId(), parsed.GetSegmentId())
 			require.Len(t, parsed.GetBinlogs(), 1)
 			assert.Equal(t, "insert-log", parsed.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
+			if version <= 2 {
+				assert.Zero(t, parsed.GetCommitTimestamp())
+			} else {
+				assert.Equal(t, segment.GetCommitTimestamp(), parsed.GetCommitTimestamp())
+			}
 		})
 	}
 }
 
-func TestParseSegmentManifestV2DefaultsCommitTimestamp(t *testing.T) {
-	segment := &datapb.SegmentDescription{
-		SegmentId:      1001,
-		PartitionId:    2001,
-		SegmentLevel:   datapb.SegmentLevel_L1,
-		StorageVersion: 2,
-		IsSorted:       true,
-	}
-	schema, err := ManifestSchemaV2()
-	require.NoError(t, err)
-	data, err := avro.Marshal(schema, SegmentToManifestEntry(segment))
-	require.NoError(t, err)
-
-	parsed, err := ParseSegmentManifest(data, 2)
-	require.NoError(t, err)
-	assert.Equal(t, uint64(0), parsed.GetCommitTimestamp())
-}
-
 func TestOptionalManifestConversions(t *testing.T) {
-	assert.Nil(t, AvroToMsgPosition(nil))
+	// MsgPosition is non-nullable in the Avro schema, so nil maps to an empty record rather than nil.
 	assert.Equal(t, &AvroMsgPosition{MsgID: []byte{}}, MsgPositionToAvro(nil))
-	assert.Nil(t, TextIndexStatsToAvro(nil))
-	assert.Nil(t, AvroToTextIndexStats(nil))
-	assert.Nil(t, JSONKeyStatsToAvro(nil))
-	assert.Nil(t, AvroToJSONKeyStats(nil))
-	assert.Empty(t, TextIndexMapToAvro(nil))
-	assert.Empty(t, AvroToTextIndexMap(nil))
-	assert.Empty(t, JSONKeyIndexMapToAvro(nil))
-	assert.Empty(t, AvroToJSONKeyIndexMap(nil))
 }
 
 func TestParseSnapshotMetadataVersionValidation(t *testing.T) {

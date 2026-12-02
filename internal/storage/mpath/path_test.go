@@ -4,246 +4,130 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestMilvusRootDir(t *testing.T) {
-	cases := []testCase{
-		{base: "", expected: ""},
-		{base: "base", expected: "base/"},
-		{base: "base/", expected: "base/"},
-		{base: "base/subdir", expected: "base/subdir/"},
-		{base: "base/subdir/", expected: "base/subdir/"},
-	}
-
-	for _, test := range cases {
-		r := MilvusRootDir(test.base)
-		assert.Equal(t, test.expected, r)
-	}
+var _baseVariants = []struct {
+	base   string
+	prefix string
+}{
+	{base: "", prefix: ""},
+	{base: "base", prefix: "base/"},
+	{base: "base/", prefix: "base/"},
+	{base: "base/subdir", prefix: "base/subdir/"},
+	{base: "base/subdir/", prefix: "base/subdir/"},
 }
 
-func TestBackupRootDir(t *testing.T) {
-	cases := []testCase{
-		{base: "", expected: ""},
-		{base: "base", expected: "base/"},
-		{base: "base/", expected: "base/"},
-		{base: "base/subdir", expected: "base/subdir/"},
-		{base: "base/subdir/", expected: "base/subdir/"},
-	}
-
-	for _, test := range cases {
-		r := BackupRootDir(test.base)
-		assert.Equal(t, test.expected, r)
+func TestRootDir(t *testing.T) {
+	for _, bv := range _baseVariants {
+		assert.Equal(t, bv.prefix, MilvusRootDir(bv.base), "MilvusRootDir(%q)", bv.base)
+		assert.Equal(t, bv.prefix, BackupRootDir(bv.base), "BackupRootDir(%q)", bv.base)
 	}
 }
 
 func TestMetaKey(t *testing.T) {
-	backupDir := "base/backup/backup1"
-	expect := "base/backup/backup1/meta/backup_meta.json"
-	r := MetaKey(backupDir, BackupMeta)
-	assert.Equal(t, expect, r)
+	assert.Equal(t, "base/backup/backup1/meta/backup_meta.json", MetaKey("base/backup/backup1", BackupMeta))
 }
 
 func TestMetaDir(t *testing.T) {
-	backupDir := "base/backup/backup1"
-
-	expect := "base/backup/backup1/meta/"
-
-	r := MetaDir(backupDir)
-	assert.Equal(t, expect, r)
-}
-
-type testCase struct {
-	base     string
-	expected string
+	assert.Equal(t, "base/backup/backup1/meta/", MetaDir("base/backup/backup1"))
 }
 
 func TestJoin(t *testing.T) {
-	expect := "base/binlogs/insert_log/1/2/3/4/5"
 	opts := []Option{CollectionID(1), PartitionID(2), SegmentID(3), FieldID(4), LogID(5)}
-	s := Join("base/binlogs/insert_log", opts...)
-	assert.Equal(t, expect, s)
+	assert.Equal(t, "base/binlogs/insert_log/1/2/3/4/5", Join("base/binlogs/insert_log", opts...))
 }
 
-func TestBackupInsertLogDir(t *testing.T) {
-	collectionID := int64(1)
-	partitionID := int64(2)
-
-	// Without group id
-	t.Run("WithoutGroupID", func(t *testing.T) {
-		cases := []testCase{
-			{base: "", expected: "binlogs/insert_log/1/2/"},
-			{base: "base", expected: "base/binlogs/insert_log/1/2/"},
-			{base: "base/", expected: "base/binlogs/insert_log/1/2/"},
-			{base: "base/subdir", expected: "base/subdir/binlogs/insert_log/1/2/"},
-			{base: "base/subdir/", expected: "base/subdir/binlogs/insert_log/1/2/"},
-		}
-		for _, test := range cases {
-			r := BackupInsertLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID))
-			assert.Equal(t, test.expected, r)
-		}
-	})
-
-	// With group id
-	t.Run("WithGroupID", func(t *testing.T) {
-		groupID := int64(3)
-		cases := []testCase{
-			{base: "", expected: "binlogs/insert_log/1/2/3/"},
-			{base: "base", expected: "base/binlogs/insert_log/1/2/3/"},
-			{base: "base/", expected: "base/binlogs/insert_log/1/2/3/"},
-			{base: "base/subdir", expected: "base/subdir/binlogs/insert_log/1/2/3/"},
-			{base: "base/subdir/", expected: "base/subdir/binlogs/insert_log/1/2/3/"},
-		}
-		for _, test := range cases {
-			r := BackupInsertLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID), GroupID(groupID))
-			assert.Equal(t, test.expected, r)
-		}
-	})
-}
-
-func TestBackupDeltaLogDir(t *testing.T) {
-	collectionID := int64(1)
-	partitionID := int64(2)
-
-	// Without group id
-	t.Run("WithoutGroupID", func(t *testing.T) {
-		cases := []testCase{
-			{base: "", expected: "binlogs/delta_log/1/2/"},
-			{base: "base", expected: "base/binlogs/delta_log/1/2/"},
-			{base: "base/", expected: "base/binlogs/delta_log/1/2/"},
-			{base: "base/subdir", expected: "base/subdir/binlogs/delta_log/1/2/"},
-			{base: "base/subdir/", expected: "base/subdir/binlogs/delta_log/1/2/"},
-		}
-		for _, test := range cases {
-			r := BackupDeltaLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID))
-			assert.Equal(t, test.expected, r)
-		}
-	})
-
-	t.Run("WithGroupID", func(t *testing.T) {
-		groupID := int64(3)
-		cases := []testCase{
-			{base: "", expected: "binlogs/delta_log/1/2/3/"},
-			{base: "base", expected: "base/binlogs/delta_log/1/2/3/"},
-			{base: "base/", expected: "base/binlogs/delta_log/1/2/3/"},
-			{base: "base/subdir", expected: "base/subdir/binlogs/delta_log/1/2/3/"},
-			{base: "base/subdir/", expected: "base/subdir/binlogs/delta_log/1/2/3/"},
-		}
-		for _, test := range cases {
-			r := BackupDeltaLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID), GroupID(groupID))
-			assert.Equal(t, test.expected, r)
-		}
-	})
-
-	// l0 segment id
-	t.Run("L0SegmentDir", func(t *testing.T) {
-		segmentID := int64(4)
-		cases := []testCase{
-			{base: "", expected: "binlogs/delta_log/1/2/4/"},
-			{base: "base", expected: "base/binlogs/delta_log/1/2/4/"},
-			{base: "base/", expected: "base/binlogs/delta_log/1/2/4/"},
-			{base: "base/subdir", expected: "base/subdir/binlogs/delta_log/1/2/4/"},
-			{base: "base/subdir/", expected: "base/subdir/binlogs/delta_log/1/2/4/"},
-		}
-		for _, test := range cases {
-			r := BackupDeltaLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID), SegmentID(segmentID))
-			assert.Equal(t, test.expected, r)
-		}
-	})
-}
-
-func TestMilvusInsertLogDir(t *testing.T) {
-	collectionID := int64(1)
-	partitionID := int64(2)
-	segementID := int64(3)
-
-	cases := []testCase{
-		{base: "", expected: "insert_log/1/2/3/"},
-		{base: "base", expected: "base/insert_log/1/2/3/"},
-		{base: "base/", expected: "base/insert_log/1/2/3/"},
-		{base: "base/subdir", expected: "base/subdir/insert_log/1/2/3/"},
-		{base: "base/subdir/", expected: "base/subdir/insert_log/1/2/3/"},
+func TestLogDirs(t *testing.T) {
+	tests := []struct {
+		name   string
+		fn     func(base string) string
+		suffix string
+	}{
+		{
+			name:   "BackupInsertLogWithoutGroupID",
+			fn:     func(base string) string { return BackupInsertLogDir(base, CollectionID(1), PartitionID(2)) },
+			suffix: "binlogs/insert_log/1/2/",
+		},
+		{
+			name:   "BackupInsertLogWithGroupID",
+			fn:     func(base string) string { return BackupInsertLogDir(base, CollectionID(1), PartitionID(2), GroupID(3)) },
+			suffix: "binlogs/insert_log/1/2/3/",
+		},
+		{
+			name:   "BackupDeltaLogWithoutGroupID",
+			fn:     func(base string) string { return BackupDeltaLogDir(base, CollectionID(1), PartitionID(2)) },
+			suffix: "binlogs/delta_log/1/2/",
+		},
+		{
+			name:   "BackupDeltaLogWithGroupID",
+			fn:     func(base string) string { return BackupDeltaLogDir(base, CollectionID(1), PartitionID(2), GroupID(3)) },
+			suffix: "binlogs/delta_log/1/2/3/",
+		},
+		{
+			name: "BackupDeltaLogL0Segment",
+			fn: func(base string) string {
+				return BackupDeltaLogDir(base, CollectionID(1), PartitionID(2), SegmentID(4))
+			},
+			suffix: "binlogs/delta_log/1/2/4/",
+		},
+		{
+			name: "MilvusInsertLog",
+			fn: func(base string) string {
+				return MilvusInsertLogDir(base, CollectionID(1), PartitionID(2), SegmentID(3))
+			},
+			suffix: "insert_log/1/2/3/",
+		},
+		{
+			name: "MilvusDeltaLog",
+			fn: func(base string) string {
+				return MilvusDeltaLogDir(base, CollectionID(1), PartitionID(2), SegmentID(3))
+			},
+			suffix: "delta_log/1/2/3/",
+		},
 	}
 
-	for _, test := range cases {
-		r := MilvusInsertLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID), SegmentID(segementID))
-		assert.Equal(t, test.expected, r)
-	}
-}
-
-func TestMilvusDeltaLogDir(t *testing.T) {
-	collectionID := int64(1)
-	partitionID := int64(2)
-	segementID := int64(3)
-
-	cases := []testCase{
-		{base: "", expected: "delta_log/1/2/3/"},
-		{base: "base", expected: "base/delta_log/1/2/3/"},
-		{base: "base/", expected: "base/delta_log/1/2/3/"},
-		{base: "base/subdir", expected: "base/subdir/delta_log/1/2/3/"},
-		{base: "base/subdir/", expected: "base/subdir/delta_log/1/2/3/"},
-	}
-
-	for _, test := range cases {
-		r := MilvusDeltaLogDir(test.base, CollectionID(collectionID), PartitionID(partitionID), SegmentID(segementID))
-		assert.Equal(t, test.expected, r)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, bv := range _baseVariants {
+				assert.Equal(t, bv.prefix+tt.suffix, tt.fn(bv.base), "base=%q", bv.base)
+			}
+		})
 	}
 }
 
 func TestParseInsertLogPath(t *testing.T) {
 	t.Run("ValidPath", func(t *testing.T) {
-		expected := InsertLogPath{Root: "base", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}
-		path := "base/insert_log/1/2/3/4/5"
-		result, err := ParseInsertLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
-
-		// with sub path
-		expected = InsertLogPath{Root: "base/subdir", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}
-		path = "base/subdir/insert_log/1/2/3/4/5"
-		result, err = ParseInsertLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
-
-		// root is empty
-		expected = InsertLogPath{Root: "", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}
-		path = "insert_log/1/2/3/4/5"
-		result, err = ParseInsertLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
+		tests := []struct {
+			path string
+			want InsertLogPath
+		}{
+			{"base/insert_log/1/2/3/4/5", InsertLogPath{Root: "base", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}},
+			{"base/subdir/insert_log/1/2/3/4/5", InsertLogPath{Root: "base/subdir", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}},
+			{"insert_log/1/2/3/4/5", InsertLogPath{Root: "", CollectionID: 1, PartitionID: 2, SegmentID: 3, FieldID: 4, LogID: 5}},
+		}
+		for _, tt := range tests {
+			got, err := ParseInsertLogPath(tt.path)
+			require.NoError(t, err, "path=%q", tt.path)
+			assert.Equal(t, tt.want, got)
+		}
 	})
 
 	t.Run("InvalidPath", func(t *testing.T) {
-		path := "base/invalid_log/1/2/3/4/5/"
-		_, err := ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/2/3/4"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/a/2/3/4/5"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/b/3/4/5"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/2/c/4/5"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/2/3/d/5"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/2/3/4/e"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/1/2/3/4/5"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
+		invalidPaths := []string{
+			"base/invalid_log/1/2/3/4/5/",
+			"base/insert_log/1/2/3/4",
+			"base/insert_log/a/2/3/4/5",
+			"base/insert_log/1/b/3/4/5",
+			"base/insert_log/1/2/c/4/5",
+			"base/insert_log/1/2/3/d/5",
+			"base/insert_log/1/2/3/4/e",
+			"base/delta_log/1/2/3/4/5",
+		}
+		for _, p := range invalidPaths {
+			_, err := ParseInsertLogPath(p)
+			assert.Error(t, err, "path=%q", p)
+		}
 	})
 
 	t.Run("IDOverflow", func(t *testing.T) {
@@ -251,95 +135,63 @@ func TestParseInsertLogPath(t *testing.T) {
 		// ids to digits, so a range overflow is the only input that can reach
 		// the ParseInt error branch at all — and thus the only way to test that
 		// it reports the offending field instead of panicking.
-		path := "base/insert_log/99999999999999999999/2/3/4/5"
-		_, err := ParseInsertLogPath(path)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "collectionID 99999999999999999999")
-
-		path = "base/insert_log/1/2/3/99999999999999999999/5"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "fieldID 99999999999999999999")
-
-		path = "base/insert_log/1/2/3/4/99999999999999999999"
-		_, err = ParseInsertLogPath(path)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "logID 99999999999999999999")
+		tests := []struct {
+			path    string
+			wantErr string
+		}{
+			{"base/insert_log/99999999999999999999/2/3/4/5", "collectionID 99999999999999999999"},
+			{"base/insert_log/1/2/3/99999999999999999999/5", "fieldID 99999999999999999999"},
+			{"base/insert_log/1/2/3/4/99999999999999999999", "logID 99999999999999999999"},
+		}
+		for _, tt := range tests {
+			_, err := ParseInsertLogPath(tt.path)
+			assert.ErrorContains(t, err, tt.wantErr)
+		}
 	})
 }
 
 func TestParseDeltaLogPath(t *testing.T) {
 	t.Run("ValidDeltaLog", func(t *testing.T) {
-		expected := DeltaLogPath{Root: "base", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}
-		path := "base/delta_log/1/2/3/4"
-		result, err := ParseDeltaLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
-
-		// with negative partition id, -1 means all partition
-		expected = DeltaLogPath{Root: "base", CollectionID: 1, PartitionID: -1, SegmentID: 2, LogID: 3}
-		path = "base/delta_log/1/-1/2/3"
-		result, err = ParseDeltaLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
-
-		// with sub path
-		expected = DeltaLogPath{Root: "base/subdir", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}
-		path = "base/subdir/delta_log/1/2/3/4"
-		result, err = ParseDeltaLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
-
-		// root is empty
-		expected = DeltaLogPath{Root: "", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}
-		path = "delta_log/1/2/3/4"
-		result, err = ParseDeltaLogPath(path)
-		assert.NoError(t, err)
-		assert.Equal(t, expected, result)
+		tests := []struct {
+			path string
+			want DeltaLogPath
+		}{
+			{"base/delta_log/1/2/3/4", DeltaLogPath{Root: "base", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}},
+			// -1 means all partitions (L0 delta log)
+			{"base/delta_log/1/-1/2/3", DeltaLogPath{Root: "base", CollectionID: 1, PartitionID: -1, SegmentID: 2, LogID: 3}},
+			{"base/subdir/delta_log/1/2/3/4", DeltaLogPath{Root: "base/subdir", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}},
+			{"delta_log/1/2/3/4", DeltaLogPath{Root: "", CollectionID: 1, PartitionID: 2, SegmentID: 3, LogID: 4}},
+		}
+		for _, tt := range tests {
+			got, err := ParseDeltaLogPath(tt.path)
+			require.NoError(t, err, "path=%q", tt.path)
+			assert.Equal(t, tt.want, got)
+		}
 	})
 
 	t.Run("InvalidDeltaLog", func(t *testing.T) {
-		path := "base/invalid_log/1/2/3/4"
-		_, err := ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/1/2/3"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/a/2/3/4"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/1/b/3/4"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/1/2/c/4"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/delta_log/1/2/3/d"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
-
-		path = "base/insert_log/1/2/3/4"
-		_, err = ParseDeltaLogPath(path)
-		assert.Error(t, err)
+		invalidPaths := []string{
+			"base/invalid_log/1/2/3/4",
+			"base/delta_log/1/2/3",
+			"base/delta_log/a/2/3/4",
+			"base/delta_log/1/b/3/4",
+			"base/delta_log/1/2/c/4",
+			"base/delta_log/1/2/3/d",
+			"base/insert_log/1/2/3/4",
+		}
+		for _, p := range invalidPaths {
+			_, err := ParseDeltaLogPath(p)
+			assert.Error(t, err, "path=%q", p)
+		}
 	})
 
 	t.Run("IDOverflow", func(t *testing.T) {
-		path := "base/delta_log/1/2/3/99999999999999999999"
-		_, err := ParseDeltaLogPath(path)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "logID 99999999999999999999")
+		_, err := ParseDeltaLogPath("base/delta_log/1/2/3/99999999999999999999")
+		assert.ErrorContains(t, err, "logID 99999999999999999999")
 	})
 }
 
 func TestBackupDir(t *testing.T) {
-	r := BackupDir("root", "name")
-	assert.Equal(t, "root/name/", r)
-
-	r = BackupDir("root/subdir", "name")
-	assert.Equal(t, "root/subdir/name/", r)
+	assert.Equal(t, "root/name/", BackupDir("root", "name"))
+	assert.Equal(t, "root/subdir/name/", BackupDir("root/subdir", "name"))
 }

@@ -74,7 +74,7 @@ func TestGetBackupExecute(t *testing.T) {
 
 		assert.Nil(t, info)
 		assert.Zero(t, metaSize)
-		assert.ErrorIs(t, err, ErrBackupNotFound)
+		require.ErrorIs(t, err, ErrBackupNotFound)
 		assert.Contains(t, err.Error(), "backup1")
 	})
 

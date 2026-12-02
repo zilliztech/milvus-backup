@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -16,11 +17,8 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/zilliztech/milvus-backup/internal/cfg"
-
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
@@ -60,7 +58,7 @@ func newSnapshotTaskFixture(t *testing.T) *snapshotTaskFixture {
 	f.binlogPath = filepath.Join(f.milvusDir, "files", "insert_log", "db1", "coll1", "1001", "101", "1.parquet")
 	f.statsPath = filepath.Join(f.milvusDir, "files", "stats_log", "db1", "coll1", "1001", "101", "2.parquet")
 
-	milvusStore := snapshotbundle.NewStorageStore(newLocalTestClient(t, f.milvusDir))
+	milvusStore := snapshotbundle.NewStorageStore(newLocalTestClient(t))
 	source := &snapshotbundle.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 1, Name: "mbk_mybackup"},
 		Collection: &datapb.CollectionDescription{
@@ -117,7 +115,7 @@ func newSnapshotTaskFixture(t *testing.T) *snapshotTaskFixture {
 	return f
 }
 
-func newLocalTestClient(t *testing.T, root string) storage.Client {
+func newLocalTestClient(t *testing.T) storage.Client {
 	t.Helper()
 	cli, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
 	require.NoError(t, err)
@@ -139,6 +137,7 @@ func (f *snapshotTaskFixture) newTask(t *testing.T, grpc milvus.Grpc) (*collSnap
 		// The DDL half always records a schema before the data task runs, and
 		// setCollSnapshot appends the bundle's $meta field to it.
 		Schema: &backuppb.CollectionSchema{
+			EnableDynamicField: true,
 			Fields: []*backuppb.FieldSchema{
 				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: backuppb.DataType_Int64},
 				{FieldID: 101, Name: "vec", DataType: backuppb.DataType_FloatVector},
@@ -160,10 +159,10 @@ func (f *snapshotTaskFixture) newTask(t *testing.T, grpc milvus.Grpc) (*collSnap
 		target:         snapshotTarget{dir: f.bundleDir, rootURI: "http://minio:9000/backup/mybackup/bundle"},
 		exportDir:      f.exportDir,
 		exportRootURI:  f.exportRootURI,
-		milvusStorage:  newLocalTestClient(t, f.milvusDir),
+		milvusStorage:  newLocalTestClient(t),
 		milvusRootPath: filepath.Join(f.milvusDir, "files"),
-		backupStorage:  newLocalTestClient(t, f.backupDir),
-		backupStore:    snapshotbundle.NewStorageStore(newLocalTestClient(t, f.backupDir)),
+		backupStorage:  newLocalTestClient(t),
+		backupStore:    snapshotbundle.NewStorageStore(newLocalTestClient(t)),
 		streaming:      true,
 		copySem:        semaphore.NewWeighted(4),
 		tracker:        tracker.NewCollDMLTracker(collRef),
@@ -208,10 +207,13 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 			f.exportRootURI+"/snapshots/1/metadata/2.json",
 			snapshot.SnapshotInfo.GetS3Location())
 		require.Len(t, snapshot.Segments, 1)
+		require.Len(t, snapshot.Segments[0].GetBinlogs(), 1)
+		require.Len(t, snapshot.Segments[0].GetBinlogs()[0].GetBinlogs(), 1)
 		assert.Equal(t,
 			filepath.Join(f.exportDir, "files", "insert_log", "db1", "coll1", "1001", "101", "1.parquet"),
 			snapshot.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
 
+		require.Len(t, builder.data.GetCollectionBackups(), 1)
 		coll := builder.data.GetCollectionBackups()[0]
 		assert.Equal(t, "bundle/exports/test-export/snapshots/1/metadata/2.json", coll.GetSnapshotBackup().GetMetadataPath())
 		assert.EqualValues(t, 2, coll.GetSnapshotBackup().GetTotalFiles())
@@ -222,6 +224,16 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		assert.EqualValues(t, len(f.binlogData)+len(f.statsData), coll.GetSize())
 		assert.EqualValues(t, 456, coll.GetBackupTimestamp())
 
+		// The DDL half's DescribeCollection never returns $meta; the bundle's own
+		// schema does, and the task records it on the collection — no etcd needed.
+		fields := coll.GetSchema().GetFields()
+		require.Len(t, fields, 3)
+		assert.Equal(t, "$meta", fields[2].GetName())
+		assert.Equal(t, int64(102), fields[2].GetFieldID())
+		assert.True(t, fields[2].GetIsDynamic())
+		assert.True(t, fields[2].GetNullable())
+
+		require.Len(t, coll.GetIndexInfos(), 1)
 		index := coll.GetIndexInfos()[0]
 		assert.Equal(t, int64(101), index.GetFieldId())
 		require.Len(t, index.GetTypeParams(), 1)
@@ -243,40 +255,11 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		assert.Equal(t, int64(len(f.binlogData)+len(f.statsData)), dml.TotalSize)
 	})
 
-	// The DDL half's DescribeCollection never returns $meta; the bundle's own
-	// schema does, and the task records it on the collection — no etcd needed.
-	t.Run("RecordsDynamicFieldFromBundleSchema", func(t *testing.T) {
-		f := newSnapshotTaskFixture(t)
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
-			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
-
-		task, builder, _ := f.newTask(t, cli)
-		coll := builder.data.GetCollectionBackups()[0]
-		coll.Schema = &backuppb.CollectionSchema{
-			EnableDynamicField: true,
-			Fields: []*backuppb.FieldSchema{
-				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: backuppb.DataType_Int64},
-				{FieldID: 101, Name: "vec", DataType: backuppb.DataType_FloatVector},
-			},
-		}
-		require.NoError(t, task.Execute(context.Background()))
-
-		fields := coll.GetSchema().GetFields()
-		require.Len(t, fields, 3)
-		assert.Equal(t, "$meta", fields[2].GetName())
-		assert.Equal(t, int64(102), fields[2].GetFieldID())
-		assert.True(t, fields[2].GetIsDynamic())
-		assert.True(t, fields[2].GetNullable())
-	})
-
 	// A source file that vanished between snapshot creation and the copy fails
 	// the backup before anything is copied, and the snapshot still has to go.
 	t.Run("MissingSourceFileDropsSnapshot", func(t *testing.T) {
 		f := newSnapshotTaskFixture(t)
-		require.NoError(t, newLocalTestClient(t, f.milvusDir).DeleteObject(context.Background(), f.statsPath))
+		require.NoError(t, newLocalTestClient(t).DeleteObject(context.Background(), f.statsPath))
 
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
@@ -298,20 +281,31 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	// canceled context, so the drop must be registered before the create and fire
 	// even when the create reports failure.
 	t.Run("CreateFailureStillDropsSnapshot", func(t *testing.T) {
-		f := newSnapshotTaskFixture(t)
-
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).
 			Return(context.Canceled)
 		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
 
-		task, builder, tracker := f.newTask(t, cli)
-		err := task.Execute(context.Background())
+		tracker, err := jobstate.NewStore().AddBackupTask("task-1", "mybackup")
+		require.NoError(t, err)
+		builder := newMetaBuilder("task-1", "mybackup")
+		require.NoError(t, builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			CollectionName: collRef.CollName(),
+		}))
+		task := &collSnapshotTask{
+			taskID:       "task-1",
+			collRef:      collRef,
+			snapshotName: "mbk_mybackup",
+			tracker:      tracker.NewCollDMLTracker(collRef),
+			metaBuilder:  builder,
+			grpc:         cli,
+			logger:       zap.NewNop(),
+		}
+
+		err = task.Execute(context.Background())
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Nil(t, builder.data.GetCollectionBackups()[0].GetSnapshotBackup())
-
-		// The drop call is the point of this test, so hold it against the mock.
-		cli.AssertExpectations(t)
 
 		dml := tracker.Snapshot().Colls[collRef].DML
 		require.NotNil(t, dml)

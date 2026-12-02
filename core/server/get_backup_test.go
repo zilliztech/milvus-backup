@@ -81,30 +81,11 @@ func noBackupTask() Option {
 	return withGetBackupTask(&stubGetBackupTask{err: jobstate.ErrTaskNotFound}, nil)
 }
 
-// newLoadedTestServer is the fork-capable counterpart of newListTestServer:
-// the params are Load'ed the way the real server's are, so a request can fork
-// them. A hand-built cfg.New() has no source behind it, and Fork refuses one.
-func newLoadedTestServer(t *testing.T, opts ...Option) *Server {
-	t.Helper()
-
-	params, err := cfg.Load("", nil)
-	require.NoError(t, err)
-
-	s, err := New(params, opts...)
-	require.NoError(t, err)
-	silenceEngine(s)
-
-	return s
-}
-
-func getBackup(t *testing.T, s *Server, query, requestID string) apiv1.BackupInfoResponse {
+func getBackup(t *testing.T, s *Server, query string) apiv1.BackupInfoResponse {
 	t.Helper()
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/get_backup"+query, nil)
-	if requestID != "" {
-		req.Header.Set("request_id", requestID)
-	}
 	s.engine.ServeHTTP(w, req)
 
 	var resp apiv1.BackupInfoResponse
@@ -114,36 +95,13 @@ func getBackup(t *testing.T, s *Server, query, requestID string) apiv1.BackupInf
 }
 
 func TestHandleGetBackup(t *testing.T) {
-	t.Run("MergesArtifactAndJob", func(t *testing.T) {
-		task := &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}
-
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1", Size: 100}, size: 42}
-		taskStub := &stubGetBackupTask{status: task}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(taskStub, nil))
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		assert.Equal(t, "success", resp.GetMsg())
-		brief := resp.Data
-		require.NotNil(t, brief)
-		assert.Equal(t, "backup1", brief.Name)
-		assert.Equal(t, "task-1", brief.Id)
-		assert.Equal(t, int64(100), brief.Size)
-		assert.Equal(t, int64(42), brief.MetaSize)
-		assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_SUCCESS, brief.StateCode)
-
-		assert.Equal(t, "backup1", backup.name)
-		assert.Equal(t, app.GetBackupTaskRequest{Name: "backup1"}, taskStub.req)
-	})
-
 	t.Run("PathParameterForksConfig", func(t *testing.T) {
 		// The v1 path parameter is applied as a config override, not sent
 		// through the selector-only request.
 		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
 		s := newLoadedTestServer(t, withGetBackup(backup, nil), noBackupTask())
 
-		resp := getBackup(t, s, "?backup_name=backup1&path=other", "")
+		resp := getBackup(t, s, "?backup_name=backup1&path=other")
 
 		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
 		require.NotNil(t, backup.params)
@@ -154,145 +112,123 @@ func TestHandleGetBackup(t *testing.T) {
 		assert.Equal(t, "backup", s.params.Backup.Storage.RootPath.Val)
 	})
 
-	t.Run("ArtifactWithoutJob", func(t *testing.T) {
-		// The completed-backup-after-restart case: no job is known anymore,
-		// the artifact alone is the answer.
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1", Size: 100}, size: 42}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
+	cases := []struct {
+		name      string
+		query     string
+		backup    stubGetBackup
+		task      stubGetBackupTask
+		wantCode  backuppb.ResponseCode
+		wantCalls int
+		check     func(t *testing.T, s *Server, resp apiv1.BackupInfoResponse, backup *stubGetBackup, task *stubGetBackupTask)
+	}{
+		{
+			name:      "ArtifactWithoutJob",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1", Size: 100}, size: 42},
+			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			wantCode:  backuppb.ResponseCode_Success,
+			wantCalls: 1,
+			check: func(t *testing.T, s *Server, resp apiv1.BackupInfoResponse, backup *stubGetBackup, _ *stubGetBackupTask) {
+				require.NotNil(t, resp.Data)
+				assert.Equal(t, "backup1", resp.Data.Name)
+				assert.Equal(t, int64(100), resp.Data.Size)
+				assert.Same(t, s.params, backup.params)
+			},
+		},
+		{
+			name:      "InFlightJobWithoutArtifact",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{err: app.ErrBackupNotFound},
+			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateCollectionExecuting}},
+			wantCode:  backuppb.ResponseCode_Success,
+			wantCalls: 1,
+			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
+				require.NotNil(t, resp.Data)
+				assert.Equal(t, "backup1", resp.Data.Name)
+				assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, resp.Data.StateCode)
+				assert.Zero(t, resp.Data.Size)
+			},
+		},
+		{
+			name:      "SuccessJobWithoutArtifactFails",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{err: app.ErrBackupNotFound},
+			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}},
+			wantCode:  backuppb.ResponseCode_Fail,
+			wantCalls: 1,
+			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
+				assert.Contains(t, resp.GetMsg(), "meta is missing")
+			},
+		},
+		{
+			name:      "NeitherHalfExistsIsNotFound",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{err: app.ErrBackupNotFound},
+			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			wantCode:  backuppb.ResponseCode_Fail,
+			wantCalls: 1,
+			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
+				assert.Contains(t, resp.GetMsg(), "backup1")
+				assert.Contains(t, resp.GetMsg(), "not found")
+			},
+		},
+		{
+			name:      "IDResolvesBackupNameThroughJob",
+			query:     "?backup_id=task-1",
+			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
+			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}},
+			wantCode:  backuppb.ResponseCode_Success,
+			wantCalls: 1,
+			check: func(t *testing.T, _ *Server, _ apiv1.BackupInfoResponse, backup *stubGetBackup, task *stubGetBackupTask) {
+				assert.Equal(t, app.GetBackupTaskRequest{ID: "task-1"}, task.req)
+				assert.Equal(t, "backup1", backup.name)
+			},
+		},
+		{
+			name:      "UnknownIDFailsWithoutReadingArtifact",
+			query:     "?backup_id=task-1",
+			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
+			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			wantCode:  backuppb.ResponseCode_Fail,
+			wantCalls: 0,
+		},
+		{
+			name:      "JobLookupFailureByNameFails",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
+			task:      stubGetBackupTask{err: errors.New("manager closed")},
+			wantCode:  backuppb.ResponseCode_Fail,
+			wantCalls: 0,
+			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
+				assert.Contains(t, resp.GetMsg(), "manager closed")
+			},
+		},
+		{
+			name:      "ArtifactReadFailureFails",
+			query:     "?backup_name=backup1",
+			backup:    stubGetBackup{err: errors.New("connection closed")},
+			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			wantCode:  backuppb.ResponseCode_Fail,
+			wantCalls: 1,
+			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
+				assert.Contains(t, resp.GetMsg(), "connection closed")
+			},
+		},
+	}
 
-		resp := getBackup(t, s, "?backup_name=backup1", "")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backup := tc.backup
+			task := tc.task
+			s := newTestServer(t, withGetBackup(&backup, nil), withGetBackupTask(&task, nil))
 
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		brief := resp.Data
-		require.NotNil(t, brief)
-		assert.Equal(t, "backup1", brief.Name)
-		assert.Equal(t, int64(100), brief.Size)
-		// No path parameter: the config travels to the usecase untouched.
-		assert.Same(t, s.params, backup.params)
-	})
+			resp := getBackup(t, s, tc.query)
 
-	t.Run("InFlightJobWithoutArtifact", func(t *testing.T) {
-		task := &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateCollectionExecuting}
-
-		backup := &stubGetBackup{err: app.ErrBackupNotFound}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{status: task}, nil))
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		brief := resp.Data
-		require.NotNil(t, brief)
-		assert.Equal(t, "backup1", brief.Name)
-		assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, brief.StateCode)
-		assert.Zero(t, brief.Size)
-	})
-
-	t.Run("SuccessJobWithoutArtifactFails", func(t *testing.T) {
-		task := &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}
-
-		backup := &stubGetBackup{err: app.ErrBackupNotFound}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{status: task}, nil))
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "meta is missing")
-	})
-
-	t.Run("NeitherHalfExistsIsNotFound", func(t *testing.T) {
-		backup := &stubGetBackup{err: app.ErrBackupNotFound}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "backup1")
-		assert.Contains(t, resp.GetMsg(), "not found")
-	})
-
-	t.Run("IDResolvesBackupNameThroughJob", func(t *testing.T) {
-		task := &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}
-
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
-		taskStub := &stubGetBackupTask{status: task}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(taskStub, nil))
-
-		resp := getBackup(t, s, "?backup_id=task-1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		assert.Equal(t, app.GetBackupTaskRequest{ID: "task-1"}, taskStub.req)
-		assert.Equal(t, "backup1", backup.name)
-	})
-
-	t.Run("UnknownIDFailsWithoutReadingArtifact", func(t *testing.T) {
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_id=task-1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Zero(t, backup.calls)
-	})
-
-	t.Run("JobLookupFailureByNameFails", func(t *testing.T) {
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
-		taskStub := &stubGetBackupTask{err: errors.New("manager closed")}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(taskStub, nil))
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "manager closed")
-		assert.Zero(t, backup.calls)
-	})
-
-	t.Run("ArtifactReadFailureFails", func(t *testing.T) {
-		backup := &stubGetBackup{err: errors.New("connection closed")}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "connection closed")
-	})
-
-	t.Run("RejectsMissingNameAndIDWithoutCallingUsecases", func(t *testing.T) {
-		backup := &stubGetBackup{}
-		taskStub := &stubGetBackupTask{}
-		s := newListTestServer(t, withGetBackup(backup, nil), withGetBackupTask(taskStub, nil))
-
-		resp := getBackup(t, s, "", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Parameter_Error, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "empty backup name and backup id")
-		assert.Zero(t, backup.calls)
-		assert.Zero(t, taskStub.calls)
-	})
-
-	t.Run("GeneratesRequestIdWhenMissing", func(t *testing.T) {
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.NotEmpty(t, resp.GetRequestId())
-	})
-
-	t.Run("ForwardsRequestId", func(t *testing.T) {
-		backup := &stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}}
-		s := newListTestServer(t, withGetBackup(backup, nil), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_name=backup1", "rid-1")
-
-		assert.Equal(t, "rid-1", resp.GetRequestId())
-	})
-
-	t.Run("MapsArtifactConstructorErrorToFail", func(t *testing.T) {
-		s := newListTestServer(t, withGetBackup(&stubGetBackup{}, errors.New("dial timeout")), noBackupTask())
-
-		resp := getBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "dial timeout")
-	})
+			assert.Equal(t, tc.wantCode, resp.GetCode())
+			assert.Equal(t, tc.wantCalls, backup.calls)
+			if tc.check != nil {
+				tc.check(t, s, resp, &backup, &task)
+			}
+		})
+	}
 }

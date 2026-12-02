@@ -278,25 +278,86 @@ func TestLoad_EnvIsCredentialsOnly(t *testing.T) {
 	})
 }
 
-func TestLoad_EtcdEndpoints(t *testing.T) {
-	t.Run("List", func(t *testing.T) {
-		c, err := Load(writeYAML(t, "milvus:\n  etcd:\n    endpoints:\n      - a:2379\n      - b:2379\n"), nil)
+func TestLoad_RestorePersistence(t *testing.T) {
+	clearEncryptionEnv := func(t *testing.T) {
+		t.Helper()
+		for _, name := range []string{"RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", "RESTORE_PERSISTENCE_ENCRYPTION_KEY"} {
+			t.Setenv(name, "")
+			require.NoError(t, os.Unsetenv(name))
+		}
+	}
+
+	t.Run("Defaults", func(t *testing.T) {
+		clearEncryptionEnv(t)
+
+		c, err := Load("", nil)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a:2379", "b:2379"}, c.Milvus.Etcd.Endpoints.Val)
+
+		p := c.Restore.Persistence
+		assert.False(t, p.Enabled.Val)
+		assert.Equal(t, ProviderLocal, p.Storage.Provider.Val)
+		assert.Equal(t, "restore-state", p.Storage.RootPath.Val)
+		assert.Equal(t, "a-bucket", p.Storage.BucketName.Val)
+		assert.False(t, p.Encryption.Enabled.Val)
+		assert.True(t, p.Encryption.Key.IsSecret())
 	})
 
-	// v1 spelled this as one comma-separated string, which is worth an explicit
-	// error rather than a single endpoint named "a:2379,b:2379".
-	t.Run("V1CommaSeparatedString", func(t *testing.T) {
-		_, err := Load(writeYAML(t, "milvus:\n  etcd:\n    endpoints: a:2379,b:2379\n"), nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must be a YAML list")
+	t.Run("FileAndOverride", func(t *testing.T) {
+		clearEncryptionEnv(t)
+
+		file := writeYAML(t, `restore:
+  persistence:
+    enabled: true
+    storage:
+      provider: local
+      rootPath: /state/from-yaml
+    encryption:
+      enabled: true
+      keyID: first
+      key: example-test-value
+`)
+		c, err := Load(file, map[string]string{"restore.persistence.storage.rootPath": "/state/override"})
+		require.NoError(t, err)
+
+		p := c.Restore.Persistence
+		assert.True(t, p.Enabled.Val)
+		assert.Equal(t, ProviderLocal, p.Storage.Provider.Val)
+		assert.Equal(t, "/state/override", p.Storage.RootPath.Val)
+		assert.True(t, p.Encryption.Enabled.Val)
+		assert.Equal(t, "first", p.Encryption.KeyID.Val)
+		assert.Equal(t, "example-test-value", p.Encryption.Key.Val)
+
+		c, err = Load(file, map[string]string{"restore.persistence.enabled": "false"})
+		require.NoError(t, err)
+		assert.False(t, c.Restore.Persistence.Enabled.Val)
 	})
 
-	t.Run("Override", func(t *testing.T) {
-		c, err := Load("", map[string]string{"milvus.etcd.endpoints": "a:2379, b:2379"})
+	t.Run("EncryptionKeySources", func(t *testing.T) {
+		clearEncryptionEnv(t)
+
+		file := writeYAML(t, `restore:
+  persistence:
+    encryption:
+      keyID: yaml-id
+      key: yaml-key
+`)
+		t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY", "env-key")
+		c, err := Load(file, nil)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a:2379", "b:2379"}, c.Milvus.Etcd.Endpoints.Val)
+		e := c.Restore.Persistence.Encryption
+		assert.False(t, e.Enabled.Val)
+		assert.Equal(t, "yaml-id", e.KeyID.Val)
+		assert.Equal(t, "env-key", e.Key.Val)
+		assert.Equal(t, param.SourceEnv, e.Key.Used.Kind)
+
+		t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", "env-id")
+		c, err = Load(file, map[string]string{"restore.persistence.encryption.key": "override-key"})
+		require.NoError(t, err)
+		e = c.Restore.Persistence.Encryption
+		assert.Equal(t, "env-id", e.KeyID.Val)
+		assert.Equal(t, param.SourceEnv, e.KeyID.Used.Kind)
+		assert.Equal(t, "override-key", e.Key.Val)
+		assert.Equal(t, param.SourceOverride, e.Key.Used.Kind)
 	})
 }
 

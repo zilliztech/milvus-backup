@@ -22,25 +22,32 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSleep(t *testing.T) {
-	opt := Sleep(100 * time.Millisecond)
-	c := newDefaultConfig()
-	opt(c)
-	assert.Equal(t, 100*time.Millisecond, c.sleep)
-}
+func TestOptions(t *testing.T) {
+	t.Run("SleepWithinDefaultMax", func(t *testing.T) {
+		c := newDefaultConfig()
+		Sleep(100 * time.Millisecond)(c)
+		assert.Equal(t, 100*time.Millisecond, c.sleep)
+		assert.Equal(t, 3*time.Second, c.maxSleepTime)
+	})
 
-func TestMaxSleepTime(t *testing.T) {
-	// maxSleepTime is larger than sleep
-	opt := MaxSleepTime(600 * time.Millisecond)
-	c := newDefaultConfig()
-	opt(c)
-	assert.Equal(t, 600*time.Millisecond, c.maxSleepTime)
+	t.Run("SleepRaisesMaxSleepTime", func(t *testing.T) {
+		c := newDefaultConfig()
+		Sleep(2 * time.Second)(c)
+		assert.Equal(t, 2*time.Second, c.sleep)
+		assert.Equal(t, 4*time.Second, c.maxSleepTime)
+	})
 
-	// maxSleepTime is smaller than sleep
-	opt = MaxSleepTime(100 * time.Millisecond)
-	c = newDefaultConfig()
-	opt(c)
-	assert.Equal(t, 400*time.Millisecond, c.maxSleepTime)
+	t.Run("MaxSleepTimeLargerThanDoubleSleep", func(t *testing.T) {
+		c := newDefaultConfig()
+		MaxSleepTime(600 * time.Millisecond)(c)
+		assert.Equal(t, 600*time.Millisecond, c.maxSleepTime)
+	})
+
+	t.Run("MaxSleepTimeClampedToDoubleSleep", func(t *testing.T) {
+		c := newDefaultConfig()
+		MaxSleepTime(100 * time.Millisecond)(c)
+		assert.Equal(t, 400*time.Millisecond, c.maxSleepTime)
+	})
 }
 
 func TestDo(t *testing.T) {
@@ -60,46 +67,25 @@ func TestDo(t *testing.T) {
 	})
 }
 
-func TestAllError(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		testFn := func() error {
-			return errors.New("some error")
-		}
-
-		err := Do(context.Background(), testFn, Attempts(3))
-		assert.Error(t, err)
-	})
-}
-
-func TestUnRecoveryError(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		attempts := 0
-		testFn := func() error {
-			attempts++
-			return Unrecoverable(errors.New("some error"))
-		}
-
-		err := Do(context.Background(), testFn, Attempts(3))
-		assert.Error(t, err)
-		assert.Equal(t, 1, attempts)
-	})
-}
-
-func TestUnrecoverableUnwrapsSentinel(t *testing.T) {
+func TestUnrecoverable(t *testing.T) {
 	sentinel := errors.New("some error")
+	attempts := 0
 
 	err := Do(context.Background(), func() error {
+		attempts++
 		return Unrecoverable(fmt.Errorf("wrapped: %w", sentinel))
 	}, Attempts(3))
 
-	// Do returns the unrecoverable wrapper as-is; errors.Is must still reach
-	// the sentinel inside it, or callers cannot match on what failed.
+	// Do stops immediately and returns the unrecoverable wrapper as-is;
+	// errors.Is must still reach the sentinel inside it, or callers cannot match on what failed.
+	assert.Equal(t, 1, attempts)
 	assert.ErrorIs(t, err, sentinel)
 	assert.True(t, IsUnRecoverable(err))
 }
 
 func TestExponentialBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
 		attempts := 0
 		testFn := func() error {
 			attempts++
@@ -109,6 +95,8 @@ func TestExponentialBackoff(t *testing.T) {
 		err := Do(context.Background(), testFn) // default 10 attempts
 		assert.Error(t, err)
 		assert.Equal(t, 10, attempts)
+		// 200ms + 400ms + 800ms + 1600ms + 6*3s = 21s
+		assert.Equal(t, 21*time.Second, time.Since(start))
 	})
 }
 

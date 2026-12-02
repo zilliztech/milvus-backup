@@ -124,7 +124,7 @@ func TestRewriteSnapshotWithMappingValidation(t *testing.T) {
 		mutate  func(snapshot *SnapshotData)
 		message string
 	}{
-		{"NilSnapshot", func(s *SnapshotData) { s.SnapshotInfo = nil; s.Collection = nil }, "snapshot info cannot be nil"},
+		{"NilSnapshotInfo", func(s *SnapshotData) { s.SnapshotInfo = nil; s.Collection = nil }, "snapshot info cannot be nil"},
 		{"NilCollection", func(s *SnapshotData) { s.Collection = nil }, "collection description cannot be nil"},
 		{"NilSegment", func(s *SnapshotData) { s.Segments = []*datapb.SegmentDescription{nil} }, "segment at index 0 cannot be nil"},
 		{"NilIndex", func(s *SnapshotData) { s.Indexes = []*indexpb.IndexInfo{nil} }, "snapshot index at index 0 cannot be nil"},

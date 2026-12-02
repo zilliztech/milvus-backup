@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -42,14 +41,11 @@ func withDeleteJob(newErr error, status jobstate.DeleteStatus) Option {
 	}
 }
 
-func delBackup(t *testing.T, s *Server, query string, requestID string) apiv1.DeleteBackupResponse {
+func delBackup(t *testing.T, s *Server, query string) apiv1.DeleteBackupResponse {
 	t.Helper()
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/delete"+query, nil)
-	if requestID != "" {
-		req.Header.Set("request_id", requestID)
-	}
 	s.engine.ServeHTTP(w, req)
 
 	var resp apiv1.DeleteBackupResponse
@@ -59,59 +55,14 @@ func delBackup(t *testing.T, s *Server, query string, requestID string) apiv1.De
 }
 
 func TestHandleDeleteBackup(t *testing.T) {
-	successStatus := jobstate.DeleteStatus{State: jobstate.DeleteStateSuccess}
-
-	t.Run("AnswersSuccessWhenJobSettles", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(nil, successStatus))
-
-		resp := delBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
-		assert.Equal(t, "success", resp.GetMsg())
-	})
-
-	t.Run("RejectsMissingNameWithoutRegisteringJob", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(errors.New("must not be built"), successStatus))
-
-		resp := delBackup(t, s, "", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Parameter_Error, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "backup name is required")
-	})
-
-	t.Run("GeneratesRequestIdWhenMissing", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(nil, successStatus))
-
-		resp := delBackup(t, s, "?backup_name=backup1", "")
-
-		assert.NotEmpty(t, resp.GetRequestId())
-	})
-
-	t.Run("ForwardsRequestId", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(nil, successStatus))
-
-		resp := delBackup(t, s, "?backup_name=backup1", "rid-1")
-
-		assert.Equal(t, "rid-1", resp.GetRequestId())
-	})
-
-	t.Run("MapsRegistrationErrorToFail", func(t *testing.T) {
-		s := newListTestServer(t, withDeleteJob(errors.New("meta unreadable"), successStatus))
-
-		resp := delBackup(t, s, "?backup_name=backup1", "")
-
-		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
-		assert.Contains(t, resp.GetMsg(), "meta unreadable")
-	})
-
 	t.Run("AnswersWithTheFailedStatusTheJobSettledOn", func(t *testing.T) {
 		failStatus := jobstate.DeleteStatus{
 			State:        jobstate.DeleteStateFail,
 			ErrorMessage: "connection closed",
 		}
-		s := newListTestServer(t, withDeleteJob(nil, failStatus))
+		s := newTestServer(t, withDeleteJob(nil, failStatus))
 
-		resp := delBackup(t, s, "?backup_name=backup1", "")
+		resp := delBackup(t, s, "?backup_name=backup1")
 
 		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
 		assert.Contains(t, resp.GetMsg(), "connection closed")

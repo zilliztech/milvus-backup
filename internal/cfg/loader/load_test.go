@@ -71,19 +71,6 @@ milvus:
 	assert.Equal(t, "milvus-proxy", out.Milvus.Grpc.Address.Val)
 }
 
-// A v1 deployment keeps its v1 environment variables, because the v1 file is
-// resolved with the v1 schema before anything is translated.
-func TestLoad_V1EnvNamesStillResolve(t *testing.T) {
-	t.Setenv("MILVUS_ADDRESS", "from-v1-env")
-	t.Setenv("MINIO_BUCKET_NAME", "v1-bucket")
-
-	out, err := Load(write(t, "milvus:\n  port: 19531\n"), nil)
-	require.NoError(t, err)
-
-	assert.Equal(t, "from-v1-env", out.Milvus.Grpc.Address.Val)
-	assert.Equal(t, "v1-bucket", out.Milvus.Storage.BucketName.Val)
-}
-
 // A v2 file is resolved with v2 names only, so a v1 variable left set in the
 // environment is inert rather than quietly winning. Both names below spell the
 // same credential.
@@ -139,88 +126,4 @@ minio:
 	assert.Equal(t, param.SourceV1ConfigFile, forked.Milvus.Grpc.Address.Used.Kind)
 	assert.Equal(t, "milvus.address", forked.Milvus.Grpc.Address.Used.Key)
 	assert.Equal(t, "v1-bucket", forked.Milvus.Storage.BucketName.Val)
-}
-
-// The v1 path validates what it produced, so a provider v1 never checked fails
-// while the config is being loaded instead of when a client is built.
-func TestLoad_V1ValidationError(t *testing.T) {
-	_, err := Load(write(t, "minio:\n  storageType: bogus\n"), nil)
-
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "bogus")
-}
-
-func TestRestorePersistenceConfig(t *testing.T) {
-	for _, name := range []string{"RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", "RESTORE_PERSISTENCE_ENCRYPTION_KEY"} {
-		t.Setenv(name, "")
-		require.NoError(t, os.Unsetenv(name))
-	}
-	file := write(t, `configVersion: v2
-restore:
-  persistence:
-    enabled: true
-    storage:
-      provider: local
-      rootPath: /state/from-yaml
-    encryption:
-      enabled: true
-      keyID: first
-      key: example-test-value
-`)
-	out, err := Load(file, map[string]string{"restore.persistence.storage.rootPath": "/state/override"})
-	require.NoError(t, err)
-	assert.Equal(t, "local", out.Restore.Persistence.Storage.Provider.Val)
-	assert.True(t, out.Restore.Persistence.Enabled.Val)
-	assert.Equal(t, "/state/override", out.Restore.Persistence.Storage.RootPath.Val)
-	assert.True(t, out.Restore.Persistence.Encryption.Enabled.Val)
-	assert.Equal(t, "first", out.Restore.Persistence.Encryption.KeyID.Val)
-	assert.Equal(t, "example-test-value", out.Restore.Persistence.Encryption.Key.Val)
-	assert.True(t, out.Restore.Persistence.Encryption.Key.IsSecret())
-	out, err = Load(write(t, "configVersion: v2\n"), nil)
-	require.NoError(t, err)
-	assert.Equal(t, "local", out.Restore.Persistence.Storage.Provider.Val)
-	assert.False(t, out.Restore.Persistence.Enabled.Val)
-	assert.False(t, out.Restore.Persistence.Encryption.Enabled.Val)
-	assert.Equal(t, "restore-state", out.Restore.Persistence.Storage.RootPath.Val)
-	assert.Equal(t, "a-bucket", out.Restore.Persistence.Storage.BucketName.Val)
-	out, err = Load(file, map[string]string{"restore.persistence.enabled": "false"})
-	require.NoError(t, err)
-	assert.False(t, out.Restore.Persistence.Enabled.Val)
-	_, err = Load(file, map[string]string{"restore.persistence.storage.provider": "invalid"})
-	assert.Error(t, err)
-}
-
-func TestPersistenceEncryptionKeySources(t *testing.T) {
-	t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", "")
-	require.NoError(t, os.Unsetenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID"))
-	file := write(t, `configVersion: v2
-restore:
-  persistence:
-    encryption:
-      keyID: yaml-id
-      key: yaml-key
-`)
-	t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY", "env-key")
-	config, err := Load(file, nil)
-	require.NoError(t, err)
-	e := config.Restore.Persistence.Encryption
-	assert.False(t, e.Enabled.Val)
-	assert.Equal(t, "yaml-id", e.KeyID.Val)
-	assert.Equal(t, "env-key", e.Key.Val)
-	assert.Equal(t, param.SourceEnv, e.Key.Used.Kind)
-	assert.Equal(t, "****", e.Key.Display("key").Value)
-
-	t.Setenv("RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID", "env-id")
-	config, err = Load(file, map[string]string{"restore.persistence.encryption.key": "override-key"})
-	require.NoError(t, err)
-	e = config.Restore.Persistence.Encryption
-	assert.Equal(t, "env-id", e.KeyID.Val)
-	assert.Equal(t, "override-key", e.Key.Val)
-	assert.Equal(t, param.SourceOverride, e.Key.Used.Kind)
-
-	fork, err := config.Fork(map[string]string{"RESTORE_PERSISTENCE_ENCRYPTION_KEY_ID": "fork-id"})
-	require.NoError(t, err)
-	assert.Equal(t, "fork-id", fork.Restore.Persistence.Encryption.KeyID.Val)
-	assert.Equal(t, "env-id", config.Restore.Persistence.Encryption.KeyID.Val)
-	assert.Equal(t, "override-key", fork.Restore.Persistence.Encryption.Key.Val)
 }

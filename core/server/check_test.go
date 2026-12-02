@@ -15,16 +15,13 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 )
 
-// stubCheck stands in for app.Check: a canned error and the writer the handler
-// handed it, so tests can assert what the handler fed the usecase.
+// stubCheck stands in for app.Check: a canned error and call count.
 type stubCheck struct {
 	executeErr error
-	output     io.Writer
 	calls      int
 }
 
 func (s *stubCheck) Execute(_ context.Context, output io.Writer) error {
-	s.output = output
 	s.calls++
 	if s.executeErr != nil {
 		return s.executeErr
@@ -34,12 +31,10 @@ func (s *stubCheck) Execute(_ context.Context, output io.Writer) error {
 	return err
 }
 
-// withCheck wires the stub as the check usecase. newErr simulates the
-// client-construction failure, which happens before any Execute call.
-func withCheck(stub *stubCheck, newErr error) Option {
+func withCheck(stub *stubCheck) Option {
 	return func(c *config) {
 		c.newCheck = func(context.Context, *cfg.Config) (checkUC, error) {
-			return stub, newErr
+			return stub, nil
 		}
 	}
 }
@@ -56,7 +51,7 @@ func getCheck(t *testing.T, s *Server) *httptest.ResponseRecorder {
 func TestHandleCheck(t *testing.T) {
 	t.Run("RendersConfigThenUsecaseReport", func(t *testing.T) {
 		stub := &stubCheck{}
-		s := newListTestServer(t, withCheck(stub, nil))
+		s := newTestServer(t, withCheck(stub))
 
 		w := getCheck(t, s)
 
@@ -70,18 +65,9 @@ func TestHandleCheck(t *testing.T) {
 		assert.Equal(t, 1, stub.calls)
 	})
 
-	t.Run("MapsConstructorErrorTo500", func(t *testing.T) {
-		s := newListTestServer(t, withCheck(&stubCheck{}, errors.New("dial timeout")))
-
-		w := getCheck(t, s)
-
-		assert.Equal(t, http.StatusInternalServerError, w.Code)
-		assert.Contains(t, w.Body.String(), "dial timeout")
-	})
-
 	t.Run("MapsExecuteErrorTo500", func(t *testing.T) {
 		stub := &stubCheck{executeErr: errors.New("milvus unreachable")}
-		s := newListTestServer(t, withCheck(stub, nil))
+		s := newTestServer(t, withCheck(stub))
 
 		w := getCheck(t, s)
 

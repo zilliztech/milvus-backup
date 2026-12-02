@@ -71,37 +71,6 @@ func TestTranslate_V2EnvNameInertOnV1Load(t *testing.T) {
 	assert.Equal(t, "minio_secret_key", out.Milvus.Storage.Auth.SecretAccessKey.Used.Key)
 }
 
-func TestTranslate_MapsRenamedKeys(t *testing.T) {
-	out, err := Translate(v1Source(t, `
-milvus:
-  address: milvus-proxy
-  port: 19531
-  rpcChannelName: my-replicate
-http:
-  debugMode: true
-cloud:
-  address: https://api.example.com
-backup:
-  gcPause:
-    enable: false
-    address: http://datacoord:9091
-  parallelism:
-    backupCollection: 8
-    copydata: 32
-`))
-	require.NoError(t, err)
-
-	assert.Equal(t, "milvus-proxy", out.Milvus.Grpc.Address.Val)
-	assert.Equal(t, 19531, out.Milvus.Grpc.Port.Val)
-	assert.Equal(t, "my-replicate", out.Milvus.Replicate.RPCChannelName.Val)
-	assert.True(t, out.Server.DebugMode.Val)
-	assert.Equal(t, "https://api.example.com", out.Cloud.Endpoint.Val)
-	assert.Equal(t, "http://datacoord:9091", out.Milvus.Management.Endpoint.Val)
-	assert.False(t, out.Backup.PauseGC.Val)
-	assert.Equal(t, 8, out.Backup.Concurrency.Collections.Val)
-	assert.Equal(t, 32, out.Transfer.Concurrency.Val)
-}
-
 // Every value decision Migrate explains with a warning still has to be made
 // when nobody is listening. This config trips each report-only path at once:
 // the dropped http.enabled, the mutual TLS downgrade, the inherited backup root
@@ -146,13 +115,6 @@ func TestTranslate_BackupRootPathInheritsFromOverride(t *testing.T) {
 	assert.Equal(t, "minio.rootpath", out.Backup.Storage.RootPath.Used.Key)
 }
 
-func TestTranslate_CrossStorageStreams(t *testing.T) {
-	out, err := Translate(v1Source(t, "minio:\n  crossStorage: true\n"))
-	require.NoError(t, err)
-
-	assert.Equal(t, cfg.TransferStreaming, out.Transfer.Mode.Val)
-}
-
 // The root path inheritance is settled exactly as v1's cmp.Or settled it:
 // the Milvus root path value when non-empty, "backup" when it was explicitly
 // set empty, and the v1 default "files" when nothing set either.
@@ -171,29 +133,6 @@ func TestTranslate_BackupRootPathInheritance(t *testing.T) {
 		assert.Equal(t, "files", out.Backup.Storage.RootPath.Val)
 		assert.True(t, out.Backup.Storage.RootPath.IsDefault())
 	})
-}
-
-// The loader path is what a v1 file hits at startup. Azure with useIAM used to
-// be forced to auth.type=sharedKey, and the empty account key then tripped the
-// v2 validator ("milvus.storage.auth.accountKey is required"), panicking the
-// process. It must translate to auth.type=default instead.
-func TestTranslate_AzureUseIAM(t *testing.T) {
-	out, err := Translate(v1Source(t, `
-minio:
-  storageType: azure
-  useIAM: true
-  accessKeyID: myaccount
-  backupAccessKeyID: backupaccount
-  backupBucketName: backups
-`))
-	require.NoError(t, err)
-
-	assert.Equal(t, cfg.AuthDefault, out.Milvus.Storage.Auth.Type.Val)
-	assert.Equal(t, "myaccount", out.Milvus.Storage.AccountName.Val)
-	// The backup side inherits useIAM from the primary in v1, so it must land
-	// on default too rather than demand an account key.
-	assert.Equal(t, cfg.AuthDefault, out.Backup.Storage.Auth.Type.Val)
-	assert.Equal(t, "backupaccount", out.Backup.Storage.AccountName.Val)
 }
 
 // v1 never validated the provider name and only failed when it came time to

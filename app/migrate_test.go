@@ -16,12 +16,6 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
-// stubMigrateTask stands in for the migrate task so the job's lifecycle
-// wiring runs without cloud storage behind the copy.
-type stubMigrateTask struct{ err error }
-
-func (s stubMigrateTask) Execute(context.Context) error { return s.err }
-
 func newStubMigrateJob(store *jobstate.Store, taskID string, task tasklet.Tasklet) *MigrateJob {
 	tracker := store.AddMigrateTask(taskID, 0)
 	return &MigrateJob{task: task, tracker: tracker, done: make(chan struct{})}
@@ -30,7 +24,7 @@ func newStubMigrateJob(store *jobstate.Store, taskID string, task tasklet.Taskle
 func TestMigrateJobRun(t *testing.T) {
 	t.Run("SuccessSettlesTheStatus", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubMigrateTask{})
+		job := newStubMigrateJob(store, "task-1", stubTasklet{})
 
 		// Run is fire-and-forget; the outcome is read back through Wait.
 		job.Run(context.Background())
@@ -48,7 +42,7 @@ func TestMigrateJobRun(t *testing.T) {
 
 	t.Run("FailureLandsInTheStatus", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubMigrateTask{err: errors.New("boom")})
+		job := newStubMigrateJob(store, "task-1", stubTasklet{err: errors.New("boom")})
 
 		job.Run(context.Background())
 		status, err := job.Wait(context.Background())
@@ -63,7 +57,7 @@ func TestMigrateJobRun(t *testing.T) {
 func TestMigrateJobWait(t *testing.T) {
 	t.Run("StopsWhenContextCanceled", func(t *testing.T) {
 		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubMigrateTask{})
+		job := newStubMigrateJob(store, "task-1", stubTasklet{})
 
 		// The job never runs, so only the context can release the wait.
 		ctx, cancel := context.WithCancel(context.Background())

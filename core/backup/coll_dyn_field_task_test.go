@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/stretchr/testify/assert"
@@ -71,8 +70,7 @@ func TestCollDynFieldTaskExecute(t *testing.T) {
 	})
 
 	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
-		etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
-		etcd.timeout = 100 * time.Millisecond
+		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
 
 		task := newCollDynFieldTask("task1", etcd, rootPath, newBuilder())
 		err := task.Execute(context.Background())

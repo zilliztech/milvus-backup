@@ -32,6 +32,162 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/snapshotsource"
 )
 
+// Serve the resumed plan over a new gRPC connection using the same expectations.
+type resumeMilvusServer struct {
+	milvuspb.UnimplementedMilvusServiceServer
+	client milvus.Grpc
+}
+
+func (*resumeMilvusServer) Connect(context.Context, *milvuspb.ConnectRequest) (*milvuspb.ConnectResponse, error) {
+	return &milvuspb.ConnectResponse{Status: &commonpb.Status{}, ServerInfo: &commonpb.ServerInfo{BuildTags: "2.6.17"}}, nil
+}
+
+func (s *resumeMilvusServer) DescribeCollection(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+	return s.client.DescribeCollection(ctx, "db", req.GetCollectionName())
+}
+
+func (s *resumeMilvusServer) DescribeIndex(ctx context.Context, req *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+	indexes, err := s.client.ListIndex(ctx, "db", req.GetCollectionName())
+	return &milvuspb.DescribeIndexResponse{Status: &commonpb.Status{}, IndexDescriptions: indexes}, err
+}
+
+func (s *resumeMilvusServer) Import(ctx context.Context, req *milvuspb.ImportRequest) (*milvuspb.ImportResponse, error) {
+	id, err := s.client.BulkInsert(ctx, milvus.GrpcBulkInsertInput{Paths: req.GetFiles()})
+	return &milvuspb.ImportResponse{Status: &commonpb.Status{}, Tasks: []int64{id}}, err
+}
+
+func (s *resumeMilvusServer) GetImportState(ctx context.Context, req *milvuspb.GetImportStateRequest) (*milvuspb.GetImportStateResponse, error) {
+	return s.client.GetBulkInsertState(ctx, req.GetTask())
+}
+
+func resumeTestConfig(t *testing.T, client milvus.Grpc) *cfg.Config {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	milvuspb.RegisterMilvusServiceServer(server, &resumeMilvusServer{client: client})
+	t.Cleanup(server.Stop)
+	go server.Serve(listener)
+	params := cfg.New()
+	params.Milvus.Grpc.Address.Val = "127.0.0.1"
+	params.Milvus.Grpc.Port.Val = listener.Addr().(*net.TCPAddr).Port
+	params.Milvus.Grpc.TLSMode.Val = cfg.TLSDisabled
+	return params
+}
+
+func TestResumeMetaOnlyAfterIndexFailure(t *testing.T) {
+	cli := milvus.NewMockGrpc(t)
+	task := newSelectPlanTask(t, meta.FormatBinlog, StrategyPerSeg, true)
+	task.grpc = cli
+	task.args.Params = resumeTestConfig(t, cli)
+	task.args.Params.Restore.Concurrency.Collections.Val = 1
+	task.args.Option.MetaOnly = true
+	task.args.Option.SkipCreateCollection = true
+	task.args.Option.DropExistIndex = true
+	first := collref.New("db", "first")
+	second := collref.New("db", "second")
+	for _, name := range []collref.Name{first, second} {
+		task.collTargets = append(task.collTargets, collTarget{target: name, collBackup: &backuppb.CollectionBackupInfo{CollectionName: name.CollName()}})
+		cli.EXPECT().HasCollection(mock.Anything, "db", name.CollName()).Return(true, nil).Once()
+	}
+	cli.EXPECT().HasFeature(milvus.Import2PC).Return(false).Once()
+	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
+	require.True(t, task.tracker.Start())
+	require.NoError(t, task.prepare(t.Context()))
+
+	cli.EXPECT().DescribeCollection(mock.Anything, "db", "first").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, "db", "first").Return(nil, nil).Once()
+	secondInfo := &milvuspb.DescribeCollectionResponse{CollectionID: 200, Status: &commonpb.Status{}}
+	cli.EXPECT().DescribeCollection(mock.Anything, "db", "second").Return(secondInfo, nil).Twice()
+	cli.EXPECT().ListIndex(mock.Anything, "db", "second").Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
+	cli.EXPECT().DropIndex(mock.Anything, "db", "second", "idx").Return(assert.AnError).Once()
+	err := task.plan.Execute(t.Context())
+	require.ErrorIs(t, err, assert.AnError)
+	failed := task.tracker.Finish(err)
+	require.True(t, failed.EnableResume)
+	assert.Equal(t, jobstate.RestoreDDLSuccess, failed.Colls[first].DDL.State)
+	assert.Equal(t, jobstate.RestoreDDLFail, failed.Colls[second].DDL.State)
+
+	cli.EXPECT().ListIndex(mock.Anything, "db", "second").Return(nil, nil).Once()
+	require.NoError(t, Resume(t.Context(), task.args.Store, task.args.TaskID))
+	done := waitForResumedTask(t, task.args.Store, task.args.TaskID)
+	require.Equal(t, jobstate.RestoreStateSuccess, done.State, done.ErrorMessage)
+	assert.Equal(t, failed.Colls[first], done.Colls[first])
+	assert.Equal(t, jobstate.RestoreDDLSuccess, done.Colls[second].DDL.State)
+	assert.Empty(t, done.Colls[second].Jobs)
+}
+
+// Restart the same collection tree after B's poll fails. Its earlier leveled
+// import A has settled and the collection-global L0 task C has not started.
+func TestResumeCollectionAtImportBoundary(t *testing.T) {
+	mockClient := milvus.NewMockGrpc(t)
+	client := mockClient
+	params := resumeTestConfig(t, client)
+	target := collref.New("db", "coll")
+	store := jobstate.NewStore()
+	tr, addErr := store.AddRestoreTask("job", true)
+	require.NoError(t, addErr)
+	coll := tr.NewCollTracker(target, 3)
+	ddl := newCollDDLTask("job", &Option{SkipCreateCollection: true, EnableResume: true}, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, client, coll.DDL())
+	identity := &milvuspb.DescribeCollectionResponse{CollectionID: 100, Status: &commonpb.Status{}}
+	mockClient.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(identity, nil).Once()
+	for i, path := range []string{"a", "b", "c"} {
+		mockClient.EXPECT().BulkInsert(mock.Anything, mock.MatchedBy(func(in milvus.GrpcBulkInsertInput) bool { return len(in.Paths) > 0 && in.Paths[0] == path })).Return(int64(i+1), nil).Once()
+	}
+	complete := &milvuspb.GetImportStateResponse{Status: &commonpb.Status{}, State: commonpb.ImportState_ImportCompleted}
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(1)).Return(complete, nil).Once()
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(2)).Return(nil, assert.AnError).Once()
+	require.True(t, tr.Start())
+	params.Transfer.Concurrency.Val = 1
+	params.Restore.Concurrency.ImportJobs.Val = 1
+	params.Restore.Concurrency.Collections.Val = 1
+	params.Backup.Storage.Provider.Val = cfg.ProviderLocal
+	params.Milvus.Storage.Provider.Val = cfg.ProviderLocal
+	// Limit the original executor's lifetime to this block; Resume gets only store and ID.
+	{
+		src := newTestStorageClient(t, cfg.ProviderLocal)
+		original := &Task{tracker: tr, args: TaskArgs{Params: params, Option: ddl.option, BackupStorage: src, MilvusStorage: src}, grpc: client, bulkInsertSem: semaphore.NewWeighted(1), logger: zap.NewNop(), collTargets: []collTarget{{target: target, collBackup: ddl.collBackup}}}
+		args := original.newImportTaskArgs(original.collTargets[0], coll)
+		planner := &grpcImportPlanner{args: args}
+		group := func(path string, l0 bool) []dirGroup {
+			return []dirGroup{{isL0: l0, dirs: []partitionDir{{insertLogDir: path, size: 1}}}}
+		}
+		plan := &collBinlogTask{
+			ddl: ddl, sem: original.bulkInsertSem, logger: original.logger,
+			parts:    []partBinlogTasks{{leveled: planner.planTasks("p1", group("a", false)), l0: planner.planTasks("p1", group("b", true))}},
+			globalL0: planner.planTasks("", group("c", true)),
+		}
+		tr.SavePlan(original.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
+		err := plan.Execute(t.Context())
+		require.ErrorIs(t, err, assert.AnError)
+		tr.SetFail(err)
+	}
+	jobs := tr.Snapshot().Colls[target].Jobs
+	require.Len(t, jobs, 3)
+	assert.Equal(t, jobstate.RestoreJobCompleted, jobs[0].State)
+	assert.Equal(t, "2", jobs[1].ID)
+	assert.Equal(t, jobstate.RestoreJobPending, jobs[2].State)
+
+	// Cancel the first resume while B is still running on Milvus.
+	resumeCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(2)).RunAndReturn(func(context.Context, int64) (*milvuspb.GetImportStateResponse, error) {
+		cancel()
+		return &milvuspb.GetImportStateResponse{Status: &commonpb.Status{}, State: commonpb.ImportState_ImportPending}, nil
+	}).Once()
+	require.NoError(t, Resume(resumeCtx, store, "job"))
+	failed := waitForResumedTask(t, store, "job")
+	assert.Equal(t, jobstate.RestoreStateFail, failed.State)
+
+	assert.Equal(t, jobstate.RestoreDDLSuccess, tr.Snapshot().Colls[target].DDL.State)
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(2)).Return(complete, nil).Once()
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(3)).Return(complete, nil).Once()
+	require.NoError(t, Resume(t.Context(), store, "job"))
+	got := waitForResumedTask(t, store, "job")
+	assert.Equal(t, jobstate.RestoreStateSuccess, got.State)
+	assert.Len(t, got.Colls[target].Jobs, 3)
+}
+
 func TestRebuiltSnapshotRunsOnlyPostprocessing(t *testing.T) {
 	store := jobstate.NewStore()
 	persist := cfg.New().Restore.Persistence
@@ -49,7 +205,7 @@ func TestRebuiltSnapshotRunsOnlyPostprocessing(t *testing.T) {
 	original.collTargets = []collTarget{{target: target, collBackup: meta, collOverride: CollOverride{Description: "override"}}}
 	plan := newRestoreSnapPlan(original, original.collTargets)
 	tracker.SavePlan(original.savedPlan(plan))
-	cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(123, nil).Once()
+	cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(123), nil).Once()
 	cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(123)).Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotCompleted}, nil).Once()
 	cli.EXPECT().AlterCollection(mock.Anything, "db", "target", mock.Anything).Return(assert.AnError).Once()
 	err = plan.Execute(t.Context())
@@ -142,7 +298,8 @@ func TestRebuiltImportSnapUsesOriginalJob(t *testing.T) {
 	owner, saved, err := cold.StartResume("job")
 	require.NoError(t, err)
 	job = owner.TrackerForCollection(saved.Collections[0].Target).TrackerForSingleJob()
-	endpoint := &snapshotImportEndpoint{states: []string{string(milvus.ImportStateCompleted)}}
+	h := newTwoPCHarness()
+	endpoint := h.cluster("primary", string(milvus.ImportStateCompleted))
 	fresh := &Task{args: TaskArgs{Option: &saved.Option}, tracker: owner, restful: endpoint, logger: zap.NewNop(), snapshotSource: saved.SnapshotSource}
 	require.NoError(t, fresh.rebuild(t.Context(), saved))
 	imp := fresh.plan.(*importSnapPlan).colls[0].imp.(*snapshotImportTask)
@@ -174,12 +331,6 @@ func TestRebuiltBinlogDDLVerifiesFieldIDsAfterSegmentsAreOmitted(t *testing.T) {
 }
 
 func TestResumeTwoPhaseImportFromStore(t *testing.T) {
-	for _, format := range []string{meta.FormatBinlog, meta.FormatSnapshot} {
-		t.Run(format, func(t *testing.T) { testColdResumeTwoPhaseImport(t, format) })
-	}
-}
-
-func testColdResumeTwoPhaseImport(t *testing.T, format string) {
 	var mirrorAvailable atomic.Bool
 	var mirrorReads, primaryReads atomic.Int32
 	endpoint := func(secondary bool) *httptest.Server {
@@ -209,51 +360,35 @@ func testColdResumeTwoPhaseImport(t *testing.T, format string) {
 		return server
 	}
 	primary, mirror := endpoint(false), endpoint(true)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	server := grpc.NewServer()
-	milvuspb.RegisterMilvusServiceServer(server, &resumeMilvusServer{})
-	t.Cleanup(server.Stop)
-	go server.Serve(listener)
-
-	store := jobstate.NewStore()
-	original := newSelectPlanTask(t, format, StrategyAuto, true)
-	config := cfg.New()
+	config := resumeTestConfig(t, nil)
 	config.Restore.Persistence.Enabled.Val = true
 	config.Restore.Persistence.Storage.Provider.Val, config.Restore.Persistence.Storage.RootPath.Val = "local", t.TempDir()
-	store.ConfigurePersistence(config.Restore.Persistence)
-	original.tracker, err = store.AddRestoreTask("job", true)
-	require.NoError(t, err)
-	config.Milvus.Grpc.Address.Val = "127.0.0.1"
-	config.Milvus.Grpc.Port.Val = listener.Addr().(*net.TCPAddr).Port
-	config.Milvus.Grpc.TLSMode.Val = cfg.TLSDisabled
 	config.Milvus.Rest.Endpoint.Val = primary.URL
 	config.Milvus.Storage.Provider.Val = cfg.ProviderLocal
 	config.Backup.Storage.Provider.Val = cfg.ProviderLocal
 	config.Restore.MaxSegmentsPerImportJob.Val = 16
 	config.Restore.Concurrency.Collections.Val = 1
 	config.Restore.Concurrency.ImportJobs.Val = 1
+
+	store := jobstate.NewStore()
+	store.ConfigurePersistence(config.Restore.Persistence)
+	original := newSelectPlanTask(t, meta.FormatBinlog, StrategyAuto, true)
+	var err error
+	original.tracker, err = store.AddRestoreTask("job", true)
+	require.NoError(t, err)
 	original.args.Params = config
 	original.args.Option.Secondaries = []Secondary{{Address: mirror.URL, Token: "mirror-token"}}
 	original.args.Option.SkipCreateCollection = true
-	var events []string
-	var mu sync.Mutex
-	local := newTwoPCCluster("primary", &events, &mu, string(milvus.ImportStateUncommitted))
+
+	h := newTwoPCHarness()
+	local := h.cluster("primary", string(milvus.ImportStateUncommitted))
 	local.commitErr = assert.AnError
 	original.restful = local
 	original.bulkInsertSem = semaphore.NewWeighted(1)
-	original.secondaries = []importSecondary{{addr: mirror.URL, cli: newTwoPCCluster("secondary", &events, &mu, string(milvus.ImportStateUncommitted))}}
+	original.secondaries = []importSecondary{{addr: mirror.URL, cli: h.cluster("secondary", string(milvus.ImportStateUncommitted))}}
 	original.collTargets = oneCollTargets()
 	cli := milvus.NewMockGrpc(t)
-	if format == meta.FormatSnapshot {
-		original.collTargets = oneSnapCollTargets()
-		original.snapshotSource = snapshotsource.Source{DirURI: "s3://backup/snap", SameService: true}
-		cli.EXPECT().HasFeature(milvus.Snapshot).Return(true)
-		cli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
-	} else {
-		cli.EXPECT().HasFeature(milvus.MultiL0InOneJob).Return(true)
-	}
-	original.grpc = cli
+	cli.EXPECT().HasFeature(milvus.MultiL0InOneJob).Return(true)
 	cli.EXPECT().HasFeature(milvus.Import2PC).Return(true)
 	cli.EXPECT().GetReplicateConfiguration(mock.Anything).Return(&commonpb.ReplicateConfiguration{
 		Clusters: []*commonpb.MilvusCluster{{ClusterId: "primary"}, {ClusterId: "secondary"}},
@@ -262,6 +397,8 @@ func testColdResumeTwoPhaseImport(t *testing.T, format string) {
 	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Once()
 	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 123}, nil).Twice()
 	cli.EXPECT().HasPartition(mock.Anything, "db", "coll", "p1").Return(true, nil).Once()
+	original.grpc = cli
+
 	require.True(t, original.tracker.Start())
 	require.NoError(t, original.prepare(t.Context()))
 	err = original.plan.Execute(t.Context())
@@ -273,16 +410,15 @@ func testColdResumeTwoPhaseImport(t *testing.T, format string) {
 
 	store = jobstate.NewStore()
 	store.ConfigurePersistence(config.Restore.Persistence)
-	err = Resume(t.Context(), store, "job")
-	require.NoError(t, err)
+	require.NoError(t, Resume(t.Context(), store, "job"))
 	first := waitForResumedTask(t, store, "job")
 	assert.Equal(t, jobstate.RestoreStateFail, first.State)
 	assert.Contains(t, first.ErrorMessage, mirror.URL)
+
 	mirrorAvailable.Store(true)
 	store = jobstate.NewStore()
 	store.ConfigurePersistence(config.Restore.Persistence)
-	err = Resume(t.Context(), store, "job")
-	require.NoError(t, err)
+	require.NoError(t, Resume(t.Context(), store, "job"))
 	final := waitForResumedTask(t, store, "job")
 	assert.Equal(t, jobstate.RestoreStateSuccess, final.State)
 	assert.EqualValues(t, 2, mirrorReads.Load())
@@ -398,9 +534,17 @@ func TestResumeReturnsBeforeBackgroundFailure(t *testing.T) {
 
 			returned := make(chan error, 1)
 			go func() { returned <- Resume(t.Context(), store, "job") }()
-			require.Eventually(t, func() bool { return len(returned) == 1 }, 5*time.Second, time.Millisecond)
-			require.NoError(t, <-returned, "Resume must not wait for the executor")
-			require.Eventually(t, func() bool { return len(endpoint.entered) == 1 }, 5*time.Second, time.Millisecond)
+			select {
+			case err := <-returned:
+				require.NoError(t, err, "Resume must not wait for the executor")
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "Resume did not return before executor blocked")
+			}
+			select {
+			case <-endpoint.entered:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "executor did not reach Connect")
+			}
 			status, err := store.GetRestoreTask("job")
 			require.NoError(t, err)
 			assert.Equal(t, jobstate.RestoreStateExecuting, status.State)

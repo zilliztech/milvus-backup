@@ -16,26 +16,32 @@ type funcTask func(ctx context.Context) error
 
 func (f funcTask) Execute(ctx context.Context) error { return f(ctx) }
 
+func newBlockingTasks(n int, inFlight, maxInFlight *atomic.Int64) []Tasklet {
+	tasks := make([]Tasklet, 0, n)
+	for range n {
+		tasks = append(tasks, funcTask(func(ctx context.Context) error {
+			cur := inFlight.Add(1)
+			for {
+				peak := maxInFlight.Load()
+				if cur <= peak || maxInFlight.CompareAndSwap(peak, cur) {
+					break
+				}
+			}
+			time.Sleep(time.Hour)
+			inFlight.Add(-1)
+			return nil
+		}))
+	}
+
+	return tasks
+}
+
 func TestRunConcurrent(t *testing.T) {
 	t.Run("CapsInFlightAtSemaphoreCapacity", func(t *testing.T) {
 		sem := semaphore.NewWeighted(2)
 
 		var inFlight, maxInFlight atomic.Int64
-		tasks := make([]Tasklet, 0, 5)
-		for range 5 {
-			tasks = append(tasks, funcTask(func(ctx context.Context) error {
-				n := inFlight.Add(1)
-				for {
-					m := maxInFlight.Load()
-					if n <= m || maxInFlight.CompareAndSwap(m, n) {
-						break
-					}
-				}
-				time.Sleep(time.Hour)
-				inFlight.Add(-1)
-				return nil
-			}))
-		}
+		tasks := newBlockingTasks(5, &inFlight, &maxInFlight)
 
 		synctest.Test(t, func(t *testing.T) {
 			assert.NoError(t, RunConcurrent(context.Background(), sem, tasks))
@@ -86,7 +92,6 @@ func TestRunConcurrent(t *testing.T) {
 
 	t.Run("AcquireFailureJoinsInFlightTasks", func(t *testing.T) {
 		sem := semaphore.NewWeighted(1)
-		ctx, cancel := context.WithCancel(context.Background())
 
 		started := make(chan struct{})
 		var finished atomic.Bool
@@ -98,23 +103,25 @@ func TestRunConcurrent(t *testing.T) {
 				return nil
 			}),
 			funcTask(func(ctx context.Context) error {
-				t.Error("the second task must never be spawned")
+				assert.Fail(t, "the second task must never be spawned")
 				return nil
 			}),
 		}
 
 		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() { done <- RunConcurrent(ctx, sem, tasks) }()
 
 			<-started
 			cancel() // the Acquire queued behind the in-flight task now fails
+			synctest.Wait()
 
 			select {
 			case err := <-done:
 				assert.Failf(t, "RunConcurrent returned while a task was still in flight", "err: %v", err)
 				return
-			case <-time.After(time.Millisecond):
+			default:
 				// the runner is still parked waiting for the in-flight task
 			}
 
@@ -129,26 +136,6 @@ func TestRunConcurrent(t *testing.T) {
 }
 
 func TestRunConcurrentLimit(t *testing.T) {
-	newBlockingTasks := func(n int, inFlight, maxInFlight *atomic.Int64) []Tasklet {
-		tasks := make([]Tasklet, 0, n)
-		for range n {
-			tasks = append(tasks, funcTask(func(ctx context.Context) error {
-				cur := inFlight.Add(1)
-				for {
-					peak := maxInFlight.Load()
-					if cur <= peak || maxInFlight.CompareAndSwap(peak, cur) {
-						break
-					}
-				}
-				time.Sleep(time.Hour)
-				inFlight.Add(-1)
-				return nil
-			}))
-		}
-
-		return tasks
-	}
-
 	t.Run("CapsInFlightAtLimit", func(t *testing.T) {
 		var inFlight, maxInFlight atomic.Int64
 		tasks := newBlockingTasks(5, &inFlight, &maxInFlight)

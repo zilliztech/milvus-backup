@@ -37,8 +37,6 @@ type collSnapshotTask struct {
 	descOverride     string
 	skipParams       SkipParams
 
-	pollInterval time.Duration
-
 	grpcCli milvus.Grpc
 	// tracker records progress for the Milvus restore and local postprocessing.
 	tracker *jobstate.RestoreJobTracker
@@ -85,8 +83,6 @@ func newCollSnapshotTask(args collSnapshotTaskArgs) *collSnapshotTask {
 		shardNumOverride: args.shardNumOverride,
 		descOverride:     args.descOverride,
 		skipParams:       args.skipParams,
-
-		pollInterval: _snapshotPollInterval,
 
 		grpcCli: args.grpcCli,
 		tracker: args.tracker,
@@ -361,7 +357,7 @@ func (ct *collSnapshotTask) waitRestore(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	ticker := time.NewTicker(ct.pollInterval)
+	ticker := time.NewTicker(_snapshotPollInterval)
 	defer ticker.Stop()
 
 	for {
