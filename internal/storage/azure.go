@@ -111,14 +111,20 @@ func (a *AzureClient) getSAS(ctx context.Context, srcCli *AzureClient) (*sas.Que
 }
 
 func (a *AzureClient) getSASBySharedKeyCredential(srcCli *AzureClient) (*sas.QueryParameters, error) {
+	return a.signAccountSAS(srcCli, time.Now())
+}
+
+func (a *AzureClient) signAccountSAS(srcCli *AzureClient, now time.Time) (*sas.QueryParameters, error) {
 	credential, err := azblob.NewSharedKeyCredential(srcCli.cfg.Credential.AK, srcCli.cfg.Credential.SK)
 	if err != nil {
 		return nil, fmt.Errorf("storage: azure create shared key credential: %w", err)
 	}
 
+	// azblob/sas formats timestamps with a literal "Z" layout without converting
+	// local times to UTC, so anchor in UTC to keep SAS valid on non-UTC hosts.
 	sasQueryParams, err := sas.AccountSignatureValues{
 		Protocol:      sas.ProtocolHTTPS,
-		ExpiryTime:    time.Now().Add(48 * time.Hour),
+		ExpiryTime:    now.UTC().Add(48 * time.Hour),
 		Permissions:   new(sas.AccountPermissions{Read: true, List: true}).String(),
 		ResourceTypes: new(sas.AccountResourceTypes{Container: true, Object: true}).String(),
 	}.SignWithSharedKey(credential)
@@ -131,11 +137,17 @@ func (a *AzureClient) getSASBySharedKeyCredential(srcCli *AzureClient) (*sas.Que
 }
 
 func (a *AzureClient) getSASByUserDelegation(ctx context.Context, srcCli *AzureClient) (*sas.QueryParameters, error) {
-	// Set current and pastime and create key
-	now := time.Now().Add(-10 * time.Second)
-	expiry := now.Add(48 * time.Hour)
+	return a.signUserDelegationSAS(ctx, srcCli, time.Now())
+}
+
+func (a *AzureClient) signUserDelegationSAS(ctx context.Context, srcCli *AzureClient, now time.Time) (*sas.QueryParameters, error) {
+	// Anchor in UTC: azblob/sas formats timestamps with a literal "Z" layout
+	// without converting local times, which would shift st/skt into the future
+	// on positive-offset hosts.
+	start := now.UTC().Add(-10 * time.Second)
+	expiry := start.Add(48 * time.Hour)
 	info := service.KeyInfo{
-		Start:  new(now.Format(sas.TimeFormat)),
+		Start:  new(start.Format(sas.TimeFormat)),
 		Expiry: new(expiry.Format(sas.TimeFormat)),
 	}
 	udc, err := srcCli.sasCli.GetUserDelegationCredential(ctx, info, nil)
@@ -145,7 +157,7 @@ func (a *AzureClient) getSASByUserDelegation(ctx context.Context, srcCli *AzureC
 	// Create Blob Signature Values with desired permissions and sign with user delegation credential
 	sasQueryParams, err := sas.BlobSignatureValues{
 		Protocol:      sas.ProtocolHTTPS,
-		StartTime:     now,
+		StartTime:     start,
 		ExpiryTime:    expiry,
 		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
 		ContainerName: srcCli.cfg.Bucket,

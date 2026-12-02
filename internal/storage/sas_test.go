@@ -88,9 +88,34 @@ func TestResolveSourceSAS(t *testing.T) {
 		assert.Equal(t, "c", query.Get("sr"))
 		assert.Contains(t, query.Get("sp"), "r")
 		assert.NotEmpty(t, query.Get("sig"))
+		start, err := time.Parse(sas.TimeFormat, query.Get("st"))
+		require.NoError(t, err)
+		assert.False(t, start.After(time.Now().UTC()))
 		expiry, err := time.Parse(sas.TimeFormat, query.Get("se"))
 		require.NoError(t, err)
-		assert.True(t, expiry.After(time.Now()))
+		assert.True(t, expiry.After(time.Now().UTC()))
+	})
+
+	// azblob/sas formats StartTime/ExpiryTime with a literal "Z" layout without
+	// calling .UTC(); pass a non-UTC time so a regression fails even on UTC CI
+	// runners without mutating global time.Local.
+	t.Run("UsesUTCTimestampsInNonUTCTimezone", func(t *testing.T) {
+		storeCfg := Config{
+			Provider:   cfg.ProviderAzure,
+			Endpoint:   "core.windows.net:443",
+			Bucket:     "milvus-bucket",
+			Credential: Credential{Type: Static, AK: "milvusaccount", SK: azureSharedKey(), AzureAccountName: "milvusaccount"},
+		}
+
+		// 2026-11-25 16:00:00 +08:00 == 2026-11-25 08:00:00 UTC.
+		nonUTC := time.Date(2026, 11, 25, 16, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+		token, err := mintSourceSASAt(t.Context(), storeCfg, nonUTC)
+		require.NoError(t, err)
+
+		query, err := url.ParseQuery(token)
+		require.NoError(t, err)
+		assert.Equal(t, "2026-11-25T07:59:50Z", query.Get("st"))
+		assert.Equal(t, "2026-11-27T07:59:50Z", query.Get("se"))
 	})
 
 	// A credential that can neither sign nor delegate leaves nothing to mint

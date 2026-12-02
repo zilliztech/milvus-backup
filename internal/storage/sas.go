@@ -55,13 +55,19 @@ func ResolveSourceSAS(ctx context.Context, storeCfg Config) (Config, error) {
 // granted permissions are what a copy source is read with: list and read the
 // one container, nothing else.
 func mintSourceSAS(ctx context.Context, storeCfg Config) (string, error) {
+	return mintSourceSASAt(ctx, storeCfg, time.Now())
+}
+
+func mintSourceSASAt(ctx context.Context, storeCfg Config, now time.Time) (string, error) {
 	// Shared-key signing is a local HMAC, so the start time absorbs clock skew
-	// the same way the user-delegation path in azure.go does.
-	now := time.Now().Add(-10 * time.Second)
-	expiry := now.Add(_sourceSASTTL)
+	// the same way the user-delegation path in azure.go does. Anchor in UTC
+	// because azblob/sas formats timestamps with a literal "Z" layout without
+	// converting local times.
+	start := now.UTC().Add(-10 * time.Second)
+	expiry := start.Add(_sourceSASTTL)
 	values := sas.BlobSignatureValues{
 		Protocol:      sas.ProtocolHTTPS,
-		StartTime:     now,
+		StartTime:     start,
 		ExpiryTime:    expiry,
 		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
 		ContainerName: storeCfg.Bucket,
@@ -94,7 +100,7 @@ func mintSourceSAS(ctx context.Context, storeCfg Config) (string, error) {
 		}
 
 		info := service.KeyInfo{
-			Start:  new(now.Format(sas.TimeFormat)),
+			Start:  new(start.Format(sas.TimeFormat)),
 			Expiry: new(expiry.Format(sas.TimeFormat)),
 		}
 		udc, err := svc.GetUserDelegationCredential(ctx, info, nil)
