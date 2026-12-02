@@ -55,9 +55,12 @@ type BackupSummary struct {
 // Execute returns one summary per readable backup. A backup whose meta cannot
 // be read is skipped, so one corrupted backup does not hide the rest.
 func (uc *ListBackups) Execute(ctx context.Context) ([]BackupSummary, error) {
-	backupDirs, _, err := storage.ListPrefixFlat(ctx, uc.cli, mpath.BackupRootDir(uc.rootPath), false)
-	if err != nil {
-		return nil, fmt.Errorf("app: list backup root %s: %w", uc.rootPath, err)
+	var backupDirs []string
+	for attr, err := range uc.cli.NewObjectIter(ctx, mpath.BackupRootDir(uc.rootPath), false) {
+		if err != nil {
+			return nil, fmt.Errorf("app: list backup root %s: %w", uc.rootPath, err)
+		}
+		backupDirs = append(backupDirs, attr.Key)
 	}
 	log.Info("list backup dirs", zap.Strings("dirs", backupDirs))
 

@@ -60,13 +60,17 @@ func (t *Task) Execute(ctx context.Context) error {
 	// Don't stack onto a non-empty destination: a leftover half-backup (e.g. from
 	// a previously failed run) would silently mix with this run's objects. With
 	// --force, clear it first so the run (or a re-run) starts clean.
-	keys, _, err := storage.ListPrefixFlat(ctx, t.cli, t.dstDir, true)
-	if err != nil {
-		return fmt.Errorf("l0compact: list dst dir: %w", err)
+	nonEmpty := false
+	for _, err := range t.cli.NewObjectIter(ctx, t.dstDir, true) {
+		if err != nil {
+			return fmt.Errorf("l0compact: list dst dir: %w", err)
+		}
+		nonEmpty = true
+		break
 	}
-	if len(keys) > 0 {
+	if nonEmpty {
 		if !t.force {
-			return fmt.Errorf("l0compact: destination %s is not empty (%d objects); choose a fresh output or use --force", t.dstDir, len(keys))
+			return fmt.Errorf("l0compact: destination %s is not empty; choose a fresh output or use --force", t.dstDir)
 		}
 		if err := storage.DeletePrefix(ctx, t.cli, t.dstDir); err != nil {
 			return fmt.Errorf("l0compact: clear destination %s: %w", t.dstDir, err)

@@ -126,24 +126,26 @@ func (uc *Check) writeResult(output io.Writer, version string, milvusEmpty bool)
 
 func (uc *Check) checkMilvusStorage(ctx context.Context) (bool, error) {
 	log.Info("check milvus storage")
-	files, _, err := storage.ListPrefixFlat(ctx, uc.milvusStorage, mpath.MilvusRootDir(uc.milvusRootPath), true)
-	if err != nil {
-		return false, fmt.Errorf("app: list milvus root dir %w", err)
+	var fileNum int
+	for _, err := range uc.milvusStorage.NewObjectIter(ctx, mpath.MilvusRootDir(uc.milvusRootPath), true) {
+		if err != nil {
+			return false, fmt.Errorf("app: list milvus root dir %w", err)
+		}
+		fileNum++
 	}
 
-	empty := len(files) == 0
+	empty := fileNum == 0
 	if empty {
 		log.Warn("check milvus storage: milvus root dir is empty.")
 	}
 
-	log.Info("connect to milvus storage success", zap.Int("file_num", len(files)))
+	log.Info("connect to milvus storage success", zap.Int("file_num", fileNum))
 	return empty, nil
 }
 
 func (uc *Check) checkBackupStorage(ctx context.Context) error {
 	log.Info("check backup storage")
-	_, _, err := storage.ListPrefixFlat(ctx, uc.backupStorage, mpath.BackupRootDir(uc.backupRootPath), false)
-	if err != nil {
+	if _, err := storage.Exist(ctx, uc.backupStorage, mpath.BackupRootDir(uc.backupRootPath)); err != nil {
 		return fmt.Errorf("app: list backup root dir %w", err)
 	}
 	log.Info("connect to backup storage success")

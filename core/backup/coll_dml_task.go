@@ -92,13 +92,14 @@ func newCollDMLTask(collRef collref.Name, args collTaskArgs) *collDMLTask {
 }
 
 func (dmlt *collDMLTask) listDeltaLogByAPI(ctx context.Context, binlogDir string, fieldsBinlog []milvus.BinlogInfo) ([]*backuppb.FieldBinlog, int64, error) {
-	keys, sizes, err := storage.ListPrefixFlat(ctx, dmlt.milvusStorage, binlogDir, true)
-	if err != nil {
-		return nil, 0, fmt.Errorf("backup: list insert logs %w", err)
-	}
-	keySize := make(map[string]int64, len(keys))
-	for idx, key := range keys {
-		keySize[key] = sizes[idx]
+	keySize := make(map[string]int64)
+	var totalSize int64
+	for attr, err := range dmlt.milvusStorage.NewObjectIter(ctx, binlogDir, true) {
+		if err != nil {
+			return nil, 0, fmt.Errorf("backup: list delta logs %w", err)
+		}
+		keySize[attr.Key] = attr.Length
+		totalSize += attr.Length
 	}
 
 	bakFieldsBinlog := make([]*backuppb.FieldBinlog, 0, len(fieldsBinlog))
@@ -119,17 +120,18 @@ func (dmlt *collDMLTask) listDeltaLogByAPI(ctx context.Context, binlogDir string
 		bakFieldsBinlog = append(bakFieldsBinlog, bakFieldBinlog)
 	}
 
-	return bakFieldsBinlog, lo.Sum(sizes), nil
+	return bakFieldsBinlog, totalSize, nil
 }
 
 func (dmlt *collDMLTask) listInsertLogByAPI(ctx context.Context, binlogDir string, fieldsBinlog []milvus.BinlogInfo) ([]*backuppb.FieldBinlog, int64, error) {
-	keys, sizes, err := storage.ListPrefixFlat(ctx, dmlt.milvusStorage, binlogDir, true)
-	if err != nil {
-		return nil, 0, fmt.Errorf("backup: list insert logs %w", err)
-	}
-	keySize := make(map[string]int64, len(keys))
-	for idx, key := range keys {
-		keySize[key] = sizes[idx]
+	keySize := make(map[string]int64)
+	var totalSize int64
+	for attr, err := range dmlt.milvusStorage.NewObjectIter(ctx, binlogDir, true) {
+		if err != nil {
+			return nil, 0, fmt.Errorf("backup: list insert logs %w", err)
+		}
+		keySize[attr.Key] = attr.Length
+		totalSize += attr.Length
 	}
 
 	bakFieldsBinlog := make([]*backuppb.FieldBinlog, 0, len(fieldsBinlog))
@@ -149,7 +151,7 @@ func (dmlt *collDMLTask) listInsertLogByAPI(ctx context.Context, binlogDir strin
 		bakFieldsBinlog = append(bakFieldsBinlog, bakFieldBinlog)
 	}
 
-	return bakFieldsBinlog, lo.Sum(sizes), nil
+	return bakFieldsBinlog, totalSize, nil
 }
 
 func (dmlt *collDMLTask) getSegments(ctx context.Context) ([]*backuppb.SegmentBackupInfo, error) {
@@ -208,20 +210,20 @@ func (dmlt *collDMLTask) getSegment(ctx context.Context, seg *milvuspb.Persisten
 }
 
 func (dmlt *collDMLTask) listInsertLogByListFile(ctx context.Context, binlogDir string) ([]*backuppb.FieldBinlog, int64, error) {
-	keys, sizes, err := storage.ListPrefixFlat(ctx, dmlt.milvusStorage, binlogDir, true)
-	if err != nil {
-		return nil, 0, fmt.Errorf("backup: list insert logs %w", err)
-	}
-
 	// group binlogs by field id
 	fieldBinlogs := make(map[int64][]*backuppb.Binlog)
-	for idx, key := range keys {
-		binlog, err := mpath.ParseInsertLogPath(key)
+	var totalSize int64
+	for attr, err := range dmlt.milvusStorage.NewObjectIter(ctx, binlogDir, true) {
+		if err != nil {
+			return nil, 0, fmt.Errorf("backup: list insert logs %w", err)
+		}
+		binlog, err := mpath.ParseInsertLogPath(attr.Key)
 		if err != nil {
 			return nil, 0, fmt.Errorf("backup: parse log path %w", err)
 		}
-		bakBinlog := &backuppb.Binlog{LogId: binlog.LogID, LogSize: sizes[idx], LogPath: key}
+		bakBinlog := &backuppb.Binlog{LogId: binlog.LogID, LogSize: attr.Length, LogPath: attr.Key}
 		fieldBinlogs[binlog.FieldID] = append(fieldBinlogs[binlog.FieldID], bakBinlog)
+		totalSize += attr.Length
 	}
 
 	fields := make([]*backuppb.FieldBinlog, 0, len(fieldBinlogs))
@@ -236,27 +238,27 @@ func (dmlt *collDMLTask) listInsertLogByListFile(ctx context.Context, binlogDir 
 		fields = append(fields, &backuppb.FieldBinlog{FieldID: fieldID, Binlogs: binlogs})
 	}
 
-	return fields, lo.Sum(sizes), nil
+	return fields, totalSize, nil
 }
 
 func (dmlt *collDMLTask) listDeltaLogByListFile(ctx context.Context, binlogDir string) ([]*backuppb.FieldBinlog, int64, error) {
-	keys, sizes, err := storage.ListPrefixFlat(ctx, dmlt.milvusStorage, binlogDir, true)
-	if err != nil {
-		return nil, 0, fmt.Errorf("backup: list delta log %w", err)
-	}
-
-	bakBinlogs := make([]*backuppb.Binlog, 0, len(keys))
-	for idx, key := range keys {
-		binlog, err := mpath.ParseDeltaLogPath(key)
+	var bakBinlogs []*backuppb.Binlog
+	var totalSize int64
+	for attr, err := range dmlt.milvusStorage.NewObjectIter(ctx, binlogDir, true) {
+		if err != nil {
+			return nil, 0, fmt.Errorf("backup: list delta log %w", err)
+		}
+		binlog, err := mpath.ParseDeltaLogPath(attr.Key)
 		if err != nil {
 			return nil, 0, fmt.Errorf("backup: parse log path %w", err)
 		}
-		bakBinlog := &backuppb.Binlog{LogId: binlog.LogID, LogSize: sizes[idx], LogPath: key}
+		bakBinlog := &backuppb.Binlog{LogId: binlog.LogID, LogSize: attr.Length, LogPath: attr.Key}
 		bakBinlogs = append(bakBinlogs, bakBinlog)
+		totalSize += attr.Length
 	}
 	dmlt.logger.Info("get delta logs done", zap.Int("count", len(bakBinlogs)))
 
-	return []*backuppb.FieldBinlog{{Binlogs: bakBinlogs}}, lo.Sum(sizes), nil
+	return []*backuppb.FieldBinlog{{Binlogs: bakBinlogs}}, totalSize, nil
 }
 
 // getSegmentInfoByListFile if milvus version < 2.5.8, we can only get segment info via list file.

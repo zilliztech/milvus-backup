@@ -8,7 +8,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/samber/lo"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 
@@ -18,26 +17,15 @@ import (
 const _deleteConcurrent = 10
 
 func Size(ctx context.Context, cli Client, prefix string) (int64, error) {
-	_, sizes, err := ListPrefixFlat(ctx, cli, prefix, true)
-	if err != nil {
-		return 0, err
-	}
-
-	return lo.Sum(sizes), nil
-}
-
-func ListPrefixFlat(ctx context.Context, cli Client, prefix string, recursive bool) ([]string, []int64, error) {
-	var keys []string
-	var sizes []int64
-	for attr, err := range cli.NewObjectIter(ctx, prefix, recursive) {
+	var total int64
+	for attr, err := range cli.NewObjectIter(ctx, prefix, true) {
 		if err != nil {
-			return nil, nil, fmt.Errorf("storage: list prefix flat: %w", err)
+			return 0, fmt.Errorf("storage: size list prefix: %w", err)
 		}
-		keys = append(keys, attr.Key)
-		sizes = append(sizes, attr.Length)
+		total += attr.Length
 	}
 
-	return keys, sizes, nil
+	return total, nil
 }
 
 // ExpectedDestObjects lists srcPrefix on src and returns the destination keys
@@ -46,18 +34,16 @@ func ListPrefixFlat(ctx context.Context, cli Client, prefix string, recursive bo
 // Directory markers (empty objects whose key ends with "/") are skipped,
 // consistent with what CopyPrefixTask copies.
 func ExpectedDestObjects(ctx context.Context, src Client, srcPrefix, destPrefix string) (map[string]int64, error) {
-	keys, sizes, err := ListPrefixFlat(ctx, src, srcPrefix, true)
-	if err != nil {
-		return nil, fmt.Errorf("storage: expected dest objects list src prefix: %w", err)
-	}
-
-	expected := make(map[string]int64, len(keys))
-	for idx, key := range keys {
-		if sizes[idx] == 0 && strings.HasSuffix(key, "/") {
+	expected := make(map[string]int64)
+	for attr, err := range src.NewObjectIter(ctx, srcPrefix, true) {
+		if err != nil {
+			return nil, fmt.Errorf("storage: expected dest objects list prefix: %w", err)
+		}
+		if attr.Length == 0 && strings.HasSuffix(attr.Key, "/") {
 			continue
 		}
-		destKey := strings.Replace(key, srcPrefix, destPrefix, 1)
-		expected[destKey] = sizes[idx]
+		destKey := strings.Replace(attr.Key, srcPrefix, destPrefix, 1)
+		expected[destKey] = attr.Length
 	}
 
 	return expected, nil
