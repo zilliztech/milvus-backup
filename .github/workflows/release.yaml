@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  go-version: 1.26.10
+  go-version: '1.26'
 
 jobs:
   goreleaser:
@@ -22,6 +22,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.go-version }}
+          check-latest: true
           cache: true
       - uses: docker/login-action@v4
         with:
@@ -47,10 +48,6 @@ jobs:
         with:
           fetch-depth: 0
       - run: git fetch --force --tags
-      - uses: actions/setup-go@v7
-        with:
-          go-version: ${{ env.go-version }}
-          cache: true
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
