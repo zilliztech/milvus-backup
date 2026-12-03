@@ -69,7 +69,7 @@ class TestRestoreSecondaries(TestcaseBase):
                         )
                 except Exception as e:
                     log.debug(f"secondary {collection_name} not ready yet: {e}")
-                time.sleep(10)
+                time.sleep(1)
             return False
         finally:
             connections.disconnect("secondaries_downstream")

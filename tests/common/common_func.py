@@ -1184,7 +1184,6 @@ def insert_data(
                 continue
                 
             insert_res = collection_w.insert(batch_data, par[i].name)[0]
-            time.sleep(0.5)
             last_insert_res = insert_res
             insert_ids.extend(insert_res.primary_keys)
             

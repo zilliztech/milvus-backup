@@ -216,7 +216,7 @@ class MilvusBackupClient(Requests):
         while not ready and (end_time - start_time < timeout):
             state_code = res["data"].get("state_code", 1)
             if state_code == 1 or state_code == 0:
-                time.sleep(5)
+                time.sleep(0.5)
                 res = self.get_backup(backup_name)
                 end_time = time.time()
             elif state_code == 2:
@@ -242,7 +242,7 @@ class MilvusBackupClient(Requests):
         while not ready and end_time - start_time < timeout:
             state_code = res["data"].get("state_code", 1)
             if state_code == 1 or state_code == 0:
-                time.sleep(5)
+                time.sleep(0.5)
                 res = self.get_restore(id)
                 end_time = time.time()
             elif state_code == 2:

@@ -10,7 +10,6 @@ import requests
 from sklearn import preprocessing
 from pymilvus import DataType, FunctionType
 from utils.util_log import test_log as log
-from utils.util_k8s import init_k8s_client_config
 
 port = 19530
 epsilon = 0.000001
@@ -56,8 +55,8 @@ default_index_params = [
 ]
 
 
-DEFAULT_FLOAT_INDEX_PARAM = {"index_type": "HNSW", "metric_type": "L2", "params": {"M": 48, "efConstruction": 500}}
-DEFAULT_FLOAT_SEARCH_PARAM = {"metric_type": "L2", "params": {"ef": 64}}
+DEFAULT_FLOAT_INDEX_PARAM = {"index_type": "FLAT", "metric_type": "L2", "params": {}}
+DEFAULT_FLOAT_SEARCH_PARAM = {"metric_type": "L2", "params": {}}
 DEFAULT_BINARY_INDEX_PARAM = {"index_type": "BIN_IVF_FLAT", "metric_type": "JACCARD", "params": {"M": 48}}
 DEFAULT_BINARY_SEARCH_PARAM = {"metric_type": "JACCARD", "params": {"nprobe": 10}}
 DEFAULT_SPARSE_INDEX_PARAM = {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP", "params": {}}
@@ -996,82 +995,6 @@ def assert_equal_vector(v1, v2):
         assert False
     for i in range(len(v1)):
         assert abs(v1[i] - v2[i]) < epsilon
-
-
-def restart_server(helm_release_name):
-    res = True
-    timeout = 120
-    from kubernetes import client
-
-    client.rest.logger.setLevel(log.WARNING)
-
-    # service_name = "%s.%s.svc.cluster.local" % (helm_release_name, namespace)
-    init_k8s_client_config()
-    v1 = client.CoreV1Api()
-    pod_name = None
-    # config_map_names = v1.list_namespaced_config_map(namespace, pretty='true')
-    # body = {"replicas": 0}
-    pods = v1.list_namespaced_pod(namespace)
-    for i in pods.items:
-        if (
-            i.metadata.name.find(helm_release_name) != -1
-            and i.metadata.name.find("mysql") == -1
-        ):
-            pod_name = i.metadata.name
-            break
-            # v1.patch_namespaced_config_map(config_map_name, namespace, body, pretty='true')
-    # status_res = v1.read_namespaced_service_status(helm_release_name, namespace, pretty='true')
-    log.debug("Pod name: %s" % pod_name)
-    if pod_name is not None:
-        try:
-            v1.delete_namespaced_pod(pod_name, namespace)
-        except Exception as e:
-            log.error(str(e))
-            log.error("Exception when calling CoreV1Api->delete_namespaced_pod")
-            res = False
-            return res
-        log.error("Sleep 10s after pod deleted")
-        time.sleep(10)
-        # check if restart successfully
-        pods = v1.list_namespaced_pod(namespace)
-        for i in pods.items:
-            pod_name_tmp = i.metadata.name
-            log.error(pod_name_tmp)
-            if pod_name_tmp == pod_name:
-                continue
-            elif (
-                pod_name_tmp.find(helm_release_name) == -1
-                or pod_name_tmp.find("mysql") != -1
-            ):
-                continue
-            else:
-                status_res = v1.read_namespaced_pod_status(
-                    pod_name_tmp, namespace, pretty="true"
-                )
-                log.error(status_res.status.phase)
-                start_time = time.time()
-                ready_break = False
-                while time.time() - start_time <= timeout:
-                    log.error(time.time())
-                    status_res = v1.read_namespaced_pod_status(
-                        pod_name_tmp, namespace, pretty="true"
-                    )
-                    if status_res.status.phase == "Running":
-                        log.error("Already running")
-                        ready_break = True
-                        time.sleep(10)
-                        break
-                    else:
-                        time.sleep(1)
-                if time.time() - start_time > timeout:
-                    log.error("Restart pod: %s timeout" % pod_name_tmp)
-                    res = False
-                    return res
-                if ready_break:
-                    break
-    else:
-        raise Exception("Pod: %s not found" % pod_name)
-    return res
 
 
 def compare_list_elements(_first, _second):
