@@ -579,7 +579,6 @@ class TestcaseBase(Base):
             # Bounded wait: pymilvus load with timeout=None polls forever when
             # the server never reaches 100% loading progress.
             coll.load(timeout=600)
-            time.sleep(5)
         # get entities by count
         src_count = collection_src.query(expr="", output_fields=["count(*)"])
         dist_count = collection_dist.query(expr="", output_fields=["count(*)"])

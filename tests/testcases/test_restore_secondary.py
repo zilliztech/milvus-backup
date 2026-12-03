@@ -126,5 +126,5 @@ class TestRestoreSecondary(TestcaseBase):
                 )
             except Exception as e:
                 log.debug(f"collection {name} not queryable downstream yet: {e}")
-            time.sleep(10)
+            time.sleep(1)
         assert not remaining, f"collections not converged downstream: {remaining}"
