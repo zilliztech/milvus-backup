@@ -63,10 +63,11 @@ jobs:
         shell: bash
         working-directory: deployment/standalone
         run: |
-          if [ ${{ matrix.case_tag }} == "RBAC" ]; then
-            mv docker-compose-rbac.yml docker-compose.yml
-          elif [ ${{ matrix.case_tag }} == "MASTER" ] || [ ${{ matrix.case_tag }} == "RELEASE" ] || [ ${{ matrix.milvus_version }} == "master" ]; then
-            mv docker-compose-tei.yml docker-compose.yml
+          compose_args=(-f docker-compose.yml)
+          if [ "${{ matrix.case_tag }}" == "RBAC" ]; then
+            compose_args+=(-f docker-compose.rbac.yaml)
+          elif [ "${{ matrix.case_tag }}" == "MASTER" ] || [ "${{ matrix.case_tag }}" == "RELEASE" ] || [ "${{ matrix.milvus_version }}" == "master" ]; then
+            compose_args+=(-f docker-compose.tei.yaml)
           fi
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.milvus_version }}-latest) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
@@ -81,14 +82,14 @@ jobs:
           # Same override as main.yaml; without it the master L1/RELEASE legs
           # hang in test_milvus_restore_back_all_supported_data_type until the
           # 180min job timeout kills the whole leg.
-          if [ ${{ matrix.milvus_version }} == "master" ] || [ ${{ matrix.milvus_version }} == "3.0" ]; then
+          if [ "${{ matrix.milvus_version }}" == "master" ] || [ "${{ matrix.milvus_version }}" == "3.0" ]; then
             yq -i '.dataCoord.compaction.enableAutoCompaction = true' custom_config.yaml
           fi
           cat custom_config.yaml || true
-          mkdir -p volumes/etcd volumes/minio volumes/milvus
+          mkdir -p volumes/etcd volumes/minio volumes/milvus volumes/embeddings-data
           sudo chmod -R 777 volumes
-          sudo docker compose -f docker-compose.yml up -d --wait
-          sudo docker compose -f docker-compose.yml ps -a
+          sudo docker compose "${compose_args[@]}" up -d --wait
+          sudo docker compose "${compose_args[@]}" ps -a
 
       - name: Start server
         timeout-minutes: 5

@@ -46,6 +46,8 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
+      - name: Verify Dockerfile build
+        run: docker build .
 
   unit-test-go:
     name: Unit test go
@@ -66,8 +68,8 @@ jobs:
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  check-sample-configs:
-    name: Check sample configs
+  build:
+    name: Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,12 +79,26 @@ jobs:
           go-version: ${{ env.go-version }}
           cache: true
       # The samples in configs/ are what people copy, so a broken one is
-      # otherwise only found by the person copying it.
-      - name: Load every sample config
-        run: make check-configs
+      # otherwise only found by the person copying it. make check-configs builds
+      # ./milvus-backup and loads every sample config.
+      - name: Build binaries and check sample configs
+        run: |
+          make check-configs
+          CGO_ENABLED=0 go build -o inittarget ./cmd/inittarget
+          CGO_ENABLED=0 go build -o etcd-schema-verify ./cmd/etcd-schema-verify
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: |
+            milvus-backup
+            inittarget
+            etcd-schema-verify
+          if-no-files-found: error
+          retention-days: 1
 
   test-backup-restore-cross-version:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore cross version
     runs-on: ubuntu-latest
     # Master is the 3.1 dev line: its legs run for signal but do not gate CI.
@@ -114,18 +130,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
       - name: Install dependency
 
         timeout-minutes: 5
@@ -309,7 +320,7 @@ jobs:
           python example/verify_data.py --scenario l0
 
   test-backup-restore-local-storage:
-    needs: unit-test-go
+    needs: build
     # Milvus standalone with COMMON_STORAGETYPE=local keeps its data on the
     # local filesystem (localStorage.path, default /var/lib/milvus/data). This
     # job proves milvus-backup can read that directory directly and back it up
@@ -332,18 +343,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
 
       - name: Install dependency
         timeout-minutes: 5
@@ -506,7 +512,7 @@ jobs:
           python example/verify_data.py
 
   test-backup-restore-after-upgrade:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore after upgrade
     runs-on: ubuntu-latest
     strategy:
@@ -539,18 +545,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
       - name: Install dependency
 
         timeout-minutes: 5
@@ -644,7 +645,7 @@ jobs:
           # --filter matches the collection name after -s is applied, so it
           # names hello_milvus_recover rather than hello_milvus.
           ./milvus-backup restore -n my_backup --filter hello_milvus_recover -s _recover
-          ./milvus-backup restore -n my_backup --filter hello_milvus2_recover -s _recover
+          ./milvus-backup restore -n my_backup --filter hello_milvus2_recover,hello_milvus_dynamic_recover -s _recover
       - name: Verify data
         timeout-minutes: 5
         shell: bash
@@ -661,7 +662,7 @@ jobs:
 
 
   test-backup-restore-cli:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore cli
     runs-on: ubuntu-latest
     # Master legs do not gate CI (see cross-version for the rationale).
@@ -684,18 +685,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
       - name: Install dependency
 
         timeout-minutes: 5
@@ -841,7 +837,7 @@ jobs:
           python example/verify_data.py
 
   test-backup-restore-loonffi:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore loonffi (${{ matrix.image_tag }}, useLoonFFI=${{ matrix.use_loonffi }})
     runs-on: ubuntu-latest
     # Master legs do not gate CI (see cross-version for the rationale).
@@ -860,18 +856,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
 
       - name: Install dependency
         timeout-minutes: 5
@@ -947,8 +938,8 @@ jobs:
       # strategy. The L0 scenario is verified here because folding the
       # snapshot's deletes into the rows is the import path's own work, where
       # the restore api copies the L0 segments as they are. The verify step
-      # above leaves hello_milvus_dynamic_recover and hello_milvus_l0_recover
-      # behind, hence --drop_exist_collection.
+      # above leaves hello_milvus_l0_recover behind, hence
+      # --drop_exist_collection.
       - name: Restore backup (import_snap)
         if: ${{ matrix.use_loonffi }}
         timeout-minutes: 5
@@ -965,7 +956,7 @@ jobs:
           python example/verify_data.py --scenario l0
 
   test-backup-restore-secondary:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore secondary (${{ matrix.scenario }})
     runs-on: ubuntu-latest
     # The master scenario runs for signal but does not gate CI (see
@@ -1021,20 +1012,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
-          go build -o inittarget ./cmd/inittarget
-          go build -o etcd-schema-verify ./cmd/etcd-schema-verify
+      - name: Make binaries executable
+        run: chmod +x milvus-backup inittarget etcd-schema-verify
 
       - name: Install dependency
         timeout-minutes: 5
@@ -1228,12 +1212,12 @@ jobs:
           # The replicated commit lands on the downstream mirror asynchronously,
           # so the secondary's counts converge with some lag.
           secondary = {}
-          for attempt in range(30):
+          for attempt in range(240):
               secondary = counts('http://127.0.0.1:19500', 'secondary')
               if secondary == local:
                   break
               print(f'attempt {attempt}: downstream {secondary} != upstream {local}, waiting')
-              time.sleep(10)
+              time.sleep(1)
           print('downstream counts:', secondary)
           assert secondary == local, (secondary, local)
           EOF
@@ -1314,7 +1298,7 @@ jobs:
           print(f"inserted {EXTRA} post-backup rows into {COLLECTION} on the upstream")
 
           expected = set(range(BASE_PK, BASE_PK + EXTRA))
-          for attempt in range(30):
+          for attempt in range(240):
               try:
                   pks = {
                       row["pk"]
@@ -1326,7 +1310,7 @@ jobs:
                   }
               except Exception as e:
                   print(f"attempt {attempt}: downstream not queryable yet: {e}")
-                  time.sleep(10)
+                  time.sleep(1)
                   continue
               if pks == expected:
                   print(f"attempt {attempt}: downstream holds all {EXTRA} replayed rows")
@@ -1335,7 +1319,7 @@ jobs:
                   f"attempt {attempt}: downstream holds {len(pks)} of {EXTRA} "
                   "replayed rows, waiting"
               )
-              time.sleep(10)
+              time.sleep(1)
           else:
               raise SystemExit(
                   "post-backup inserts never converged downstream; "
@@ -1374,7 +1358,7 @@ jobs:
             ./server.log
 
   test-backup-restore-secondary-api:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore secondary api (${{ matrix.scenario }})
     runs-on: ubuntu-latest
     # The master scenario runs for signal but does not gate CI (see
@@ -1397,19 +1381,13 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
-        name: Set up Go ${{ env.go-version }}
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          go get
-          go build
-          go build -o inittarget ./cmd/inittarget
+      - name: Make binaries executable
+        run: chmod +x milvus-backup inittarget
 
       - name: Install dependency
         timeout-minutes: 5
@@ -1487,7 +1465,13 @@ jobs:
           nohup ./milvus-backup server --config configs/backup-secondary-upstream.yaml --port 8081 > /tmp/backup_server_upstream.log 2>&1 &
           nohup ./milvus-backup server --config configs/backup-secondary-downstream.yaml --port 8082 > /tmp/backup_server_downstream.log 2>&1 &
           trap 'kill $(jobs -p) || true' EXIT
-          sleep 5
+          for _ in {1..50}; do
+            if curl -fsS http://localhost:8081/api/v1/hello > /dev/null 2>&1 &&
+               curl -fsS http://localhost:8082/api/v1/hello > /dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
           curl -f http://localhost:8081/api/v1/hello
           curl -f http://localhost:8082/api/v1/hello
           cd tests
@@ -1532,7 +1516,7 @@ jobs:
             /tmp/ci_logs
 
   test-backup-restore-with-rbac-config:
-    needs: unit-test-go
+    needs: build
     name: Backup and restore with rbac config
     runs-on: ubuntu-latest
     # Master legs do not gate CI (see cross-version for the rationale).
@@ -1553,17 +1537,20 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: "true"
+          name: binaries
+
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
 
       - name: Creating kind cluster
         if: ${{ matrix.deploy_tools == 'helm' }}
         uses: helm/kind-action@v1.15.2
 
-      - name: Build
-        timeout-minutes: 5
+      - name: Configure backup.yaml
+        timeout-minutes: 1
         shell: bash
         run: |
           yq -i '.log.level = "debug"' configs/backup.yaml
@@ -1574,8 +1561,6 @@ jobs:
           yq -i '.backup.storage.rootPath = "backup"' configs/backup.yaml
           yq -i '.transfer.mode = "streaming"' configs/backup.yaml
           cat configs/backup.yaml || true
-          go get
-          go build
       - name: Install dependency
 
         timeout-minutes: 5
@@ -1703,7 +1688,7 @@ jobs:
   test-backup-restore-api:
     name: Backup and restore api
     runs-on: ubuntu-latest
-    needs: test-backup-restore-cli
+    needs: build
     # Master legs do not gate CI (see cross-version for the rationale).
     continue-on-error: ${{ matrix.image_tag == 'master-latest' }}
     strategy:
@@ -1728,23 +1713,20 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        # The docker image build redoes go mod download with a cold cache on
-        # every runner; it measured ~3.5 min best case and the 5 min cap was
-        # killed by ordinary network variance, so give it headroom.
-        timeout-minutes: 10
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
+
+      - name: Configure backup.yaml
+        timeout-minutes: 1
         shell: bash
         run: |
           yq -i '.log.level = "debug"' configs/backup.yaml
           cat configs/backup.yaml || true
-          go get
-          go build
-          bash build_image.sh
 
       - name: Install dependency
 
@@ -1760,11 +1742,11 @@ jobs:
         shell: bash
         working-directory: deployment/${{ matrix.milvus_mode }}
         run: |
-          if [ ${{ matrix.case_tag }} == "MASTER" ] || [ ${{ matrix.case_tag }} == "RELEASE" ]; then
-            mv docker-compose-tei.yml docker-compose.yml
-          fi
-          if [ ${{ matrix.case_tag }} == "RBAC" ]; then
-            mv docker-compose-rbac.yml docker-compose.yml
+          compose_args=(-f docker-compose.yml)
+          if [ "${{ matrix.case_tag }}" == "MASTER" ] || [ "${{ matrix.case_tag }}" == "RELEASE" ]; then
+            compose_args+=(-f docker-compose.tei.yaml)
+          elif [ "${{ matrix.case_tag }}" == "RBAC" ]; then
+            compose_args+=(-f docker-compose.rbac.yaml)
           fi
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
@@ -1776,23 +1758,28 @@ jobs:
           # unsorted and is never indexed, and any create_index on the
           # collection hangs forever. The l0compact cases only pass on 2.6
           # anyway.
-          if [ ${{ matrix.image_tag }} != "2.6-latest" ]; then
+          if [ "${{ matrix.image_tag }}" != "2.6-latest" ]; then
             yq -i '.dataCoord.compaction.enableAutoCompaction = true' custom_config.yaml
           fi
           cat custom_config.yaml || true
-          mkdir -p volumes/etcd volumes/minio volumes/milvus
+          mkdir -p volumes/etcd volumes/minio volumes/milvus volumes/embeddings-data
           sudo chmod -R 777 volumes
-          sudo docker compose -f docker-compose.yml up -d --wait
-          sudo docker compose -f docker-compose.yml ps -a
+          sudo docker compose "${compose_args[@]}" up -d --wait
+          sudo docker compose "${compose_args[@]}" ps -a
 
       - name: Start backup server
-        timeout-minutes: 5
+        timeout-minutes: 2
         shell: bash
-        working-directory: build/deployment
         run: |
-          sudo docker compose -f docker-compose.yml up -d --wait
-          sleep 10
-          sudo docker compose -f docker-compose.yml ps -a
+          nohup ./milvus-backup server > server.log 2>&1 &
+          for _ in {1..50}; do
+            if curl -fsS http://localhost:8080/api/v1/hello > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          cat server.log || true
+          exit 1
 
       - name: Run test
         timeout-minutes: 120
@@ -1821,20 +1808,14 @@ jobs:
             bash ../../scripts/export_log_docker.sh logs
           fi
 
-      - name: Export Backup Server logs
-        if: ${{ always() }}
-        shell: bash
-        working-directory: build/deployment
-        run: |
-          sudo docker compose -f docker-compose.yml logs > /tmp/ci_logs/backup_server.log 2>&1 || true
-
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
           name: api-test-logs-${{ matrix.deploy_tools }}-${{ matrix.milvus_mode }}-${{ matrix.image_tag }}-${{ matrix.case_tag }}
           path: |
-            /tmp/ci_logs
+            ./logs
+            ./server.log
             deployment/${{ matrix.milvus_mode }}/logs
 
   ci-summary:
@@ -1843,8 +1824,9 @@ jobs:
     needs:
       - lint
       - unit-test-go
-      - check-sample-configs
+      - build
       - test-backup-restore-cross-version
+      - test-backup-restore-local-storage
       - test-backup-restore-after-upgrade
       - test-backup-restore-cli
       - test-backup-restore-loonffi

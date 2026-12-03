@@ -1,0 +1,10 @@
+# Overrides the standalone service configuration to enable RBAC
+# (common.security.authorizationEnabled: true via user.yaml) while inheriting
+# etcd, MinIO, ports, and healthchecks from docker-compose.yml.
+#
+# Deploy with:
+#   docker compose -f docker-compose.yml -f docker-compose.rbac.yaml up -d --wait
+services:
+  standalone:
+    volumes:
+      - ./user.yaml:/milvus/configs/user.yaml
