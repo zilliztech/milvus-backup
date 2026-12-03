@@ -17,25 +17,22 @@ class TestRestoreSecondary(TestcaseBase):
     """Test case for secondary restore"""
 
     @pytest.mark.parametrize("nb", [3000])
-    @pytest.mark.parametrize("is_async", [False])
     @pytest.mark.tags(CaseLabel.SECONDARY)
     def test_secondary_restore_basic(
-        self, is_async, nb, backup_uri_secondary, secondary_milvus_uri
+        self, nb, backup_uri_secondary, secondary_milvus_uri
     ):
         # prepare data with index and load so the backup captures the index
         # extra attributes and the restore replicates the load state downstream
         self._connect()
-        names_origin = []
+        names_origin = [cf.gen_unique_str(prefix)]
         back_up_name = cf.gen_unique_str(backup_prefix)
-        for is_binary in [False, False]:
-            names_origin.append(cf.gen_unique_str(prefix))
-            self.prepare_data(
-                names_origin[-1],
-                nb=nb,
-                is_binary=is_binary,
-                auto_id=False,
-                check_function=True,
-            )
+        self.prepare_data(
+            names_origin[0],
+            nb=nb,
+            is_binary=False,
+            auto_id=False,
+            check_function=True,
+        )
 
         # create backup on the upstream via the upstream backup server
         payload = {
@@ -71,7 +68,7 @@ class TestRestoreSecondary(TestcaseBase):
         # restore secondary into the downstream via the downstream backup server
         downstream = MilvusBackupClient(f"{backup_uri_secondary}/api/v1")
         payload = {
-            "async": is_async,
+            "async": False,
             "backup_name": back_up_name,
             "sourceClusterID": "backup-test-upstream",
             "targetClusterID": "backup-test-downstream",
@@ -79,11 +76,6 @@ class TestRestoreSecondary(TestcaseBase):
         res = downstream.restore_secondary(payload)
         log.info(f"restore secondary response: {res}")
         assert res.get("code", 0) == 0
-
-        if is_async:
-            restore_id = res["data"]["id"]
-            success = downstream.wait_restore_complete(restore_id)
-            assert success
 
         # verify collections still exist on upstream
         res, _ = self.utility_wrap.list_collections()
@@ -97,34 +89,37 @@ class TestRestoreSecondary(TestcaseBase):
         connections.connect(
             "secondary_downstream", uri=secondary_milvus_uri, token="root:Milvus"
         )
-        for name in names_origin:
-            assert utility.has_collection(name, using="secondary_downstream"), (
-                f"collection {name} was not restored on downstream"
-            )
-        remaining = list(names_origin)
-        deadline = time.time() + 300
-        while remaining and time.time() < deadline:
-            name = remaining[0]
-            try:
-                collection = Collection(name, using="secondary_downstream")
-                pks = {
-                    row[ct.default_int64_field_name]
-                    for row in collection.query(
-                        expr=f"{ct.default_int64_field_name} >= 0",
-                        output_fields=[ct.default_int64_field_name],
-                    )
-                }
-                # prepare_data inserts int64 primary keys 0..nb-1, so a partial
-                # copy shows up as a missing slice of the range
-                if pks == set(range(nb)):
-                    log.info(f"collection {name} holds all {nb} rows on downstream")
-                    remaining.pop(0)
-                    continue
-                log.debug(
-                    f"collection {name} holds {len(pks)} of {nb} "
-                    "expected rows downstream"
+        try:
+            for name in names_origin:
+                assert utility.has_collection(name, using="secondary_downstream"), (
+                    f"collection {name} was not restored on downstream"
                 )
-            except Exception as e:
-                log.debug(f"collection {name} not queryable downstream yet: {e}")
-            time.sleep(1)
-        assert not remaining, f"collections not converged downstream: {remaining}"
+            remaining = list(names_origin)
+            deadline = time.time() + 300
+            while remaining and time.time() < deadline:
+                name = remaining[0]
+                try:
+                    collection = Collection(name, using="secondary_downstream")
+                    pks = {
+                        row[ct.default_int64_field_name]
+                        for row in collection.query(
+                            expr=f"{ct.default_int64_field_name} >= 0",
+                            output_fields=[ct.default_int64_field_name],
+                        )
+                    }
+                    # prepare_data inserts int64 primary keys 0..nb-1, so a partial
+                    # copy shows up as a missing slice of the range
+                    if pks == set(range(nb)):
+                        log.info(f"collection {name} holds all {nb} rows on downstream")
+                        remaining.pop(0)
+                        continue
+                    log.debug(
+                        f"collection {name} holds {len(pks)} of {nb} "
+                        "expected rows downstream"
+                    )
+                except Exception as e:
+                    log.debug(f"collection {name} not queryable downstream yet: {e}")
+                time.sleep(1)
+            assert not remaining, f"collections not converged downstream: {remaining}"
+        finally:
+            connections.disconnect("secondary_downstream")

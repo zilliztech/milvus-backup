@@ -1,5 +1,5 @@
+import re
 import sys
-import time
 import pytest
 import pymilvus
 from pymilvus import DefaultConfig, DataType, db, MilvusClient
@@ -49,6 +49,7 @@ class Base:
         self.index_wrap = ApiIndexWrapper()
         self.collection_schema_wrap = ApiCollectionSchemaWrapper()
         self.field_schema_wrap = ApiFieldSchemaWrapper()
+        self.collection_object_list = []
 
     def teardown_method(self, method):
         log.info(("*" * 35) + " teardown " + ("*" * 35))
@@ -109,6 +110,12 @@ class TestcaseBase(Base):
         log.info(f"milvus uri: {self.milvus_uri}")
         self.milvus_token = f"{user}:{password}"
 
+    _VERSION_PATTERNS = (
+        re.compile(r"(?i)milvus[ _-]*v?(\d+)\.(\d+)(?:\.(\d+))?"),
+        re.compile(r"v?(\d+)\.(\d+)\.(\d+)"),
+        re.compile(r"v?(\d+)\.(\d+)"),
+    )
+
     def _connect(self):
         """Add a connection and create the connect"""
         res, _ = self.connection_wrap.connect(
@@ -122,6 +129,21 @@ class TestcaseBase(Base):
         server_version = utility.get_server_version()
         log.info(f"server version: {server_version}")
         return res
+
+    def is_snapshot_server(self) -> bool:
+        """Return True when the Milvus server defaults to snapshot backups (>= 3.0 / master).
+
+        Mirrors GrpcClient.parseVersionForFeature and FeatureFlag.Snapshot (>= 3.0.0-0) in
+        internal/client/milvus/grpc.go so binlog-only cases can skip before data prep.
+        """
+        self._connect()
+        ver = utility.get_server_version()
+        for pattern in self._VERSION_PATTERNS:
+            match = pattern.search(ver)
+            if match:
+                return int(match.group(1)) >= 3
+        # Unversioned build tags (e.g. "master-20260226-abcdef") resolve to _latestDevVersion.
+        return True
 
     def init_collection_wrap(
         self,

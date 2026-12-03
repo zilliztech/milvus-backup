@@ -3,6 +3,7 @@ import time
 import pytest
 from pymilvus import Collection, connections, utility
 
+from api.milvus_backup import MilvusBackupClient
 from base.client_base import TestcaseBase
 from common import common_func as cf
 from common.common_type import CaseLabel
@@ -18,6 +19,8 @@ class TestRestoreSecondaries(TestcaseBase):
     replication source: an import restore without secondaries must be refused
     there, a secondaries restore must commit two-phase, and the restored data
     must converge on the downstream secondary through replication."""
+
+    SHARED_NB = 2000
 
     def _create_backup(self, nb):
         self._connect()
@@ -35,6 +38,25 @@ class TestRestoreSecondaries(TestcaseBase):
         log.info(f"create backup response: {res}")
         assert res.get("code", 0) == 0
         return name, backup_name
+
+    @pytest.fixture(scope="class")
+    def shared_backup(self, pytestconfig):
+        """Prepare and back up one collection once for all restore cases in this class."""
+        backup_uri = pytestconfig.getoption("--backup_uri")
+        host = pytestconfig.getoption("--host")
+        port = pytestconfig.getoption("--port")
+        user = pytestconfig.getoption("--user")
+        password = pytestconfig.getoption("--password")
+
+        helper = TestRestoreSecondaries()
+        helper.setup_method(helper._create_backup)
+        helper.client = MilvusBackupClient(f"{backup_uri}/api/v1")
+        helper.milvus_uri = f"http://{host}:{port}"
+        helper.milvus_token = f"{user}:{password}"
+        try:
+            yield helper._create_backup(nb=self.SHARED_NB)
+        finally:
+            helper.teardown_method(helper._create_backup)
 
     def _wait_secondary_converged(self, uri, collection_name, expected, timeout=300):
         # the replicated commit lands on the secondary asynchronously, so poll
@@ -72,8 +94,11 @@ class TestRestoreSecondaries(TestcaseBase):
             connections.disconnect("secondaries_downstream")
 
     @pytest.mark.tags(CaseLabel.SECONDARY)
-    def test_restore_with_secondaries_commits_two_phase(self, secondary_milvus_uri):
-        name, backup_name = self._create_backup(nb=2000)
+    def test_restore_with_secondaries_commits_two_phase(
+        self, shared_backup, secondary_milvus_uri
+    ):
+        self._connect()
+        name, backup_name = shared_backup
         suffixed = name + "_secondaries"
         payload = {
             "async": False,
@@ -89,15 +114,18 @@ class TestRestoreSecondaries(TestcaseBase):
 
         res, _ = self.utility_wrap.list_collections()
         assert suffixed in res
-        assert Collection(suffixed).num_entities == 2000
+        assert Collection(suffixed).num_entities == self.SHARED_NB
 
         assert self._wait_secondary_converged(
-            secondary_milvus_uri, suffixed, expected=2000
+            secondary_milvus_uri, suffixed, expected=self.SHARED_NB
         ), f"collection {suffixed} did not converge on the downstream secondary"
 
     @pytest.mark.tags(CaseLabel.SECONDARY)
-    def test_restore_without_secondaries_refused_on_replicating_target(self):
-        name, backup_name = self._create_backup(nb=1000)
+    def test_restore_without_secondaries_refused_on_replicating_target(
+        self, shared_backup
+    ):
+        self._connect()
+        name, backup_name = shared_backup
         # Auto picks restore_snap for a snapshot backup without secondaries,
         # which has no import job to guard. Pin import_snap so this keeps
         # exercising the replicating-target guard.
@@ -116,8 +144,9 @@ class TestRestoreSecondaries(TestcaseBase):
         assert name + "_no_secondaries" not in res
 
     @pytest.mark.tags(CaseLabel.SECONDARY)
-    def test_restore_with_invalid_secondary_rejected(self):
-        name, backup_name = self._create_backup(nb=1000)
+    def test_restore_with_invalid_secondary_rejected(self, shared_backup):
+        self._connect()
+        name, backup_name = shared_backup
         payload = {
             "async": False,
             "backup_name": backup_name,
@@ -134,9 +163,10 @@ class TestRestoreSecondaries(TestcaseBase):
 
     @pytest.mark.tags(CaseLabel.SECONDARY)
     def test_restore_with_restore_snap_and_secondaries_refused(
-        self, secondary_milvus_uri
+        self, shared_backup, secondary_milvus_uri
     ):
-        name, backup_name = self._create_backup(nb=1000)
+        self._connect()
+        name, backup_name = shared_backup
         payload = {
             "async": False,
             "backup_name": backup_name,

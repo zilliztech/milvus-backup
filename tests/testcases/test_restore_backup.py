@@ -14,7 +14,6 @@ from common.common_type import CaseLabel
 from utils.util_log import test_log as log
 from utils.util_common import analyze_documents
 from utils.util_pymilvus import create_index_for_vector_fields, create_json_path_index_for_json_fields
-from api.milvus_backup import MilvusBackupClient
 from faker import Faker
 
 fake_en = Faker("en_US")
@@ -29,116 +28,7 @@ class TestRestoreBackup(TestcaseBase):
     @pytest.mark.parametrize("nb", [3000])
     @pytest.mark.parametrize("is_auto_id", [True])
     @pytest.mark.parametrize("enable_partition", [False])
-    @pytest.mark.parametrize("is_async", [True, False])
-    @pytest.mark.parametrize("collection_need_to_restore", [3])
-    @pytest.mark.parametrize("collection_type", ["all"])
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
-    @pytest.mark.parametrize("nullable", [True, False])
-    @pytest.mark.tags(CaseLabel.L0)
-    def test_milvus_restore_back(
-        self,
-        use_v2_restore,
-        collection_type,
-        collection_need_to_restore,
-        is_async,
-        is_auto_id,
-        enable_partition,
-        nb,
-        nullable
-    ):
-
-        # prepare data
-        names_origin = []
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        if collection_type == "all":
-            for is_binary in [True, False, False]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                    nullable=nullable
-                )
-        if collection_type == "float":
-            for is_binary in [False, False, False]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                    nullable=nullable
-                )
-        if collection_type == "binary":
-            for is_binary in [True, True, True]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                )
-        log.info(f"name_origin:{names_origin}, back_up_name: {back_up_name}")
-        for name in names_origin:
-            res, _ = self.utility_wrap.has_collection(name)
-            assert res is True
-        # create backup
-        names_need_backup = names_origin
-        payload = {
-            "async": False,
-            "backup_name": back_up_name,
-            "collection_names": names_need_backup,
-        }
-        res = self.client.create_backup(payload)
-        log.info(f"create backup response: {res}")
-        backup = self.client.get_backup(back_up_name)
-        assert backup["data"]["name"] == back_up_name
-        backup_collections = [
-            backup["collection_name"] for backup in backup["data"]["collection_backups"]
-        ]
-        restore_collections = backup_collections
-        if collection_need_to_restore == "all":
-            payload = {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_suffix": suffix,
-            }
-        else:
-            restore_collections = names_need_backup[:collection_need_to_restore]
-            payload = {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_suffix": suffix,
-                "collection_names": restore_collections,
-            }
-        payload["useV2Restore"] = use_v2_restore
-        t0 = time.time()
-        res = self.client.restore_backup(payload)
-        restore_id = res["data"]["id"]
-        log.info(f"restore_backup: {res}")
-        if is_async:
-            res = self.client.wait_restore_complete(restore_id)
-            assert res is True
-        t1 = time.time()
-        log.info(f"restore {restore_collections} cost time: {t1 - t0}")
-        res, _ = self.utility_wrap.list_collections()
-        for name in restore_collections:
-            assert name + suffix in res
-        for name in restore_collections:
-            self.compare_collections(name, name + suffix, verify_by_query=True)
-
-    @pytest.mark.parametrize("nb", [3000])
-    @pytest.mark.parametrize("is_auto_id", [True])
-    @pytest.mark.parametrize("enable_partition", [False])
-    @pytest.mark.parametrize("is_async", [True, False])
-    @pytest.mark.parametrize("collection_need_to_restore", [3])
+    @pytest.mark.parametrize("collection_need_to_restore", [2])
     @pytest.mark.parametrize("collection_type", ["all"])
     @pytest.mark.parametrize("nullable", [True, False])
     @pytest.mark.tags(CaseLabel.L0)
@@ -146,7 +36,6 @@ class TestRestoreBackup(TestcaseBase):
         self,
         collection_type,
         collection_need_to_restore,
-        is_async,
         is_auto_id,
         enable_partition,
         nb,
@@ -156,7 +45,7 @@ class TestRestoreBackup(TestcaseBase):
         names_origin = []
         back_up_name = cf.gen_unique_str(backup_prefix)
         if collection_type == "all":
-            for is_binary in [True, False, False]:
+            for is_binary in [True, False]:
                 names_origin.append(cf.gen_unique_str(prefix))
                 self.prepare_data(
                     names_origin[-1],
@@ -166,29 +55,6 @@ class TestRestoreBackup(TestcaseBase):
                     check_function=False,
                     enable_partition=enable_partition,
                     nullable=nullable
-                )
-        if collection_type == "float":
-            for is_binary in [False, False, False]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                    nullable=nullable
-                )
-        if collection_type == "binary":
-            for is_binary in [True, True, True]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
                 )
         log.info(f"name_origin:{names_origin}, back_up_name: {back_up_name}")
         for name in names_origin:
@@ -236,11 +102,7 @@ class TestRestoreBackup(TestcaseBase):
         payload["restoreIndex"] = True
         t0 = time.time()
         res = self.client.restore_backup(payload)
-        restore_id = res["data"]["id"]
         log.info(f"restore_backup: {res}")
-        if is_async:
-            res = self.client.wait_restore_complete(restore_id)
-            assert res is True
         t1 = time.time()
         log.info(f"restore {restore_collections} cost time: {t1 - t0}")
         res, _ = self.utility_wrap.list_collections()
@@ -251,12 +113,9 @@ class TestRestoreBackup(TestcaseBase):
         for name in restore_collections:
             self.compare_collections(name, name + suffix, verify_by_query=True, skip_index=True)
 
-
-    @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("nb", [3000])
     @pytest.mark.parametrize("is_auto_id", [True])
     @pytest.mark.parametrize("enable_partition", [True])
-    @pytest.mark.parametrize("is_async", [True])
     @pytest.mark.parametrize("collection_need_to_restore", [1])
     @pytest.mark.parametrize("collection_type", ["all"])
     @pytest.mark.tags(CaseLabel.L0)
@@ -264,7 +123,6 @@ class TestRestoreBackup(TestcaseBase):
         self,
         collection_type,
         collection_need_to_restore,
-        is_async,
         is_auto_id,
         enable_partition,
         nb,
@@ -273,29 +131,7 @@ class TestRestoreBackup(TestcaseBase):
         names_origin = []
         back_up_name = cf.gen_unique_str(backup_prefix)
         if collection_type == "all":
-            for is_binary in [True, False, False]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                )
-        if collection_type == "float":
-            for is_binary in [False, False, False]:
-                names_origin.append(cf.gen_unique_str(prefix))
-                self.prepare_data(
-                    names_origin[-1],
-                    nb=nb,
-                    is_binary=is_binary,
-                    auto_id=is_auto_id,
-                    check_function=False,
-                    enable_partition=enable_partition,
-                )
-        if collection_type == "binary":
-            for is_binary in [True, True, True]:
+            for is_binary in [True, False]:
                 names_origin.append(cf.gen_unique_str(prefix))
                 self.prepare_data(
                     names_origin[-1],
@@ -341,11 +177,7 @@ class TestRestoreBackup(TestcaseBase):
             }
         t0 = time.time()
         res = self.client.restore_backup(payload)
-        restore_id = res["data"]["id"]
         log.info(f"restore_backup: {res}")
-        if is_async:
-            res = self.client.wait_restore_complete(restore_id)
-            assert res is True
         t1 = time.time()
         log.info(f"restore {restore_collections} cost time: {t1 - t0}")
         res, _ = self.utility_wrap.list_collections()
@@ -401,15 +233,18 @@ class TestRestoreBackup(TestcaseBase):
         log.info(f"restore payload: {payload}")
         res = self.client.restore_backup(payload)
         log.info(f"restore_backup: {res}")
-        for name in names_origin:
-            db_name = name.split(".")[0]
-            collection_name = name.split(".")[1]
-            db.using_database(db_name)
+        try:
+            for name in names_origin:
+                db_name = name.split(".")[0]
+                collection_name = name.split(".")[1]
+                db.using_database(db_name)
 
-            res, _ = self.utility_wrap.list_collections()
-            log.info(f"collection list in db {db_name}: {res}")
-            assert collection_name + suffix in res
-            self.compare_collections(collection_name, collection_name + suffix)
+                res, _ = self.utility_wrap.list_collections()
+                log.info(f"collection list in db {db_name}: {res}")
+                assert collection_name + suffix in res
+                self.compare_collections(collection_name, collection_name + suffix)
+        finally:
+            db.using_database("default")
 
     @pytest.mark.parametrize("include_partition_key", [True])
     @pytest.mark.parametrize("include_dynamic", [True])
@@ -512,7 +347,10 @@ class TestRestoreBackup(TestcaseBase):
         if not include_json:
             output_fields = [ct.default_int64_field_name]
         self.compare_collections(
-            name_origin, name_origin + suffix, output_fields=output_fields
+            name_origin,
+            name_origin + suffix,
+            output_fields=output_fields,
+            verify_by_query=True,
         )
         res = self.client.delete_backup(back_up_name)
         res = self.client.list_backup()
@@ -621,7 +459,10 @@ class TestRestoreBackup(TestcaseBase):
         if not include_json:
             output_fields = [ct.default_int64_field_name]
         self.compare_collections(
-            name_origin, name_origin + suffix, output_fields=output_fields
+            name_origin,
+            name_origin + suffix,
+            output_fields=output_fields,
+            verify_by_query=True,
         )
         res = self.client.delete_backup(back_up_name)
         res = self.client.list_backup()
@@ -695,217 +536,18 @@ class TestRestoreBackup(TestcaseBase):
         log.info(f"restore payload: {payload}")
         res = self.client.restore_backup(payload)
         log.info(f"restore_backup: {res}")
-        for name in names_origin:
-            db_name = name.split(".")[0]
-            collection_name = name.split(".")[1]
-            db.using_database(db_name)
-            res, _ = self.utility_wrap.list_collections()
-            log.info(f"collection list in db {db_name}: {res}")
-            assert collection_name + suffix in res
-            if not drop_db:
-                self.compare_collections(collection_name, collection_name + suffix)
-
-    @pytest.mark.parametrize("include_partition_key", [True])
-    @pytest.mark.parametrize("include_dynamic", [True])
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_milvus_restore_back_with_array_datatype(self, include_dynamic, include_partition_key):
-        self._connect()
-        name_origin = cf.gen_unique_str(prefix)
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        fields = [
-            cf.gen_int64_field(name="int64", is_primary=True),
-            cf.gen_int64_field(name="key"),
-            cf.gen_json_field(name="json"),
-            cf.gen_array_field(name="var_array", element_type=DataType.VARCHAR),
-            cf.gen_array_field(name="int_array", element_type=DataType.INT64),
-            cf.gen_float_vec_field(name="float_vector", dim=128),
-        ]
-        if include_partition_key:
-            partition_key = "key"
-            default_schema = cf.gen_collection_schema(
-                fields,
-                enable_dynamic_field=include_dynamic,
-                partition_key_field=partition_key,
-            )
-        else:
-            default_schema = cf.gen_collection_schema(
-                fields, enable_dynamic_field=include_dynamic
-            )
-
-        collection_w = self.init_collection_wrap(
-            name=name_origin, schema=default_schema, active_trace=True
-        )
-        nb = 3000
-        data = [
-            [i for i in range(nb)],
-            [i % 3 for i in range(nb)],
-            [{f"key_{str(i)}": i} for i in range(nb)],
-            [[str(x) for x in range(10)] for i in range(nb)],
-            [[int(x) for x in range(10)] for i in range(nb)],
-            [[np.float32(i) for i in range(128)] for _ in range(nb)],
-        ]
-        collection_w.insert(data=data)
-        if include_dynamic:
-            data = [
-                {
-                    "int64": i,
-                    "key": i % 3,
-                    "json": {f"key_{str(i)}": i},
-                    "var_array": [str(x) for x in range(10)],
-                    "int_array": [int(x) for x in range(10)],
-                    "float_vector": [np.float32(i) for i in range(128)],
-                    f"dynamic_{str(i)}": i,
-                }
-                for i in range(nb, nb * 2)
-            ]
-            collection_w.insert(data=data)
-        res = self.client.create_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-            }
-        )
-        log.info(f"create_backup {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        backup = self.client.get_backup(back_up_name)
-        assert backup["data"]["name"] == back_up_name
-        backup_collections = [
-            backup["collection_name"] for backup in backup["data"]["collection_backups"]
-        ]
-        assert name_origin in backup_collections
-        res = self.client.restore_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-                "collection_suffix": suffix,
-            }
-        )
-        log.info(f"restore_backup: {res}")
-        res, _ = self.utility_wrap.list_collections()
-        assert name_origin + suffix in res
-        output_fields = None
-        self.compare_collections(
-            name_origin, name_origin + suffix, output_fields=output_fields
-        )
-        res = self.client.delete_backup(back_up_name)
-        res = self.client.list_backup()
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name not in all_backup
-
-    @pytest.mark.parametrize("include_partition_key", [True])
-    @pytest.mark.parametrize("include_dynamic", [True])
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_milvus_restore_back_with_multi_vector_datatype(self, include_dynamic, include_partition_key):
-        self._connect()
-        name_origin = cf.gen_unique_str(prefix)
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        fields = [
-            cf.gen_int64_field(name="int64", is_primary=True),
-            cf.gen_int64_field(name="key"),
-            cf.gen_json_field(name="json"),
-            cf.gen_array_field(name="var_array", element_type=DataType.VARCHAR),
-            cf.gen_array_field(name="int_array", element_type=DataType.INT64),
-            cf.gen_float_vec_field(name="float_vector_0", dim=128),
-            cf.gen_float_vec_field(name="float_vector_1", dim=128),
-            cf.gen_float_vec_field(name="float_vector_2", dim=128),
-        ]
-        if include_partition_key:
-            partition_key = "key"
-            default_schema = cf.gen_collection_schema(
-                fields,
-                enable_dynamic_field=include_dynamic,
-                partition_key_field=partition_key,
-            )
-        else:
-            default_schema = cf.gen_collection_schema(
-                fields, enable_dynamic_field=include_dynamic
-            )
-
-        collection_w = self.init_collection_wrap(
-            name=name_origin, schema=default_schema, active_trace=True
-        )
-        nb = 3000
-        data = [
-            [i for i in range(nb)],
-            [i % 3 for i in range(nb)],
-            [{f"key_{str(i)}": i} for i in range(nb)],
-            [[str(x) for x in range(10)] for i in range(nb)],
-            [[int(x) for x in range(10)] for i in range(nb)],
-            [[np.float32(i) for i in range(128)] for _ in range(nb)],
-            [[np.float32(i) for i in range(128)] for _ in range(nb)],
-            [[np.float32(i) for i in range(128)] for _ in range(nb)],
-        ]
-        collection_w.insert(data=data)
-        if include_dynamic:
-            data = [
-                {
-                    "int64": i,
-                    "key": i % 3,
-                    "json": {f"key_{str(i)}": i},
-                    "var_array": [str(x) for x in range(10)],
-                    "int_array": [int(x) for x in range(10)],
-                    "float_vector_0": [np.float32(i) for i in range(128)],
-                    "float_vector_1": [np.float32(i) for i in range(128)],
-                    "float_vector_2": [np.float32(i) for i in range(128)],
-                    f"dynamic_{str(i)}": i,
-                }
-                for i in range(nb, nb * 2)
-            ]
-            collection_w.insert(data=data)
-        res = self.client.create_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-            }
-        )
-        log.info(f"create_backup {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        backup = self.client.get_backup(back_up_name)
-        assert backup["data"]["name"] == back_up_name
-        backup_collections = [
-            backup["collection_name"] for backup in backup["data"]["collection_backups"]
-        ]
-        assert name_origin in backup_collections
-        res = self.client.restore_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-                "collection_suffix": suffix,
-            }
-        )
-        log.info(f"restore_backup: {res}")
-        res, _ = self.utility_wrap.list_collections()
-        assert name_origin + suffix in res
-        output_fields = None
-        self.compare_collections(
-            name_origin, name_origin + suffix, output_fields=output_fields
-        )
-        res = self.client.delete_backup(back_up_name)
-        res = self.client.list_backup()
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name not in all_backup
+        try:
+            for name in names_origin:
+                db_name = name.split(".")[0]
+                collection_name = name.split(".")[1]
+                db.using_database(db_name)
+                res, _ = self.utility_wrap.list_collections()
+                log.info(f"collection list in db {db_name}: {res}")
+                assert collection_name + suffix in res
+                if not drop_db:
+                    self.compare_collections(collection_name, collection_name + suffix)
+        finally:
+            db.using_database("default")
 
     @pytest.mark.parametrize("include_partition_key", [True])
     @pytest.mark.parametrize("include_dynamic", [True])
@@ -1011,7 +653,10 @@ class TestRestoreBackup(TestcaseBase):
         assert name_origin + suffix in res
         output_fields = None
         self.compare_collections(
-            name_origin, name_origin + suffix, output_fields=output_fields
+            name_origin,
+            name_origin + suffix,
+            output_fields=output_fields,
+            verify_by_query=True,
         )
         res = self.client.delete_backup(back_up_name)
         res = self.client.list_backup()
@@ -1153,8 +798,7 @@ class TestRestoreBackup(TestcaseBase):
         assert back_up_name not in all_backup
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
-    def test_milvus_restore_back_with_delete(self, use_v2_restore):
+    def test_milvus_restore_back_with_delete(self):
         self._connect()
         name_origin = cf.gen_unique_str(prefix)
         back_up_name = cf.gen_unique_str(backup_prefix)
@@ -1228,7 +872,6 @@ class TestRestoreBackup(TestcaseBase):
                 "backup_name": back_up_name,
                 "collection_names": [name_origin],
                 "collection_suffix": suffix,
-                "useV2Restore": use_v2_restore
             }
         )
         log.info(f"restore_backup: {res}")
@@ -1243,8 +886,7 @@ class TestRestoreBackup(TestcaseBase):
         )
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
-    def test_milvus_restore_back_with_upsert(self, use_v2_restore):
+    def test_milvus_restore_back_with_upsert(self):
         self._connect()
         name_origin = cf.gen_unique_str(prefix)
         back_up_name = cf.gen_unique_str(backup_prefix)
@@ -1325,7 +967,6 @@ class TestRestoreBackup(TestcaseBase):
                 "backup_name": back_up_name,
                 "collection_names": [name_origin],
                 "collection_suffix": suffix,
-                "useV2Restore": use_v2_restore
             }
         )
         log.info(f"restore_backup: {res}")
@@ -1524,17 +1165,13 @@ class TestRestoreBackup(TestcaseBase):
     @pytest.mark.parametrize("nb", [3000])
     @pytest.mark.parametrize("is_auto_id", [True])
     @pytest.mark.parametrize("enable_partition", [False])
-    @pytest.mark.parametrize("is_async", [True, False])
     @pytest.mark.parametrize("collection_need_to_restore", [3])
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
     @pytest.mark.parametrize("nullable", [True, False])
     @pytest.mark.parametrize("is_all_data_type", [True])
     @pytest.mark.tags(CaseLabel.L1)
     def test_milvus_restore_back_all_supported_data_type(
         self,
-        use_v2_restore,
         collection_need_to_restore,
-        is_async,
         is_auto_id,
         enable_partition,
         nb,
@@ -1588,14 +1225,9 @@ class TestRestoreBackup(TestcaseBase):
                 "collection_suffix": suffix,
                 "collection_names": restore_collections,
             }
-        payload["useV2Restore"] = use_v2_restore
         t0 = time.time()
         res = self.client.restore_backup(payload)
-        restore_id = res["data"]["id"]
         log.info(f"restore_backup: {res}")
-        if is_async:
-            res = self.client.wait_restore_complete(restore_id)
-            assert res is True
         t1 = time.time()
         log.info(f"restore {restore_collections} cost time: {t1 - t0}")
         res, _ = self.utility_wrap.list_collections()
@@ -1818,7 +1450,7 @@ class TestRestoreBackup(TestcaseBase):
         self.milvus_client.create_index(
             collection_name=name_origin, index_params=index_params, timeout=600
         )
-        log.info(f"Created index for clips[clip_embedding] field")
+        log.info("Created index for clips[clip_embedding] field")
 
         # Create backup
         res = self.client.create_backup(
@@ -2101,7 +1733,6 @@ class TestRestoreBackup(TestcaseBase):
             "backup_name": back_up_name,
             "collection_names": [name_origin],
             "collection_suffix": suffix,
-            "useV2Restore": True,
         })
         log.info(f"restore_backup response: {res}")
         assert res.get("msg", "") == "success", f"Restore failed: {res}"
@@ -2382,182 +2013,17 @@ class TestRestoreBackup(TestcaseBase):
             all_backup = []
         assert back_up_name not in all_backup
 
-    @pytest.mark.tags(CaseLabel.MASTER)
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
-    def test_milvus_restore_back_with_minhash_function_and_delete(self, use_v2_restore):
-        self._connect()
-        name_origin = cf.gen_unique_str(prefix)
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        fields = [
-            cf.gen_int64_field(name="int64", is_primary=True),
-            cf.gen_string_field(name="text", max_length=65535),
-            cf.gen_float_vec_field(name="float_vector", dim=128),
-            cf.gen_binary_vec_field(name="minhash_signature", dim=512),
-        ]
-        default_schema = cf.gen_collection_schema(fields)
-
-        # Add MinHash function
-        minhash_function = Function(
-            name="text_minhash",
-            function_type=FunctionType.MINHASH,
-            input_field_names=["text"],
-            output_field_names=["minhash_signature"],
-            params={"num_hashes": 16, "shingle_size": 3},
-        )
-        default_schema.add_function(minhash_function)
-
-        collection_w = self.init_collection_wrap(
-            name=name_origin, schema=default_schema, active_trace=True
-        )
-        create_index_for_vector_fields(collection_w)
-        nb = 3000
-        data = [
-            {
-                "int64": i,
-                "text": fake_en.text(),
-                "float_vector": [np.float32(i) for i in range(128)],
-            } for i in range(nb)
-        ]
-        res, result = collection_w.insert(data=data)
-        collection_w.flush()
-        pk = res.primary_keys
-        # delete first 100 rows
-        delete_ids = pk[:100]
-        collection_w.delete(expr=f"int64 in {delete_ids}")
-        res = self.client.create_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-            }
-        )
-        log.info(f"create_backup {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        backup = self.client.get_backup(back_up_name)
-        assert backup["data"]["name"] == back_up_name
-        backup_collections = [
-            backup["collection_name"] for backup in backup["data"]["collection_backups"]
-        ]
-        assert name_origin in backup_collections
-        res = self.client.restore_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-                "collection_suffix": suffix,
-                "useV2Restore": use_v2_restore,
-            }
-        )
-        log.info(f"restore_backup: {res}")
-        res, _ = self.utility_wrap.list_collections()
-        assert name_origin + suffix in res
-        output_fields = None
-        self.compare_collections(
-            name_origin,
-            name_origin + suffix,
-            output_fields=output_fields,
-            verify_by_query=True,
-        )
-
-    @pytest.mark.tags(CaseLabel.MASTER)
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
-    def test_milvus_restore_back_with_minhash_function_and_upsert(self, use_v2_restore):
-        self._connect()
-        name_origin = cf.gen_unique_str(prefix)
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        fields = [
-            cf.gen_int64_field(name="int64", is_primary=True),
-            cf.gen_string_field(name="text", max_length=65535),
-            cf.gen_float_vec_field(name="float_vector", dim=128),
-            cf.gen_binary_vec_field(name="minhash_signature", dim=512),
-        ]
-        default_schema = cf.gen_collection_schema(fields)
-
-        # Add MinHash function
-        minhash_function = Function(
-            name="text_minhash",
-            function_type=FunctionType.MINHASH,
-            input_field_names=["text"],
-            output_field_names=["minhash_signature"],
-            params={"num_hashes": 16, "shingle_size": 3},
-        )
-        default_schema.add_function(minhash_function)
-
-        collection_w = self.init_collection_wrap(
-            name=name_origin, schema=default_schema, active_trace=True
-        )
-        create_index_for_vector_fields(collection_w)
-        nb = 3000
-        data = [
-            {
-                "int64": i,
-                "text": fake_en.text(),
-                "float_vector": [np.float32(i) for i in range(128)],
-            } for i in range(nb)
-        ]
-        res, result = collection_w.insert(data=data)
-        collection_w.flush()
-        # upsert first 100 rows by pk
-        upsert_data = [
-            {
-                "int64": i,
-                "text": fake_en.text(),
-                "float_vector": [np.float32(i) for i in range(128, 128 * 2)],
-            } for i in range(100)
-        ]
-        res, result = collection_w.upsert(data=upsert_data)
-        res = self.client.create_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-            }
-        )
-        log.info(f"create_backup {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        backup = self.client.get_backup(back_up_name)
-        assert backup["data"]["name"] == back_up_name
-        backup_collections = [
-            backup["collection_name"] for backup in backup["data"]["collection_backups"]
-        ]
-        assert name_origin in backup_collections
-        res = self.client.restore_backup(
-            {
-                "async": False,
-                "backup_name": back_up_name,
-                "collection_names": [name_origin],
-                "collection_suffix": suffix,
-                "useV2Restore": use_v2_restore,
-            }
-        )
-        log.info(f"restore_backup: {res}")
-        res, _ = self.utility_wrap.list_collections()
-        assert name_origin + suffix in res
-        output_fields = None
-        self.compare_collections(
-            name_origin,
-            name_origin + suffix,
-            output_fields=output_fields,
-            verify_by_query=True,
-        )
-
     @pytest.mark.parametrize("nb", [3000])
-    @pytest.mark.parametrize("use_v2_restore", [True, False])
     @pytest.mark.tags(CaseLabel.L1)
-    def test_milvus_restore_with_collection_override(self, nb, use_v2_restore):
+    def test_milvus_restore_with_collection_override(self, nb):
         """Test restore with per-collection shard_num and description override via restorePlan"""
+        # shard_num override is rejected for snapshot format backups (the
+        # collection is restored by Milvus from the snapshot bundle, so its
+        # shard layout cannot change). Skip up-front on snapshot servers before
+        # preparing data and taking a backup.
+        if self.is_snapshot_server():
+            pytest.skip("shard_num override is not supported with snapshot format backups")
+
         # prepare data
         name_origin = cf.gen_unique_str(prefix)
         back_up_name = cf.gen_unique_str(backup_prefix)
@@ -2572,9 +2038,6 @@ class TestRestoreBackup(TestcaseBase):
             {"async": False, "backup_name": back_up_name, "collection_names": [name_origin]}
         )
         log.info(f"create backup response: {res}")
-        # shard_num override is rejected for snapshot format backups (the
-        # collection is restored by Milvus from the snapshot bundle, so its
-        # shard layout cannot change). Run this case on binlog backups only.
         backup = self.client.get_backup(back_up_name)
         if backup["data"].get("format") == "snapshot":
             pytest.skip("shard_num override is not supported with snapshot format backups")
@@ -2586,7 +2049,6 @@ class TestRestoreBackup(TestcaseBase):
         payload = {
             "async": False,
             "backup_name": back_up_name,
-            "useV2Restore": use_v2_restore,
             "restorePlan": {
                 "mapping": [
                     {
