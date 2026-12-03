@@ -264,3 +264,43 @@ func TestExist(t *testing.T) {
 		assert.False(t, exist)
 	})
 }
+
+func TestSize(t *testing.T) {
+	t.Run("SumsObjectLengths", func(t *testing.T) {
+		cli := NewMockClient(t)
+		objs := []ObjectAttr{
+			{Key: "a/b/c", Length: 10},
+			{Key: "a/b/d", Length: 20},
+			{Key: "a/b/e", Length: 30},
+		}
+		cli.EXPECT().
+			NewObjectIter(mock.Anything, "a/b", true).
+			Return(NewMockObjectIterator(objs))
+
+		size, err := Size(context.Background(), cli, "a/b")
+		assert.NoError(t, err)
+		assert.Equal(t, int64(60), size)
+	})
+
+	t.Run("EmptyPrefix", func(t *testing.T) {
+		cli := NewMockClient(t)
+		cli.EXPECT().
+			NewObjectIter(mock.Anything, "a/b", true).
+			Return(NewMockObjectIterator(nil))
+
+		size, err := Size(context.Background(), cli, "a/b")
+		assert.NoError(t, err)
+		assert.Equal(t, int64(0), size)
+	})
+
+	t.Run("IterError", func(t *testing.T) {
+		cli := NewMockClient(t)
+		cli.EXPECT().
+			NewObjectIter(mock.Anything, "a/b", true).
+			Return(seqFailingAfter([]ObjectAttr{{Key: "a/b/c", Length: 10}}, assert.AnError))
+
+		size, err := Size(context.Background(), cli, "a/b")
+		assert.ErrorIs(t, err, assert.AnError)
+		assert.Equal(t, int64(0), size)
+	})
+}
