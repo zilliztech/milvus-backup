@@ -20,7 +20,6 @@ class TestE2e(TestcaseBase):
         back_up_name = cf.gen_unique_str(backup_prefix)
         suffix = "_bak"
         per_seg_suffix = "_per_seg"
-        created_backups = [back_up_name]
 
         self.prepare_data(name_origin, nb=1000)
 
@@ -68,52 +67,37 @@ class TestE2e(TestcaseBase):
             name_origin, name_origin + suffix, verify_by_query=True
         )
 
-        # Explicit per_seg strategy requires a binlog-format backup: reuse the
-        # backup directly on 2.6, or take a dedicated binlog backup on 3.0+.
-        per_seg_backup = back_up_name
-        if backup["data"].get("format") == "snapshot":
-            per_seg_backup = cf.gen_unique_str(backup_prefix)
-            created_backups.append(per_seg_backup)
-            binlog_res = self.client.create_backup(
+        # Explicit per_seg strategy restores binlog-format backups (2.6 and older);
+        # 3.0+ servers produce snapshot backups (and master uses Loon _data/ parquet
+        # layout that binlog backups cannot parse).
+        if backup["data"].get("format") != "snapshot":
+            res = self.client.restore_backup(
                 {
                     "async": False,
-                    "backup_name": per_seg_backup,
+                    "backup_name": back_up_name,
                     "collection_names": [name_origin],
-                    "format": "binlog",
+                    "collection_suffix": per_seg_suffix,
+                    "strategy": "per_seg",
                 }
             )
-            assert binlog_res.get("code", 0) == 0
-            assert binlog_res.get("msg") == "success"
+            log.info(f"restore_backup (per_seg): {res}")
+            assert res.get("code", 0) == 0
+            assert res.get("msg") == "success"
+            per_seg_restore_id = res["data"]["id"]
+            assert self.client.get_restore(per_seg_restore_id)["data"]["state_code"] == 2
 
-        res = self.client.restore_backup(
-            {
-                "async": False,
-                "backup_name": per_seg_backup,
-                "collection_names": [name_origin],
-                "collection_suffix": per_seg_suffix,
-                "strategy": "per_seg",
-            }
-        )
-        log.info(f"restore_backup (per_seg): {res}")
-        assert res.get("code", 0) == 0
-        assert res.get("msg") == "success"
-        per_seg_restore_id = res["data"]["id"]
-        assert self.client.get_restore(per_seg_restore_id)["data"]["state_code"] == 2
+            listed, _ = self.utility_wrap.list_collections()
+            assert name_origin + per_seg_suffix in listed
+            self.compare_collections(
+                name_origin, name_origin + per_seg_suffix, verify_by_query=True
+            )
 
-        listed, _ = self.utility_wrap.list_collections()
-        assert name_origin + per_seg_suffix in listed
-        self.compare_collections(
-            name_origin, name_origin + per_seg_suffix, verify_by_query=True
-        )
-
-        for bk in created_backups:
-            del_res = self.client.delete_backup(bk)
-            assert del_res.get("code", 0) == 0
-            assert del_res.get("msg") == "success"
+        del_res = self.client.delete_backup(back_up_name)
+        assert del_res.get("code", 0) == 0
+        assert del_res.get("msg") == "success"
 
         remaining = [r["name"] for r in self.client.list_backup().get("data", [])]
-        for bk in created_backups:
-            assert bk not in remaining
+        assert back_up_name not in remaining
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_milvus_backup_async_and_all_collections(self):
