@@ -1,0 +1,27 @@
+# Adds the Hugging Face Text Embeddings Inference (TEI) service alongside the
+# base standalone deployment for text-embedding function E2E tests.
+#
+# Deploy with:
+#   docker compose -f docker-compose.yml -f docker-compose.tei.yaml up -d --wait
+services:
+  standalone:
+    depends_on:
+      - "text-embeddings"
+
+  text-embeddings:
+    container_name: text-embeddings-inference
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.6
+    environment:
+      - MODEL_ID=sentence-transformers/all-MiniLM-L6-v2
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/embeddings-data:/data
+    ports:
+      - "80:80"
+    command: --model-id sentence-transformers/all-MiniLM-L6-v2
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 5s
+      start_period: 90s
+      start_interval: 2s
+      timeout: 20s
+      retries: 3

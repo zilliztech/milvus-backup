@@ -6,7 +6,6 @@
 # Usage:
 #   Single-stage mode (default): python prepare_data.py
 #   Multi-stage mode: python prepare_data.py --stage 1  # then later: --stage 2
-import time
 import numpy as np
 from pymilvus import (
     connections,
@@ -105,7 +104,6 @@ def main(uri="http://127.0.0.1:19530", token="root:Milvus", stage=None, total_en
             
             # Insert batch data
             hello_milvus.insert(batch_entities)
-            time.sleep(1)  # Add delay to prevent inserting too quickly
             print(f"epoch {j+1}/10")
         hello_milvus.flush()
     else:
@@ -205,7 +203,6 @@ def main(uri="http://127.0.0.1:19530", token="root:Milvus", stage=None, total_en
         batch_size = max(1, num_entities_d // 10)
         for j in range(0, num_entities_d, batch_size):
             hello_milvus_dynamic.insert(rows[j : j + batch_size])
-            time.sleep(1)
         hello_milvus_dynamic.flush()
         print(
             f"Number of entities in hello_milvus_dynamic: {hello_milvus_dynamic.num_entities}"

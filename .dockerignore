@@ -2,3 +2,6 @@
 logs
 tests
 deployment
+/milvus-backup
+/inittarget
+/etcd-schema-verify

@@ -1,13 +1,11 @@
+import argparse
 import time
-import os
 import numpy as np
 from pymilvus import (
+    Collection,
     connections,
     utility,
-    FieldSchema, CollectionSchema, DataType,
-    Collection,
 )
-import argparse
 
 
 def main(uri, token):
@@ -22,49 +20,44 @@ def main(uri, token):
         rng.random((num_entities, dim)),    # field embeddings, supports numpy.ndarray and list
     ]
 
-    ################################################################################
-    # 1. get recovered collection hello_milvus_recover
     print(fmt.format("start connecting to Milvus"))
     print(fmt.format(f"Milvus uri: {uri}"))
     connections.connect("default", uri=uri, token=token)
 
-    recover_collections = ["hello_milvus_recover", "hello_milvus2_recover"]
+    expected_counts = {
+        "hello_milvus_recover": num_entities,
+        "hello_milvus2_recover": num_entities * 2,
+        "hello_milvus_dynamic_recover": num_entities,
+    }
 
-    for recover_collection_name in recover_collections:
+    for recover_collection_name, expected_count in expected_counts.items():
         has = utility.has_collection(recover_collection_name)
         print(f"Does collection {recover_collection_name} exist in Milvus: {has}")
+        assert has, f"{recover_collection_name} not found after restore"
         recover_collection = Collection(recover_collection_name)
         print(recover_collection.schema)
         recover_collection.flush()
 
-        print(f"Number of entities in Milvus: {recover_collection_name} : {recover_collection.num_entities}")  # check the num_entites
+        actual_count = recover_collection.num_entities
+        print(
+            f"Number of entities in Milvus: {recover_collection_name} : {actual_count} "
+            f"(expected: {expected_count})"
+        )
+        assert actual_count == expected_count, (
+            f"{recover_collection_name}: count {actual_count} != expected {expected_count}"
+        )
 
-        ################################################################################
-        # 4. create index
-        # We are going to create an IVF_FLAT index for hello_milvus_recover collection.
-        # create_index() can only be applied to `FloatVector` and `BinaryVector` fields.
         print(fmt.format("Start Creating index IVF_FLAT"))
         index = {
             "index_type": "IVF_FLAT",
             "metric_type": "L2",
             "params": {"nlist": 128},
         }
-
         recover_collection.create_index("embeddings", index)
 
-        ################################################################################
-        # 5. search, query, and hybrid search
-        # After data were inserted into Milvus and indexed, you can perform:
-        # - search based on vector similarity
-        # - query based on scalar filtering(boolean, int, etc.)
-        # - hybrid search based on vector similarity and scalar filtering.
-        #
-
-        # Before conducting a search or a query, you need to load the data in `hello_milvus` into memory.
         print(fmt.format("Start loading"))
         recover_collection.load()
 
-        # -----------------------------------------------------------------------------
         # search based on vector similarity
         print(fmt.format("Start searching based on vector similarity"))
         vectors_to_search = entities[-1][-2:]
@@ -74,41 +67,57 @@ def main(uri, token):
         }
 
         start_time = time.time()
-        result = recover_collection.search(vectors_to_search, "embeddings", search_params, limit=3, output_fields=["random"])
+        result = recover_collection.search(
+            vectors_to_search, "embeddings", search_params, limit=3, output_fields=["random"]
+        )
         end_time = time.time()
 
+        assert len(result) == len(vectors_to_search), f"unexpected search result len: {len(result)}"
         for hits in result:
+            assert len(hits) > 0, f"expected hits for {recover_collection_name}"
             for hit in hits:
                 print(f"hit: {hit}, random field: {hit.entity.get('random')}")
         print(search_latency_fmt.format(end_time - start_time))
 
-        # -----------------------------------------------------------------------------
-        # query based on scalar filtering(boolean, int, etc.)
+        # query based on scalar filtering
         print(fmt.format("Start querying with `random > 0.5`"))
 
         start_time = time.time()
         result = recover_collection.query(expr="random > 0.5", output_fields=["random", "embeddings"])
         end_time = time.time()
 
+        assert len(result) > 0, f"expected non-empty query result for {recover_collection_name}"
         print(f"query result:\n-{result[0]}")
         print(search_latency_fmt.format(end_time - start_time))
 
-        # -----------------------------------------------------------------------------
+        if recover_collection_name == "hello_milvus_dynamic_recover":
+            dyn_rows = recover_collection.query(
+                expr="pk == 42", output_fields=["pk", "extra_int", "extra_str"]
+            )
+            assert len(dyn_rows) == 1, f"expected pk=42 in {recover_collection_name}, got {dyn_rows}"
+            assert dyn_rows[0].get("extra_int") == 42, f"unexpected extra_int: {dyn_rows[0]}"
+            assert dyn_rows[0].get("extra_str") == "dyn_42", f"unexpected extra_str: {dyn_rows[0]}"
+
         # hybrid search
         print(fmt.format("Start hybrid searching with `random > 0.5`"))
 
         start_time = time.time()
-        result = recover_collection.search(vectors_to_search, "embeddings", search_params, limit=3, expr="random > 0.5", output_fields=["random"])
+        result = recover_collection.search(
+            vectors_to_search,
+            "embeddings",
+            search_params,
+            limit=3,
+            expr="random > 0.5",
+            output_fields=["random"],
+        )
         end_time = time.time()
 
         for hits in result:
+            assert len(hits) > 0, f"expected hybrid search hits for {recover_collection_name}"
             for hit in hits:
                 print(f"hit: {hit}, random field: {hit.entity.get('random')}")
         print(search_latency_fmt.format(end_time - start_time))
 
-        ###############################################################################
-        # 7. drop collection
-        # Finally, drop the hello_milvus, hello_milvus_recover collection
         print(fmt.format(f"Drop collection {recover_collection_name}"))
         utility.drop_collection(recover_collection_name)
 
@@ -166,8 +175,13 @@ def main_l0(uri, token):
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description="verify data")
     args.add_argument("--uri", type=str, default="http://127.0.0.1:19530", help="Milvus server uri")
-    args.add_argument("--token",type=str, default="root:Milvus", help="Milvus server token")
-    args.add_argument("--scenario", choices=["base", "l0"], default="base", help="base: hello_milvus_recover / hello_milvus2_recover. l0: hello_milvus_l0_recover, restored from an l0compacted backup.")
+    args.add_argument("--token", type=str, default="root:Milvus", help="Milvus server token")
+    args.add_argument(
+        "--scenario",
+        choices=["base", "l0"],
+        default="base",
+        help="base: hello_milvus_recover / hello_milvus2_recover / hello_milvus_dynamic_recover. l0: hello_milvus_l0_recover, restored from an l0compacted backup.",
+    )
     args = args.parse_args()
     if args.scenario == "base":
         main(args.uri, args.token)
