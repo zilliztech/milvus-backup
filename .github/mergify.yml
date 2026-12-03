@@ -33,22 +33,12 @@ pull_request_rules:
         add:
           - ci-passed
 
+  # Keep this pattern in sync with `paths-ignore` in .github/workflows/main.yaml
+  # (**/*.md, docs/**, scripts/**, .github/mergify.yml).
   - name: Test passed for non-code changed
     conditions:
       - base~=^(main|v0\.5)$
-      - or:
-        - -files~=^(?!.*\.(md)).*$
-        - -files~=^(?!docs\/).+
-        - -files~=^(?!scripts\/).+
-    actions:
-      label:
-        add:
-          - ci-passed
-
-  - name: Test passed for mergify changed
-    conditions:
-      - base~=^(main|v0\.5)$
-      - -files~=^(?!\.github\/mergify\.yml).*$
+      - -files~=^(?!.*\.md$)(?!docs/)(?!scripts/)(?!\.github/mergify\.yml$).+
     actions:
       label:
         add:
@@ -106,11 +96,13 @@ pull_request_rules:
         remove:
           - do-not-merge/missing-related-issue
 
+  # Keep this pattern in sync with `paths-ignore` in .github/workflows/main.yaml
+  # so any push touching CI-triggering files clears stale `ci-passed` until `CI summary` passes.
   - name: Remove ci-passed label when CI fails
     conditions:
       - label!=manual-pass
       - base~=^(main|v0\.5)$
-      - files~=^(?=.*((\.(go|h|cpp)|CMakeLists.txt))).*$
+      - files~=^(?!.*\.md$)(?!docs/)(?!scripts/)(?!\.github/mergify\.yml$).+
       - check-success!=CI summary
     actions:
       label:
