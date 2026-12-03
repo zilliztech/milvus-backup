@@ -105,6 +105,7 @@ class TestRestoreSecondary(TestcaseBase):
                         for row in collection.query(
                             expr=f"{ct.default_int64_field_name} >= 0",
                             output_fields=[ct.default_int64_field_name],
+                            timeout=10,
                         )
                     }
                     # prepare_data inserts int64 primary keys 0..nb-1, so a partial

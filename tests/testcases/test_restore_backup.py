@@ -191,49 +191,49 @@ class TestRestoreBackup(TestcaseBase):
         # prepare data
         self._connect()
         names_origin = []
-        for i in range(2):
-            db_name = cf.gen_unique_str("db")
-            db.create_database(db_name)
-            db.using_database(db_name)
-            collection_name = cf.gen_unique_str(prefix)
-            self.prepare_data(
-                name=collection_name,
-                db_name=db_name,
-                nb=3000,
-                is_binary=False,
-                auto_id=True,
-                check_function=False,
-            )
-            assert collection_name in self.utility_wrap.list_collections()[0]
-            names_origin.append(f"{db_name}.{collection_name}")
-        log.info(f"name_origin:{names_origin}")
-        # create backup
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        payload = {
-            "async": False,
-            "backup_name": back_up_name,
-            "collection_names": names_origin,
-        }
-        log.info(f"payload: {payload}")
-        res = self.client.create_backup(payload)
-        log.info(f"create backup response: {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        payload = {
-            "async": False,
-            "backup_name": back_up_name,
-            # "collection_names": names_origin,
-            "collection_suffix": suffix,
-        }
-        log.info(f"restore payload: {payload}")
-        res = self.client.restore_backup(payload)
-        log.info(f"restore_backup: {res}")
         try:
+            for i in range(2):
+                db_name = cf.gen_unique_str("db")
+                db.create_database(db_name)
+                db.using_database(db_name)
+                collection_name = cf.gen_unique_str(prefix)
+                self.prepare_data(
+                    name=collection_name,
+                    db_name=db_name,
+                    nb=3000,
+                    is_binary=False,
+                    auto_id=True,
+                    check_function=False,
+                )
+                assert collection_name in self.utility_wrap.list_collections()[0]
+                names_origin.append(f"{db_name}.{collection_name}")
+            log.info(f"name_origin:{names_origin}")
+            # create backup
+            back_up_name = cf.gen_unique_str(backup_prefix)
+            payload = {
+                "async": False,
+                "backup_name": back_up_name,
+                "collection_names": names_origin,
+            }
+            log.info(f"payload: {payload}")
+            res = self.client.create_backup(payload)
+            log.info(f"create backup response: {res}")
+            res = self.client.list_backup()
+            log.info(f"list_backup {res}")
+            if "data" in res:
+                all_backup = [r["name"] for r in res["data"]]
+            else:
+                all_backup = []
+            assert back_up_name in all_backup
+            payload = {
+                "async": False,
+                "backup_name": back_up_name,
+                # "collection_names": names_origin,
+                "collection_suffix": suffix,
+            }
+            log.info(f"restore payload: {payload}")
+            res = self.client.restore_backup(payload)
+            log.info(f"restore_backup: {res}")
             for name in names_origin:
                 db_name = name.split(".")[0]
                 collection_name = name.split(".")[1]
@@ -480,63 +480,63 @@ class TestRestoreBackup(TestcaseBase):
         self._connect()
         names_origin = []
         db_collections = defaultdict(list)
-        for i in range(2):
-            db_name = cf.gen_unique_str("db")
-            db.create_database(db_name)
-            db.using_database(db_name)
-            for j in range(2):
-                collection_name = cf.gen_unique_str(prefix)
-                self.prepare_data(
-                    name=collection_name,
-                    db_name=db_name,
-                    nb=3000,
-                    is_binary=False,
-                    auto_id=True,
-                )
-                assert collection_name in self.utility_wrap.list_collections()[0]
-                names_origin.append(f"{db_name}.{collection_name}")
-                db_collections[db_name].append(collection_name)
-        db_collections = dict(db_collections)
-        log.info(f"db_collections:{db_collections}")
-        log.info(f"name_origin:{names_origin}")
-        # create backup
-        back_up_name = cf.gen_unique_str(backup_prefix)
-        payload = {
-            "async": False,
-            "backup_name": back_up_name,
-            "db_collections": json.dumps(db_collections)
-            if str_json
-            else db_collections,
-        }
-        log.info(f"payload: {payload}")
-        res = self.client.create_backup(payload)
-        log.info(f"create backup response: {res}")
-        res = self.client.list_backup()
-        log.info(f"list_backup {res}")
-        if "data" in res:
-            all_backup = [r["name"] for r in res["data"]]
-        else:
-            all_backup = []
-        assert back_up_name in all_backup
-        if drop_db:
-            # delete db to check that restore can create db if not exist
-            for db_name in db_collections:
-                db.using_database(db_name)
-                all_collections = list_collections()
-                for c in all_collections:
-                    collection = Collection(name=c)
-                    collection.drop()
-                db.drop_database(db_name)
-        payload = {
-            "async": False,
-            "backup_name": back_up_name,
-            "db_collections": db_collections,
-            "collection_suffix": suffix,
-        }
-        log.info(f"restore payload: {payload}")
-        res = self.client.restore_backup(payload)
-        log.info(f"restore_backup: {res}")
         try:
+            for i in range(2):
+                db_name = cf.gen_unique_str("db")
+                db.create_database(db_name)
+                db.using_database(db_name)
+                for j in range(2):
+                    collection_name = cf.gen_unique_str(prefix)
+                    self.prepare_data(
+                        name=collection_name,
+                        db_name=db_name,
+                        nb=3000,
+                        is_binary=False,
+                        auto_id=True,
+                    )
+                    assert collection_name in self.utility_wrap.list_collections()[0]
+                    names_origin.append(f"{db_name}.{collection_name}")
+                    db_collections[db_name].append(collection_name)
+            db_collections = dict(db_collections)
+            log.info(f"db_collections:{db_collections}")
+            log.info(f"name_origin:{names_origin}")
+            # create backup
+            back_up_name = cf.gen_unique_str(backup_prefix)
+            payload = {
+                "async": False,
+                "backup_name": back_up_name,
+                "db_collections": json.dumps(db_collections)
+                if str_json
+                else db_collections,
+            }
+            log.info(f"payload: {payload}")
+            res = self.client.create_backup(payload)
+            log.info(f"create backup response: {res}")
+            res = self.client.list_backup()
+            log.info(f"list_backup {res}")
+            if "data" in res:
+                all_backup = [r["name"] for r in res["data"]]
+            else:
+                all_backup = []
+            assert back_up_name in all_backup
+            if drop_db:
+                # delete db to check that restore can create db if not exist
+                for db_name in db_collections:
+                    db.using_database(db_name)
+                    all_collections = list_collections()
+                    for c in all_collections:
+                        collection = Collection(name=c)
+                        collection.drop()
+                    db.drop_database(db_name)
+            payload = {
+                "async": False,
+                "backup_name": back_up_name,
+                "db_collections": db_collections,
+                "collection_suffix": suffix,
+            }
+            log.info(f"restore payload: {payload}")
+            res = self.client.restore_backup(payload)
+            log.info(f"restore_backup: {res}")
             for name in names_origin:
                 db_name = name.split(".")[0]
                 collection_name = name.split(".")[1]

@@ -25,7 +25,11 @@ class TestRestoreBackupWithRbac(TestcaseBase):
 
     def teardown_method(self, method):
         """Cleanup method that runs after each test"""
-        # Clean up collections
+        for name in self.collection_names:
+            try:
+                self.milvus_client.drop_collection(name)
+            except Exception as e:
+                log.debug(f"drop collection {name} skipped: {e}")
         log.info("clean roles")
         self.clean_rbac(self.milvus_client)
 
@@ -191,8 +195,9 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         self.privilege_groups.extend([privilege_group_name])
 
         # Create a simple collection for testing
+        restore_suffix = f"_{cf.gen_unique_str('bak')}"
         collection_name = f"{prefix}_{cf.gen_unique_str()}"
-        self.collection_names.extend([collection_name, collection_name + suffix])
+        self.collection_names.extend([collection_name, collection_name + restore_suffix])
         dim = 8
         schema: CollectionSchema = MilvusClient.create_schema(
             auto_id=False,
@@ -227,11 +232,12 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         log.info("List RBAC after drop and before restore, expected to be only build in parts")
         self.list_rbac(self.milvus_client)
 
-        # Restore backup
+        # Restore backup with a unique suffix so pre-existing collections on the
+        # cluster cannot collide on *_bak during an unscoped restore.
         payload = {
             "async": False,
             "backup_name": backup_name,
-            "collection_suffix": suffix,
+            "collection_suffix": restore_suffix,
             "rbac": True
         }
         t0 = time.time()
@@ -240,7 +246,11 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         t1 = time.time()
         log.info(f"restore cost time: {t1 - t0}")
         assert res["msg"] == "success"
-        assert collection_name + suffix in self.milvus_client.list_collections()
+        existing = self.milvus_client.list_collections()
+        for c in existing:
+            if c.endswith(restore_suffix) and c not in self.collection_names:
+                self.collection_names.append(c)
+        assert collection_name + restore_suffix in existing
 
         # Verify RBAC configuration
         log.info("list RBAC after restore, expected to be the same as before drop")
