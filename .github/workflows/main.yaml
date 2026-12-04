@@ -1696,7 +1696,7 @@ jobs:
 
 
   test-backup-restore-api:
-    name: Backup and restore api
+    name: Backup and restore api (${{ matrix.image_tag }}, ${{ matrix.suite }})
     runs-on: ubuntu-latest
     needs: build
     # Master legs do not gate CI (see cross-version for the rationale).
@@ -1704,15 +1704,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        deploy_tools: [docker-compose]
-        milvus_mode: [standalone]
         image_tag: [master-latest, 3.0-latest, 2.6-latest]
-        case_tag: [L0, L1, L2, MASTER, RELEASE, RBAC]
-        # MASTER-tagged cases cover features that landed in 3.0 (MinHash
-        # functions), so they run on master and 3.0 but not on 2.6.
-        exclude:
-          - image_tag: 2.6-latest
-            case_tag: MASTER
+        suite: [e2e, rbac]
 
     steps:
       - uses: actions/checkout@v7
@@ -1739,7 +1732,6 @@ jobs:
           cat configs/backup.yaml || true
 
       - name: Install dependency
-
         timeout-minutes: 5
         working-directory: tests
         shell: bash
@@ -1747,16 +1739,15 @@ jobs:
           pip install -r requirements.txt --trusted-host https://test.pypi.org
 
       - name: Milvus deploy
-
         timeout-minutes: 15
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
           compose_args=(-f docker-compose.yml)
-          if [ "${{ matrix.case_tag }}" == "MASTER" ] || [ "${{ matrix.case_tag }}" == "RELEASE" ]; then
-            compose_args+=(-f docker-compose.tei.yaml)
-          elif [ "${{ matrix.case_tag }}" == "RBAC" ]; then
+          if [ "${{ matrix.suite }}" == "rbac" ]; then
             compose_args+=(-f docker-compose.rbac.yaml)
+          else
+            compose_args+=(-f docker-compose.tei.yaml)
           fi
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
@@ -1792,41 +1783,49 @@ jobs:
           exit 1
 
       - name: Run test
-        timeout-minutes: 120
+        timeout-minutes: 30
         shell: bash
         working-directory: tests
         run: |
-          if [ ${{ matrix.case_tag }} == "RBAC" ]; then
-            pytest -s -v --tags ${{ matrix.case_tag }}
+          if [ "${{ matrix.suite }}" == "rbac" ]; then
+            pytest -s -v --tags RBAC
           else
-            pytest -s -v --tags ${{ matrix.case_tag }} -n 4 --tei_endpoint http://text-embeddings:80
+            # MASTER-tagged cases cover features that landed in 3.0 (MinHash
+            # functions), so they run on master and 3.0 but not on 2.6.
+            tags=(L0 L1 L2 RELEASE)
+            if [ "${{ matrix.image_tag }}" != "2.6-latest" ]; then
+              tags+=(MASTER)
+            fi
+            pytest -s -v --tags "${tags[@]}" -n 4 --tei_endpoint http://text-embeddings:80
           fi
 
       - name: Get Milvus status
+        if: ${{ always() }}
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
-          sudo docker compose -f docker-compose.yml ps -a || true
+          sudo docker ps -a || true
 
       - name: Export Milvus logs
         if: ${{ always() }}
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
-
-          if [ ${{ matrix.deploy_tools}} == "docker-compose" ]; then
-            bash ../../scripts/export_log_docker.sh logs
+          bash ../../scripts/export_log_docker.sh logs
+          sudo docker ps -a > logs/docker_ps.txt 2>&1 || true
+          if [ "${{ matrix.suite }}" == "e2e" ]; then
+            sudo docker logs text-embeddings-inference > logs/text-embeddings-inference.log 2>&1 || true
           fi
 
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
-          name: api-test-logs-${{ matrix.deploy_tools }}-${{ matrix.milvus_mode }}-${{ matrix.image_tag }}-${{ matrix.case_tag }}
+          name: api-test-logs-docker-compose-standalone-${{ matrix.image_tag }}-${{ matrix.suite }}
           path: |
             ./logs
             ./server.log
-            deployment/${{ matrix.milvus_mode }}/logs
+            deployment/standalone/logs
 
   ci-summary:
     name: CI summary
