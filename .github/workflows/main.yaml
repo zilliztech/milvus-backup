@@ -97,29 +97,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  test-backup-restore-cross-version:
+  test-backup-restore-cross-version-source:
     needs: build
-    name: Backup and restore cross version
+    name: Backup cross-version source (${{ matrix.source_image_tag }})
     runs-on: ubuntu-latest
-    # Master is the 3.1 dev line: its legs run for signal but do not gate CI.
-    # Only the released lines (3.0, 2.6, and the fixed old sources) must pass.
-    # A failed master leg is marked green here; check the Actions UI for its
-    # real result.
-    continue-on-error: ${{ matrix.target_image_tag == 'master-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        deploy_tools: [docker-compose]
-        milvus_mode: [standalone]
-        another_milvus_mode: [standalone]
         source_image_tag: [v2.2.16, v2.3.22, v2.4.23, v2.5.20, 2.6-latest]
-        # 3.0-latest resolves to the newest nightly image of the milvus 3.0
-        # branch (tags look like 3.0-20261021-<sha>; there is no literal
-        # "3.0-latest" tag on Docker Hub). master-latest is the 3.1 dev line.
-        target_image_tag: [master-latest, 3.0-latest, 2.6-latest]
-        exclude:
-          - source_image_tag: 2.6-latest
-            target_image_tag: 2.6-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -137,8 +122,8 @@ jobs:
 
       - name: Make binaries executable
         run: chmod +x milvus-backup
-      - name: Install dependency
 
+      - name: Install dependency
         timeout-minutes: 5
         working-directory: tests
         shell: bash
@@ -148,7 +133,7 @@ jobs:
       - name: Milvus deploy
         timeout-minutes: 15
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.source_image_tag }}) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
@@ -157,10 +142,62 @@ jobs:
           sudo docker compose -f docker-compose.yml up -d --wait
           sudo docker compose -f docker-compose.yml ps -a
 
-      - name: Export docker-compose status after deploy
-        if: ${{ always() }}
+      - name: Prepare data
+        timeout-minutes: 5
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        run: |
+          python example/prepare_data.py
+
+      # The 2.6 source also prepares delete-only (L0) segments so downstream
+      # 3.0+ target jobs can exercise `l0compact` before restoring (3.0+
+      # rejects L0 import by default) while 2.6 targets restore L0 directly.
+      # The unwashed restore on 3.0+ is deliberately not run: its rejection is
+      # the server's fail-closed guard, not something this job needs to assert.
+      - name: Prepare L0 data
+        if: ${{ matrix.source_image_tag == '2.6-latest' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python example/prepare_data.py --scenario l0
+
+      - name: Backup, same-version restore, archive, and delete
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="${{ matrix.source_image_tag }}"
+          backup_name="src_${src//[.-]/_}"
+
+          ./milvus-backup check
+          ./milvus-backup list
+          ./milvus-backup create -n "${backup_name}"
+          ./milvus-backup list
+
+          ./milvus-backup restore -n "${backup_name}" -s _recover
+          python example/verify_data.py
+          if [ "${src}" = "2.6-latest" ]; then
+            python example/verify_data.py --scenario l0
+          fi
+
+          sudo tar -czf "cross-version-backup-${src}.tar.gz" \
+            -C deployment/standalone/volumes/minio/a-bucket/backup "${backup_name}"
+          sudo chown "$(id -u):$(id -g)" "cross-version-backup-${src}.tar.gz"
+
+          ./milvus-backup delete -n "${backup_name}"
+          ./milvus-backup list
+
+      - name: Upload backup artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: cross-version-backup-${{ matrix.source_image_tag }}
+          path: cross-version-backup-${{ matrix.source_image_tag }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Export logs on failure
+        if: ${{ failure() }}
+        shell: bash
+        working-directory: deployment/standalone
         run: |
           echo "=== Docker Compose Status ==="
           sudo docker compose -f docker-compose.yml ps -a || true
@@ -169,85 +206,60 @@ jobs:
           echo "=== All Containers Status ==="
           sudo docker ps -a || true
 
-      - name: Prepare data
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/prepare_data.py
+  test-backup-restore-cross-version:
+    needs:
+      - build
+      - test-backup-restore-cross-version-source
+    name: Restore cross-version & cli (${{ matrix.target_image_tag }})
+    runs-on: ubuntu-latest
+    # Master is the 3.1 dev line: its legs run for signal but do not gate CI.
+    # Only the released lines (3.0, 2.6, and the fixed old sources) must pass.
+    # A failed master leg is marked green here; check the Actions UI for its
+    # real result.
+    continue-on-error: ${{ matrix.target_image_tag == 'master-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.0-latest resolves to the newest nightly image of the milvus 3.0
+        # branch (tags look like 3.0-20261021-<sha>; there is no literal
+        # "3.0-latest" tag on Docker Hub). master-latest is the 3.1 dev line.
+        target_image_tag: [master-latest, 3.0-latest, 2.6-latest]
 
-      # The 2.6 -> 3.0+ legs also cover the L0 path: 2.6 backs up delete-only
-      # segments, 3.0 (and master) rejects L0 import by default, so the target
-      # restores a copy with the L0 deletes folded into per-segment deltalogs
-      # by l0compact.
-      # The unwashed restore is deliberately not run: its rejection is the
-      # server's fail-closed guard, not something this job needs to assert.
-      - name: Prepare L0 data
-        if: ${{ matrix.source_image_tag == '2.6-latest' && matrix.target_image_tag != '2.6-latest' }}
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/prepare_data.py --scenario l0
+    steps:
+      - uses: actions/checkout@v7
 
-      - name: List MinIO files before backup
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          sudo apt-get install -y tree > /dev/null 2>&1 || true
-          echo "=== MinIO volume tree (before backup) ==="
-          sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+          cache: pip
 
-      - name: Backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup check
-          ./milvus-backup list
-          ./milvus-backup create -n my_backup
-          ./milvus-backup list
-      - name: Restore backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup -s _recover
-      - name: Verify data
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries
 
-      - name: List MinIO files after backup
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          echo "=== MinIO volume tree (after backup) ==="
-          sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
+      - name: Download source backups
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cross-version-backup-*
+          merge-multiple: true
+          path: source-backups
 
-      - name: Save Backup
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
+
+      - name: Install dependency
         timeout-minutes: 5
+        working-directory: tests
         shell: bash
         run: |
-          sudo cp -r deployment/${{ matrix.milvus_mode }}/volumes/minio/a-bucket/backup ${{ matrix.milvus_mode }}-backup
+          pip install -r requirements.txt --trusted-host https://test.pypi.org
 
-      - name: delete backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup delete -n my_backup
-          ./milvus-backup list
-
-      - name: Uninstall Milvus
-        timeout-minutes: 5
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          sudo docker compose -f docker-compose.yml down
-          sudo rm -rf volumes
-
-      - name: Deploy Another Milvus
+      - name: Milvus deploy
         timeout-minutes: 15
         shell: bash
-        working-directory: deployment/${{ matrix.another_milvus_mode }}
+        working-directory: deployment/standalone
         run: |
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.target_image_tag }}) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
@@ -257,10 +269,100 @@ jobs:
           sudo docker compose -f docker-compose.yml up -d --wait
           sudo docker compose -f docker-compose.yml ps -a
 
-      - name: Export docker-compose status after another deploy
-        if: ${{ always() }}
+      - name: Stage source backups into MinIO
+        timeout-minutes: 5
         shell: bash
-        working-directory: deployment/${{ matrix.another_milvus_mode }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p deployment/standalone/volumes/minio/a-bucket/backup
+          for src in v2.2.16 v2.3.22 v2.4.23 v2.5.20 2.6-latest; do
+            tarball="source-backups/cross-version-backup-${src}.tar.gz"
+            test -f "${tarball}"
+            sudo tar -xzf "${tarball}" -C deployment/standalone/volumes/minio/a-bucket/backup
+          done
+          sudo chmod -R 777 deployment/standalone/volumes/minio/a-bucket/backup
+          ./milvus-backup list
+
+      # Restore every source version sequentially into this target Milvus.
+      # verify_data.py drops every *_recover collection after verifying counts
+      # and queries, and we assert an empty collection list between iterations
+      # so no state can leak across source versions.
+      # On 3.0+ targets, the 2.6-latest backup carries L0 delete-only segments
+      # that 3.0+ rejects by default, so l0compact folds them first.
+      # On 2.6-latest target, restoring src_2_6_latest also covers fresh-instance
+      # same-version CLI restore (formerly test-backup-restore-cli).
+      - name: Restore and verify all source backups
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target_image_tag }}"
+          for src in v2.2.16 v2.3.22 v2.4.23 v2.5.20 2.6-latest; do
+            backup_name="src_${src//[.-]/_}"
+            echo "=== Restoring ${src} (${backup_name}) -> ${target} ==="
+            if [ "${src}" = "2.6-latest" ] && [ "${target}" != "2.6-latest" ]; then
+              ./milvus-backup l0compact -n "${backup_name}" -o "${backup_name}_l0c"
+              ./milvus-backup restore -n "${backup_name}_l0c" -s _recover
+              python example/verify_data.py
+              python example/verify_data.py --scenario l0
+            else
+              ./milvus-backup restore -n "${backup_name}" -s _recover
+              python example/verify_data.py
+              if [ "${src}" = "2.6-latest" ]; then
+                python example/verify_data.py --scenario l0
+              fi
+            fi
+
+            python - <<'EOF'
+          from pymilvus import connections, utility
+
+          connections.connect("default", uri="http://127.0.0.1:19530", token="root:Milvus")
+          colls = utility.list_collections()
+          assert not colls, f"leftover collections after verify: {colls}"
+          EOF
+          done
+
+      # 2.6-latest already exercises same-version CLI create/restore/delete in
+      # the source job plus fresh-instance restore above. Run the same-version
+      # CLI round-trip (including restore after dropping source collections) for
+      # 3.0-latest and master-latest here so test-backup-restore-cli is fully
+      # absorbed with zero coverage loss.
+      - name: Same-version CLI backup and restore
+        if: ${{ matrix.target_image_tag != '2.6-latest' }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          python example/prepare_data.py
+          ./milvus-backup check
+          ./milvus-backup list
+          ./milvus-backup create -n my_backup
+          ./milvus-backup list
+
+          # In-place restore alongside source collections
+          ./milvus-backup restore -n my_backup -s _recover
+          python example/verify_data.py
+
+          # Drop source collections to prove restore is self-contained without them
+          python - <<'EOF'
+          from pymilvus import connections, utility
+
+          connections.connect("default", uri="http://127.0.0.1:19530", token="root:Milvus")
+          for name in ["hello_milvus", "hello_milvus2", "hello_milvus_dynamic"]:
+              utility.drop_collection(name)
+          colls = utility.list_collections()
+          assert not colls, f"leftover collections after drop: {colls}"
+          EOF
+          ./milvus-backup restore -n my_backup -s _recover
+          python example/verify_data.py
+
+          ./milvus-backup delete -n my_backup
+          ./milvus-backup list
+
+      - name: Export logs on failure
+        if: ${{ failure() }}
+        shell: bash
+        working-directory: deployment/standalone
         run: |
           echo "=== Docker Compose Status ==="
           sudo docker compose -f docker-compose.yml ps -a || true
@@ -268,56 +370,6 @@ jobs:
           sudo docker compose -f docker-compose.yml logs standalone || true
           echo "=== All Containers Status ==="
           sudo docker ps -a || true
-
-      - name: Copy Backup to Another Milvus
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          sudo mkdir -p deployment/${{ matrix.another_milvus_mode }}/volumes/minio/a-bucket/backup
-          sudo cp -r ${{ matrix.milvus_mode }}-backup/my_backup deployment/${{ matrix.another_milvus_mode }}/volumes/minio/a-bucket/backup
-
-      - name: List backup from another Milvus
-        timeout-minutes: 5
-        working-directory: deployment/${{ matrix.another_milvus_mode }}/volumes/minio
-        shell: bash
-        run: |
-          pwd
-          ls -l
-          tree
-
-      - name: Compact L0 segments
-        if: ${{ matrix.source_image_tag == '2.6-latest' && matrix.target_image_tag != '2.6-latest' }}
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup l0compact -n my_backup -o my_backup_l0c
-
-      - name: Restore backup from another Milvus
-        if: ${{ matrix.source_image_tag != '2.6-latest' || matrix.target_image_tag == '2.6-latest' }}
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup -s _recover
-
-      - name: Restore L0-compacted backup from another Milvus
-        if: ${{ matrix.source_image_tag == '2.6-latest' && matrix.target_image_tag != '2.6-latest' }}
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup_l0c -s _recover
-
-      - name: Verify data from another Milvus
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py
-
-      - name: Verify L0 data from another Milvus
-        if: ${{ matrix.source_image_tag == '2.6-latest' && matrix.target_image_tag != '2.6-latest' }}
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py --scenario l0
 
   test-backup-restore-local-storage:
     needs: build
@@ -660,181 +712,6 @@ jobs:
           echo "=== MinIO volume tree (after backup) ==="
           sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
 
-
-  test-backup-restore-cli:
-    needs: build
-    name: Backup and restore cli
-    runs-on: ubuntu-latest
-    # Master legs do not gate CI (see cross-version for the rationale).
-    continue-on-error: ${{ matrix.image_tag == 'master-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        deploy_tools: [docker-compose]
-        milvus_mode: [standalone]
-        another_milvus_mode: [standalone]
-        image_tag: [master-latest, 3.0-latest, 2.6-latest]
-        # mq_type: [pulsar, kafka]  # TODO: add pulsar and kafka
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.10'
-          cache: pip
-
-      - name: Download binaries
-        uses: actions/download-artifact@v8
-        with:
-          name: binaries
-
-      - name: Make binaries executable
-        run: chmod +x milvus-backup
-      - name: Install dependency
-
-        timeout-minutes: 5
-        working-directory: tests
-        shell: bash
-        run: |
-          pip install -r requirements.txt --trusted-host https://test.pypi.org
-
-      - name: Milvus deploy
-
-        timeout-minutes: 15
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
-          yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
-          cat custom_config.yaml || true
-          mkdir -p volumes/etcd volumes/minio volumes/milvus
-          sudo chmod -R 777 volumes
-          sudo docker compose -f docker-compose.yml up -d --wait
-          sudo docker compose -f docker-compose.yml ps -a
-
-      - name: Export docker-compose status after deploy
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          echo "=== Docker Compose Status ==="
-          sudo docker compose -f docker-compose.yml ps -a || true
-          echo "=== Standalone Container Full Logs ==="
-          sudo docker compose -f docker-compose.yml logs standalone || true
-          echo "=== All Containers Status ==="
-          sudo docker ps -a || true
-
-      - name: Prepare data
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/prepare_data.py
-
-      - name: List MinIO files before backup
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          sudo apt-get install -y tree > /dev/null 2>&1 || true
-          echo "=== MinIO volume tree (before backup) ==="
-          sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
-
-      - name: Backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup check
-          ./milvus-backup list
-          ./milvus-backup create -n my_backup
-          ./milvus-backup list
-      - name: Restore backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup -s _recover
-      - name: Verify data
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py
-
-      - name: List MinIO files after backup
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          echo "=== MinIO volume tree (after backup) ==="
-          sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
-
-      - name: Save Backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          sudo cp -r deployment/${{ matrix.milvus_mode }}/volumes/minio/a-bucket/backup ${{ matrix.milvus_mode }}-backup
-
-      - name: delete backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup delete -n my_backup
-          ./milvus-backup list
-
-      - name: Uninstall Milvus
-        timeout-minutes: 5
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          sudo docker compose -f docker-compose.yml down
-          sudo rm -rf volumes
-
-      - name: Deploy Another Milvus
-        timeout-minutes: 15
-        shell: bash
-        working-directory: deployment/${{ matrix.another_milvus_mode }}
-        run: |
-          mkdir -p volumes/etcd volumes/minio volumes/milvus
-          sudo chmod -R 777 volumes
-          sudo docker compose -f docker-compose.yml up -d --wait
-          sudo docker compose -f docker-compose.yml ps -a
-
-      - name: Export docker-compose status after another deploy
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.another_milvus_mode }}
-        run: |
-          echo "=== Docker Compose Status ==="
-          sudo docker compose -f docker-compose.yml ps -a || true
-          echo "=== Standalone Container Full Logs ==="
-          sudo docker compose -f docker-compose.yml logs standalone || true
-          echo "=== All Containers Status ==="
-          sudo docker ps -a || true
-
-      - name: Copy Backup to Another Milvus
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          sudo mkdir -p deployment/${{ matrix.another_milvus_mode }}/volumes/minio/a-bucket/backup
-          sudo cp -r ${{ matrix.milvus_mode }}-backup/my_backup deployment/${{ matrix.another_milvus_mode }}/volumes/minio/a-bucket/backup
-
-      - name: List backup from another Milvus
-        timeout-minutes: 5
-        working-directory: deployment/${{ matrix.another_milvus_mode }}/volumes/minio
-        shell: bash
-        run: |
-          pwd
-          ls -l
-          tree
-      - name: Restore backup from another Milvus
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup -s _recover
-      - name: Verify data from another Milvus
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py
 
   test-backup-restore-loonffi:
     needs: build
@@ -1834,10 +1711,10 @@ jobs:
       - lint
       - unit-test-go
       - build
+      - test-backup-restore-cross-version-source
       - test-backup-restore-cross-version
       - test-backup-restore-local-storage
       - test-backup-restore-after-upgrade
-      - test-backup-restore-cli
       - test-backup-restore-loonffi
       - test-backup-restore-secondary
       - test-backup-restore-secondary-api
