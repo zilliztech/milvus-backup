@@ -253,79 +253,25 @@ class TestRestoreNullableVector(TestcaseBase):
                     f"{dst_by_id[i][vec_field]!r}"
                 )
 
-    @pytest.mark.tags(CaseLabel.L1)
-    def test_restore_nullable_vector_search_skips_null(self):
-        """Search on the restored nullable vector should skip NULL rows."""
-        self._connect()
-        collection_name = cf.gen_unique_str(PREFIX)
-        backup_name = cf.gen_unique_str(BACKUP_PREFIX)
-        vec_field = "embedding"
-        dim = 64
-        nb = 100
-        non_null_count = nb // 2
-
-        schema = self.milvus_client.create_schema(auto_id=False, enable_dynamic_field=False)
-        schema.add_field("id", DataType.INT64, is_primary=True)
-        schema.add_field(vec_field, DataType.FLOAT_VECTOR, dim=dim, nullable=True)
-        self.milvus_client.create_collection(collection_name=collection_name, schema=schema)
-
-        rng = np.random.default_rng(seed=42)
-        rows = []
-        for i in range(nb):
-            rows.append({
-                "id": i,
-                vec_field: [np.float32(x) for x in rng.random(dim)] if i % 2 == 0 else None,
-            })
-        self.milvus_client.insert(collection_name=collection_name, data=rows)
-        _flush(self.milvus_client, collection_name)
-
-        res = self.client.create_backup({
-            "async": False,
-            "backup_name": backup_name,
-            "collection_names": [collection_name],
-        })
-        assert res.get("msg", "") == "success", f"create_backup failed: {res}"
-        res = self.client.restore_backup({
-            "async": False,
-            "backup_name": backup_name,
-            "collection_names": [collection_name],
-            "collection_suffix": SUFFIX,
-        })
-        assert res.get("msg", "") == "success", f"restore_backup failed: {res}"
-
-        restored = collection_name + SUFFIX
-        # Build index + load on the restored collection so we can search.
-        index_params = self.milvus_client.prepare_index_params()
-        index_params.add_index(
-            field_name=vec_field,
-            index_type="FLAT",
-            metric_type="L2",
-        )
-        self.milvus_client.create_index(
-            collection_name=restored,
-            index_params=index_params,
-            timeout=600,
-        )
-        self.milvus_client.load_collection(restored, timeout=600)
-
-        # Request topK >= nb, expect at most non_null_count results back.
-        query_vec = [np.float32(x) for x in rng.random(dim)]
-        search_res = self.milvus_client.search(
-            collection_name=restored,
-            data=[query_vec],
-            anns_field=vec_field,
-            limit=nb,
-            output_fields=["id"],
-        )
-        hits = list(search_res[0])
-        assert len(hits) <= non_null_count, (
-            f"search should skip NULL rows; expected <= {non_null_count} hits, "
-            f"got {len(hits)}"
-        )
-        # Every hit must come from an even id (the non-NULL set).
-        for hit in hits:
-            hit_id = hit["id"]
-            assert hit_id % 2 == 0, f"hit id={hit_id} should have been NULL"
+        # (c) search on the restored nullable float vector skips NULL rows.
+        if data_type == DataType.FLOAT_VECTOR:
+            non_null_count = nb // 2
+            query_vec = _vector_value(data_type, dim, seed=nb + 1)
+            search_res = self.milvus_client.search(
+                collection_name=restored,
+                data=[query_vec],
+                anns_field=vec_field,
+                limit=nb,
+                output_fields=["id"],
+            )
+            hits = list(search_res[0])
+            assert 0 < len(hits) <= non_null_count, (
+                f"search should skip NULL rows; expected 1..{non_null_count} hits, "
+                f"got {len(hits)}"
+            )
+            for hit in hits:
+                hit_id = hit["id"]
+                assert hit_id % 2 == 0, f"hit id={hit_id} should have been NULL"
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_restore_add_nullable_vector_field(self):

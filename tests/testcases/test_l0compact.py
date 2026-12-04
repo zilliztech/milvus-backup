@@ -40,11 +40,15 @@ default_dim = ct.default_dim
 class TestL0Compact(TestcaseBase):
     """E2E regression suite for the `milvus-backup l0compact` CLI.
 
-    Each test builds a collection, inserts a known PK range, deletes a known
-    subset (which forms L0 delete-only segments once flushed), backs it up,
-    runs `l0compact` to fold L0 into per-segment deltalogs, restores the washed
-    backup and asserts the restored collection reflects the deletes exactly.
+    L0 segments are a binlog-format concept: snapshot backups on 3.0+ do not
+    record them and the `l0compact` CLI only operates on binlog backups, so the
+    suite skips up-front on snapshot-format servers before any data prep.
     """
+
+    @pytest.fixture(autouse=True)
+    def _require_binlog_server(self, init_client):
+        if self.is_snapshot_server():
+            pytest.skip("l0compact operates on binlog-format backups only")
 
     # ------------------------------------------------------------------
     # small building blocks (kept DRY, parameterized by pk type / scope)
@@ -57,7 +61,11 @@ class TestL0Compact(TestcaseBase):
 
     @staticmethod
     def _pk_field(string_pk):
-        return ct.default_string_field_name if string_pk else ct.default_int64_field_name
+        return (
+            ct.default_string_field_name
+            if string_pk
+            else ct.default_int64_field_name
+        )
 
     @staticmethod
     def _pk_val(i, string_pk):
@@ -72,12 +80,7 @@ class TestL0Compact(TestcaseBase):
 
     @staticmethod
     def _gen_data(start, nb, string_pk):
-        """Generate a dataframe whose PKs are the contiguous range [start, start+nb).
-
-        For int64 PK we reuse the framework generator (int64 PKs = range).
-        For VarChar PK the schema has no json field, so we build the 4 columns
-        (int64, float, varchar-pk, float_vector) explicitly, PK = str(i).
-        """
+        """Generate a dataframe whose PKs are the contiguous range [start, start+nb)."""
         if not string_pk:
             return cf.gen_default_dataframe_data(nb=nb, start=start)
         return pd.DataFrame(
@@ -111,7 +114,7 @@ class TestL0Compact(TestcaseBase):
     def _index_and_load(self, coll_w):
         try:
             coll_w.create_index(ct.default_float_vec_field_name, ct.default_flat_index)
-        except Exception as e:  # index may already exist (e.g. restored collection)
+        except Exception as e:
             log.warning(f"create_index skipped: {e}")
         coll_w.load()
 
@@ -133,9 +136,6 @@ class TestL0Compact(TestcaseBase):
             {"async": False, "backup_name": bk, "collection_names": [name]}
         )
         log.info(f"create_backup {bk}: {res}")
-        # L0 segments are a binlog-format concept: a snapshot backup does not
-        # record them and the l0compact CLI only operates on binlog backups,
-        # so the whole suite only applies to binlog-format backups.
         backup = self.client.get_backup(bk)
         if backup["data"].get("format") == "snapshot":
             pytest.skip("l0compact operates on binlog-format backups only")
@@ -148,9 +148,6 @@ class TestL0Compact(TestcaseBase):
                 "backup_name": backup_name,
                 "collection_names": [src_name],
                 "collection_suffix": suffix,
-                # The washed backup carries the source's storage version (v2 on
-                # recent Milvus); a v2 backup must be restored with v2 restore, so
-                # its parquet deltalogs are read with the matching reader.
                 "useV2Restore": True,
             }
         )
@@ -203,20 +200,9 @@ class TestL0Compact(TestcaseBase):
         )
         return bk, w, restored
 
-    # ------------------------------------------------------------------
-    # structural-meta helpers (case 8)
-    # ------------------------------------------------------------------
     @staticmethod
     def _read_full_meta(backup_name):
-        """Read full_meta.json from MinIO via the object API.
-
-        The get_backup HTTP API does not expose L0 segments, so we read the raw
-        meta object. MinIO stores objects in xl format (a directory on disk), so
-        we must go through the S3 API, not the host volume. Only skip when the
-        object genuinely does not exist (backup layout differs); any other error
-        (e.g. MinIO unreachable) must FAIL, otherwise a real dropL0 regression
-        would be silently masked as a skipped/passed test.
-        """
+        """Read full_meta.json from MinIO via the object API."""
         from minio import Minio
         from minio.error import S3Error
 
@@ -241,11 +227,7 @@ class TestL0Compact(TestcaseBase):
 
     @staticmethod
     def _meta_has_l0(meta):
-        """True if the backup meta contains any L0 segment.
-
-        L0 lives either as collection-level `l0_segments` or as an `is_l0`
-        segment inside a partition's `segment_backups`.
-        """
+        """True if the backup meta contains any L0 segment."""
         for coll in meta.get("collection_backups", []):
             if coll.get("l0_segments"):
                 return True
@@ -256,24 +238,58 @@ class TestL0Compact(TestcaseBase):
         return False
 
     # ==================================================================
-    # 1. Int64 PK, partition-level L0
+    # 1. Int64 PK: multi-segment + partition-level & cross-partition L0 +
+    #    non-existent PK deletes + structural meta check + idempotency
     # ==================================================================
     @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_int64_pk_partition_level(self):
-        coll_w, name = self._new_collection(extra_partitions=["part_a"])
-        # _default holds [0, 1000), part_a holds [1000, 2000)
-        self._insert_segment(coll_w, 0, 1000, False)
-        self._insert_segment(coll_w, 1000, 1000, False, partition_name="part_a")
+    def test_l0compact_int64_comprehensive_and_idempotency(self):
+        coll_w, name = self._new_collection(extra_partitions=["part_a", "part_b"])
+        # Two disjoint sealed segments in part_a ([0, 500), [500, 1000)) and one in part_b ([1000, 1500))
+        self._insert_segment(coll_w, 0, 500, False, partition_name="part_a")
+        self._insert_segment(coll_w, 500, 500, False, partition_name="part_a")
+        self._insert_segment(coll_w, 1000, 500, False, partition_name="part_b")
         self._index_and_load(coll_w)
-        # delete a subset scoped to a single partition -> partition-level L0
-        deleted = list(range(1000, 1100))
-        self._delete_pks(coll_w, deleted, False, partition_name="part_a")
-        self._wash_restore_assert(
+
+        # Partition-level L0 spanning both segments in part_a + non-existent PKs (no over-deletion)
+        part_deleted = [10, 20, 510, 520]
+        non_existent = list(range(5000, 5020))
+        self._delete_pks(
+            coll_w, part_deleted + non_existent, False, partition_name="part_a"
+        )
+
+        # Collection-level cross-partition L0 spanning part_a and part_b
+        cross_deleted = list(range(100, 120)) + list(range(1100, 1120))
+        self._delete_pks(coll_w, cross_deleted, False, partition_name=None)
+
+        absent = [10, 20, 100, 119, 510, 520, 1100, 1119]
+        present = [0, 9, 21, 99, 120, 499, 500, 509, 521, 999, 1000, 1099, 1120, 1499]
+        expected_count = 1500 - len(part_deleted) - len(cross_deleted)
+
+        bk, _, _ = self._wash_restore_assert(
             name,
             string_pk=False,
-            absent_ids=[1000, 1050, 1099],
-            present_ids=[0, 999, 1100, 1999],
-            expected_count=2000 - len(deleted),
+            absent_ids=absent,
+            present_ids=present,
+            expected_count=expected_count,
+        )
+
+        # Structural check: source backup has L0 segments, washed backup has none.
+        src_meta = self._read_full_meta(bk)
+        washed_meta = self._read_full_meta(bk + "_l0c")
+        assert self._meta_has_l0(src_meta), "source backup should contain L0 segments"
+        assert not self._meta_has_l0(
+            washed_meta
+        ), "l0compacted backup must contain no L0 segments"
+
+        # Idempotency: washing an already-washed (L0-free) backup must still succeed.
+        run_l0compact(bk + "_l0c", bk + "_l0c2")
+        w2, _ = self._restore(bk + "_l0c2", name, "_l0c2")
+        self._assert_pk_state(
+            w2,
+            False,
+            absent_ids=absent,
+            present_ids=present,
+            expected_count=expected_count,
         )
 
     # ==================================================================
@@ -295,171 +311,13 @@ class TestL0Compact(TestcaseBase):
         )
 
     # ==================================================================
-    # 3. Collection-level L0 (cross-partition)
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_collection_level_cross_partition(self):
-        coll_w, name = self._new_collection(extra_partitions=["p0", "p1"])
-        self._insert_segment(coll_w, 0, 1000, False, partition_name="p0")
-        self._insert_segment(coll_w, 1000, 1000, False, partition_name="p1")
-        self._index_and_load(coll_w)
-        # delete PKs spanning both partitions with partition_name=None
-        deleted = list(range(500, 550)) + list(range(1500, 1550))
-        self._delete_pks(coll_w, deleted, False, partition_name=None)
-        self._wash_restore_assert(
-            name,
-            string_pk=False,
-            absent_ids=[500, 549, 1500, 1549],
-            present_ids=[0, 999, 1000, 1999],
-            expected_count=2000 - len(deleted),
-        )
-
-    # ==================================================================
-    # 4. No-op deletes (existing + non-existent PKs, no over-deletion)
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_noop_deletes(self):
-        coll_w, name = self._new_collection()
-        self._insert_segment(coll_w, 0, 1000, False)
-        self._index_and_load(coll_w)
-        existing = list(range(100, 150))          # 50 real PKs
-        non_existent = list(range(5000, 5050))    # never inserted
-        self._delete_pks(coll_w, existing + non_existent, False)
-        self._wash_restore_assert(
-            name,
-            string_pk=False,
-            absent_ids=[100, 149],
-            present_ids=[0, 99, 150, 999],
-            expected_count=1000 - len(existing),
-        )
-
-    # ==================================================================
-    # 5. Multiple data segments (delete spread across sealed segments)
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_multiple_data_segments(self):
-        coll_w, name = self._new_collection()
-        # three sealed data segments with disjoint PK ranges
-        self._insert_segment(coll_w, 0, 500, False)
-        self._insert_segment(coll_w, 500, 500, False)
-        self._insert_segment(coll_w, 1000, 500, False)
-        self._index_and_load(coll_w)
-        deleted = [10, 20, 510, 520, 1010, 1020]  # one per pair, across segments
-        self._delete_pks(coll_w, deleted, False)
-        self._wash_restore_assert(
-            name,
-            string_pk=False,
-            absent_ids=deleted,
-            present_ids=[0, 499, 500, 999, 1000, 1499],
-            expected_count=1500 - len(deleted),
-        )
-
-    # ==================================================================
-    # 6. Idempotency (washing a backup that already has no L0)
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_idempotency(self):
-        coll_w, name = self._new_collection()
-        self._insert_segment(coll_w, 0, 1000, False)
-        self._index_and_load(coll_w)
-        deleted = list(range(100, 150))
-        self._delete_pks(coll_w, deleted, False)
-        # first wash
-        bk, _, _ = self._wash_restore_assert(
-            name,
-            string_pk=False,
-            absent_ids=[100, 149],
-            present_ids=[0, 99, 150, 999],
-            expected_count=1000 - len(deleted),
-        )
-        # second wash on an already-washed backup (no L0 left) must still succeed
-        run_l0compact(bk + "_l0c", bk + "_l0c2")
-        w2, _ = self._restore(bk + "_l0c2", name, "_l0c2")
-        self._assert_pk_state(
-            w2,
-            False,
-            absent_ids=[100, 149],
-            present_ids=[0, 99, 150, 999],
-            expected_count=1000 - len(deleted),
-        )
-
-    # ==================================================================
-    # 7. No-L0 negative control (clean backup must be untouched)
+    # 3. No-L0 negative control (clean backup must be untouched)
     # ==================================================================
     @pytest.mark.tags(CaseLabel.L2)
     def test_l0compact_no_l0_negative_control(self):
         coll_w, name = self._new_collection()
-        self._insert_segment(coll_w, 0, 1000, False)  # no deletes at all
+        self._insert_segment(coll_w, 0, 1000, False)
         bk = self._backup(name)
         run_l0compact(bk, bk + "_l0c")
         _, restored = self._restore(bk + "_l0c", name, "_l0c")
-        # a wash of a delete-free backup must not corrupt anything
         self.compare_collections(name, restored, verify_by_query=True)
-
-    # ==================================================================
-    # 8. Structural check: prove the transform in the backup meta JSON
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_structural_meta(self):
-        coll_w, name = self._new_collection()
-        self._insert_segment(coll_w, 0, 1000, False)
-        self._index_and_load(coll_w)
-        self._delete_pks(coll_w, list(range(100, 200)), False)
-        bk = self._backup(name)
-        run_l0compact(bk, bk + "_l0c")
-        src_meta = self._read_full_meta(bk)
-        washed_meta = self._read_full_meta(bk + "_l0c")
-        assert self._meta_has_l0(src_meta), "source backup should contain L0 segments"
-        assert not self._meta_has_l0(
-            washed_meta
-        ), "l0compacted backup must contain no L0 segments"
-
-    # ==================================================================
-    # 9. (soft) un-washed contrast: document the problem l0compact solves
-    # ==================================================================
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_l0compact_unwashed_contrast(self):
-        coll_w, name = self._new_collection()
-        self._insert_segment(coll_w, 0, 1000, False)
-        self._index_and_load(coll_w)
-        deleted = list(range(100, 150))
-        self._delete_pks(coll_w, deleted, False)
-        # washed restore is the correct baseline
-        bk, _, _ = self._wash_restore_assert(
-            name,
-            string_pk=False,
-            absent_ids=[100, 149],
-            present_ids=[0, 99, 150, 999],
-            expected_count=1000 - len(deleted),
-        )
-        # now try restoring the ORIGINAL (un-washed) backup. This may be rejected
-        # by the l0ImportDisabled guard or may resurrect deleted rows depending on
-        # the milvus version, so we only LOG the outcome (no hard assert).
-        try:
-            res = self.client.restore_backup(
-                {
-                    "async": False,
-                    "backup_name": bk,
-                    "collection_names": [name],
-                    "collection_suffix": "_raw",
-                    "useV2Restore": True,
-                }
-            )
-            log.info(f"un-washed restore response: {res}")
-            raw = name + "_raw"
-            list_res, _ = self.utility_wrap.list_collections()
-            if raw in list_res:
-                w = self._connect_existing(raw)
-                self._index_and_load(w)
-                q, _ = w.query(
-                    self._pk_expr(deleted, False),
-                    output_fields=[ct.default_int64_field_name],
-                )
-                log.info(
-                    f"un-washed restore: {len(q)} of {len(deleted)} deleted PKs "
-                    f"reappeared (this is the problem l0compact solves)"
-                )
-            else:
-                log.info("un-washed restore did not create a collection (likely rejected)")
-        except Exception as e:
-            log.info(f"un-washed restore raised (likely l0ImportDisabled guard): {e}")

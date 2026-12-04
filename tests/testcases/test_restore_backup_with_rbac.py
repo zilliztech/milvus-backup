@@ -1,6 +1,5 @@
 import time
 import pytest
-import random
 from pymilvus import MilvusClient, DataType, CollectionSchema
 from pymilvus.exceptions import MilvusException
 from base.client_base import TestcaseBase
@@ -26,8 +25,12 @@ class TestRestoreBackupWithRbac(TestcaseBase):
 
     def teardown_method(self, method):
         """Cleanup method that runs after each test"""
-        # Clean up collections
-        log.info(f"clean roles")
+        for name in self.collection_names:
+            try:
+                self.milvus_client.drop_collection(name)
+            except Exception as e:
+                log.debug(f"drop collection {name} skipped: {e}")
+        log.info("clean roles")
         self.clean_rbac(self.milvus_client)
 
 
@@ -180,7 +183,6 @@ class TestRestoreBackupWithRbac(TestcaseBase):
 
 
 
-    @pytest.mark.tags(CaseLabel.L0)
     def test_milvus_restore_backup_with_rbac(
         self,
     ):
@@ -193,10 +195,10 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         self.privilege_groups.extend([privilege_group_name])
 
         # Create a simple collection for testing
+        restore_suffix = f"_{cf.gen_unique_str('bak')}"
         collection_name = f"{prefix}_{cf.gen_unique_str()}"
-        self.collection_names.extend([collection_name, collection_name + suffix])
+        self.collection_names.extend([collection_name, collection_name + restore_suffix])
         dim = 8
-        nb = 100
         schema: CollectionSchema = MilvusClient.create_schema(
             auto_id=False,
             enable_dynamic_field=False
@@ -213,12 +215,11 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         )
 
         self.milvus_client.create_collection(collection_name=collection_name, schema=schema)
-        # Create backup
+        # Create unscoped backup (exercises listAllDBAndNames over REST in a serial suite)
         backup_name = f"{backup_prefix}_{cf.gen_unique_str()}"
         payload = {
             "async": False,
             "backup_name": backup_name,
-            "collection_names": [collection_name],
             "rbac": True
         }
         res = self.client.create_backup(payload)
@@ -231,12 +232,12 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         log.info("List RBAC after drop and before restore, expected to be only build in parts")
         self.list_rbac(self.milvus_client)
 
-        # Restore backup
+        # Restore backup with a unique suffix so pre-existing collections on the
+        # cluster cannot collide on *_bak during an unscoped restore.
         payload = {
             "async": False,
             "backup_name": backup_name,
-            "collection_suffix": suffix,
-            "useV2Restore": True,
+            "collection_suffix": restore_suffix,
             "rbac": True
         }
         t0 = time.time()
@@ -245,6 +246,11 @@ class TestRestoreBackupWithRbac(TestcaseBase):
         t1 = time.time()
         log.info(f"restore cost time: {t1 - t0}")
         assert res["msg"] == "success"
+        existing = self.milvus_client.list_collections()
+        for c in existing:
+            if c.endswith(restore_suffix) and c not in self.collection_names:
+                self.collection_names.append(c)
+        assert collection_name + restore_suffix in existing
 
         # Verify RBAC configuration
         log.info("list RBAC after restore, expected to be the same as before drop")
@@ -278,7 +284,6 @@ class TestRestoreBackupWithRbac(TestcaseBase):
             expected_roles=[role_name],
         )
 
-    @pytest.mark.tags(CaseLabel.L0)
     def test_milvus_restore_backup_with_wildcard_privilege(
         self,
     ):
@@ -361,7 +366,6 @@ class TestRestoreBackupWithRbac(TestcaseBase):
             "async": False,
             "backup_name": backup_name,
             "collection_suffix": suffix,
-            "useV2Restore": True,
             "rbac": True,
         }
         t0 = time.time()
