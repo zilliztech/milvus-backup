@@ -476,6 +476,9 @@ func (t *Task) checkCollExist(ctx context.Context, target collref.Name) error {
 func newSecondaryRestful(primary *cfg.MilvusConfig, secondary Secondary) (*milvus.RestfulClient, error) {
 	secondaryCfg := *primary
 	secondaryCfg.Rest.Endpoint.Val = secondary.Address
+	// The primary's server name is its certificate's SAN, which does not
+	// describe another cluster; verify the secondary by its own address.
+	secondaryCfg.Rest.ServerName.Val = ""
 	if secondary.Token != "" {
 		return milvus.NewRestfulWithToken(&secondaryCfg, secondary.Token)
 	}

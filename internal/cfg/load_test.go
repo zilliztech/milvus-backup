@@ -101,6 +101,102 @@ func TestLoad_BackupStorageInheritsMilvusStorage(t *testing.T) {
 	})
 }
 
+// The REST endpoint is configured independently of gRPC, but a deployment where
+// one proxy serves both usually wants the same TLS settings, so an https REST
+// endpoint starts from the gRPC ones and only names what differs.
+func TestLoad_RestTLSInheritsGrpc(t *testing.T) {
+	const serverTLS = "milvus:\n  grpc:\n    tlsMode: server\n    caCertPath: /grpc-ca.pem\n    serverName: grpc.internal\n"
+	const mutualTLS = "milvus:\n  grpc:\n    tlsMode: mutual\n    caCertPath: /grpc-ca.pem\n    serverName: grpc.internal\n" +
+		"    mtlsCertPath: /grpc-cert.pem\n    mtlsKeyPath: /grpc-key.pem\n"
+
+	t.Run("DerivedEndpointInheritsServerTLS", func(t *testing.T) {
+		c, err := Load(writeYAML(t, serverTLS), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, "/grpc-ca.pem", c.Milvus.Rest.CACertPath.Val)
+		assert.Equal(t, "grpc.internal", c.Milvus.Rest.ServerName.Val)
+		assert.Empty(t, c.Milvus.Rest.MTLSCertPath.Val)
+		assert.Empty(t, c.Milvus.Rest.MTLSKeyPath.Val)
+	})
+
+	t.Run("DerivedEndpointInheritsMutualTLS", func(t *testing.T) {
+		c, err := Load(writeYAML(t, mutualTLS), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, "/grpc-ca.pem", c.Milvus.Rest.CACertPath.Val)
+		assert.Equal(t, "grpc.internal", c.Milvus.Rest.ServerName.Val)
+		assert.Equal(t, "/grpc-cert.pem", c.Milvus.Rest.MTLSCertPath.Val)
+		assert.Equal(t, "/grpc-key.pem", c.Milvus.Rest.MTLSKeyPath.Val)
+	})
+
+	// Only mutual TLS presents a client certificate on gRPC, so only mutual
+	// hands the key pair on.
+	t.Run("ServerTLSDoesNotInheritClientKeyPair", func(t *testing.T) {
+		yaml := serverTLS + "    mtlsCertPath: /grpc-cert.pem\n    mtlsKeyPath: /grpc-key.pem\n"
+		c, err := Load(writeYAML(t, yaml), nil)
+		require.NoError(t, err)
+
+		assert.Empty(t, c.Milvus.Rest.MTLSCertPath.Val)
+		assert.Empty(t, c.Milvus.Rest.MTLSKeyPath.Val)
+	})
+
+	t.Run("ExplicitHTTPSEndpointInherits", func(t *testing.T) {
+		c, err := Load(writeYAML(t, mutualTLS+"  rest:\n    endpoint: https://rest.example.com\n"), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, "/grpc-ca.pem", c.Milvus.Rest.CACertPath.Val)
+		assert.Equal(t, "grpc.internal", c.Milvus.Rest.ServerName.Val)
+		assert.Equal(t, "/grpc-cert.pem", c.Milvus.Rest.MTLSCertPath.Val)
+	})
+
+	t.Run("ExplicitValuesOverrideInheritedOnes", func(t *testing.T) {
+		yaml := mutualTLS + "  rest:\n    endpoint: https://rest.example.com\n" +
+			"    caCertPath: /rest-ca.pem\n    serverName: \"\"\n    mtlsCertPath: \"\"\n    mtlsKeyPath: \"\"\n"
+		c, err := Load(writeYAML(t, yaml), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, "/rest-ca.pem", c.Milvus.Rest.CACertPath.Val)
+		// An explicit empty value clears what would have been inherited.
+		assert.Empty(t, c.Milvus.Rest.ServerName.Val)
+		assert.Empty(t, c.Milvus.Rest.MTLSCertPath.Val)
+		assert.Empty(t, c.Milvus.Rest.MTLSKeyPath.Val)
+		// The gRPC side is untouched.
+		assert.Equal(t, "/grpc-ca.pem", c.Milvus.Grpc.CACertPath.Val)
+		assert.Equal(t, "grpc.internal", c.Milvus.Grpc.ServerName.Val)
+	})
+
+	t.Run("OverrideBeatsInheritedValue", func(t *testing.T) {
+		c, err := Load(writeYAML(t, serverTLS), map[string]string{"milvus.rest.serverName": "rest.internal"})
+		require.NoError(t, err)
+
+		assert.Equal(t, "rest.internal", c.Milvus.Rest.ServerName.Val)
+		assert.Equal(t, "/grpc-ca.pem", c.Milvus.Rest.CACertPath.Val)
+	})
+
+	// REST can sit behind an https proxy while gRPC is plaintext, and then it
+	// has its own TLS settings and nothing to inherit.
+	t.Run("HTTPSRestWithPlaintextGrpc", func(t *testing.T) {
+		yaml := "milvus:\n  rest:\n    endpoint: https://rest.example.com\n    caCertPath: /rest-ca.pem\n" +
+			"    mtlsCertPath: /rest-cert.pem\n    mtlsKeyPath: /rest-key.pem\n"
+		c, err := Load(writeYAML(t, yaml), nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, TLSDisabled, c.Milvus.Grpc.TLSMode.Val)
+		assert.Equal(t, "/rest-ca.pem", c.Milvus.Rest.CACertPath.Val)
+		assert.Equal(t, "/rest-cert.pem", c.Milvus.Rest.MTLSCertPath.Val)
+		assert.Equal(t, "/rest-key.pem", c.Milvus.Rest.MTLSKeyPath.Val)
+		assert.Empty(t, c.Milvus.Rest.ServerName.Val)
+	})
+
+	t.Run("PlaintextRestInheritsNothing", func(t *testing.T) {
+		c, err := Load(writeYAML(t, serverTLS+"  rest:\n    endpoint: http://rest.example.com\n"), nil)
+		require.NoError(t, err)
+
+		assert.Empty(t, c.Milvus.Rest.CACertPath.Val)
+		assert.Empty(t, c.Milvus.Rest.ServerName.Val)
+	})
+}
+
 func TestLoad_Version(t *testing.T) {
 	t.Run("Missing", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "backup.yaml")
