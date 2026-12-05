@@ -19,6 +19,10 @@ func DefaultName(t time.Time) string {
 }
 
 func ValidateName(name string) error {
+	if name == "" {
+		return errors.New("backup name should not be empty")
+	}
+
 	if validate.HasWhitespace(name) {
 		return errors.New("backup name should not contain whitespace")
 	}

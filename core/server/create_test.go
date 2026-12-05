@@ -111,6 +111,17 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Zero(t, stub.calls)
 	})
 
+	t.Run("RejectsEmptyNameWithoutBuildingAJob", func(t *testing.T) {
+		stub := &stubCreateFactory{}
+		s := newTestServer(t, withCreateBackup(stub))
+
+		resp := postBackup(t, s, `{}`, "")
+
+		assert.Equal(t, backuppb.ResponseCode_Parameter_Error, resp.GetCode())
+		assert.Contains(t, resp.GetMsg(), "empty")
+		assert.Zero(t, stub.calls)
+	})
+
 	t.Run("MapsStorageNotReady", func(t *testing.T) {
 		stub := &stubCreateFactory{newErr: fmt.Errorf("preflight: %w", app.ErrStorageNotReady)}
 		s := newTestServer(t, withCreateBackup(stub))
