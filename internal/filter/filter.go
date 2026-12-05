@@ -22,30 +22,40 @@ var (
 	_rule4Regex = regexp.MustCompile(`^(\w+)\.$`)
 )
 
-// inferFilterRuleType determines the type of filter rule from a string.
-// Rule types:
-//   - 1: db1.* (all collections in database)
-//   - 2: db1.coll1 (specific database and collection)
-//   - 3: coll1 (collection in default database)
-//   - 4: db1. (database only, empty collection list)
-func inferFilterRuleType(rule string) (int, error) {
-	if _rule1Regex.MatchString(rule) {
-		return 1, nil
+type ruleKind int
+
+const (
+	ruleAllowAll ruleKind = iota + 1 // db1.* (all collections in database)
+	ruleColl                         // db1.coll1 or coll1 (specific collection)
+	ruleEmptyDB                      // db1. (database only, empty collection list)
+)
+
+type rule struct {
+	kind ruleKind
+	raw  string
+	db   string
+	coll string
+}
+
+// parseRule parses a single filter token into its structured form (syntax only).
+func parseRule(s string) (rule, error) {
+	if m := _rule1Regex.FindStringSubmatch(s); m != nil {
+		return rule{kind: ruleAllowAll, raw: s, db: m[1]}, nil
 	}
 
-	if _rule2Regex.MatchString(rule) {
-		return 2, nil
+	if m := _rule2Regex.FindStringSubmatch(s); m != nil {
+		return rule{kind: ruleColl, raw: s, db: m[1], coll: m[2]}, nil
 	}
 
-	if _rule3Regex.MatchString(rule) {
-		return 3, nil
+	if m := _rule3Regex.FindStringSubmatch(s); m != nil {
+		return rule{kind: ruleColl, raw: s, db: collref.DefaultDBName, coll: m[1]}, nil
 	}
 
-	if _rule4Regex.MatchString(rule) {
-		return 4, nil
+	if m := _rule4Regex.FindStringSubmatch(s); m != nil {
+		return rule{kind: ruleEmptyDB, raw: s, db: m[1]}, nil
 	}
 
-	return 0, fmt.Errorf("filter: invalid filter rule: %s", rule)
+	return rule{}, fmt.Errorf("filter: invalid filter rule: %s", s)
 }
 
 // FromDBColls builds the filter from a plain database-to-collections map,
@@ -73,37 +83,52 @@ func Parse(s string) (Filter, error) {
 		return Filter{}, nil
 	}
 
-	ruleStrs := strings.Split(s, ",")
-	dbCollFilter := make(map[string]CollFilter)
-	for _, ruleStr := range ruleStrs {
-		ruleType, err := inferFilterRuleType(ruleStr)
+	// Stage 1: syntax — parse every token and group rules by database.
+	byDB := make(map[string][]rule)
+	var dbOrder []string
+	for raw := range strings.SplitSeq(s, ",") {
+		r, err := parseRule(raw)
 		if err != nil {
 			return Filter{}, err
 		}
-
-		switch ruleType {
-		case 1:
-			db := ruleStr[:len(ruleStr)-2]
-			dbCollFilter[db] = CollFilter{AllowAll: true}
-		case 2, 3:
-			collRef, err := collref.Parse(ruleStr)
-			if err != nil {
-				return Filter{}, fmt.Errorf("filter: invalid collection name %s", ruleStr)
-			}
-
-			if _, ok := dbCollFilter[collRef.DBName()]; !ok {
-				dbCollFilter[collRef.DBName()] = CollFilter{CollName: make(map[string]struct{})}
-			}
-			dbCollFilter[collRef.DBName()].CollName[collRef.CollName()] = struct{}{}
-		case 4:
-			db := ruleStr[:len(ruleStr)-1]
-			dbCollFilter[db] = CollFilter{}
-		default:
-			return Filter{}, fmt.Errorf("invalid filter rule: %s", ruleStr)
+		if _, seen := byDB[r.db]; !seen {
+			dbOrder = append(dbOrder, r.db)
 		}
+		byDB[r.db] = append(byDB[r.db], r)
+	}
+
+	// Stage 2: semantics — validate and lower each database's rules into CollFilter.
+	dbCollFilter := make(map[string]CollFilter, len(byDB))
+	for _, db := range dbOrder {
+		cf, err := buildCollFilter(db, byDB[db])
+		if err != nil {
+			return Filter{}, err
+		}
+		dbCollFilter[db] = cf
 	}
 
 	return Filter{DBCollFilter: dbCollFilter}, nil
+}
+
+func buildCollFilter(db string, rules []rule) (CollFilter, error) {
+	if len(rules) == 1 {
+		switch rules[0].kind {
+		case ruleAllowAll:
+			return CollFilter{AllowAll: true}, nil
+		case ruleEmptyDB:
+			return CollFilter{}, nil
+		}
+	}
+
+	// Otherwise every rule for the database must name a specific collection.
+	colls := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		if r.kind != ruleColl {
+			return CollFilter{}, fmt.Errorf("filter: conflicting rule %s for database %s", r.raw, db)
+		}
+		colls[r.coll] = struct{}{}
+	}
+	return CollFilter{CollName: colls}, nil
 }
 
 type CollFilter struct {
