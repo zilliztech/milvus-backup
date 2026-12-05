@@ -376,16 +376,16 @@ jobs:
     # Milvus standalone with COMMON_STORAGETYPE=local keeps its data on the
     # local filesystem (localStorage.path, default /var/lib/milvus/data). This
     # job proves milvus-backup can read that directory directly and back it up
-    # to MinIO, then restores it into a fresh Milvus backed by MinIO or by local
-    # storage, resolving the restore temp files at the directory the process
-    # sees in the local case (issue #964).
-    name: Backup and restore local storage Milvus
+    # to MinIO, then restores the single backup sequentially into a fresh
+    # 2.6-latest Milvus backed by MinIO and into one backed by local storage,
+    # resolving the restore temp files at the directory the process sees in
+    # the local case (issue #964).
+    name: Backup and restore local storage Milvus (${{ matrix.image_tag }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         image_tag: [v2.5.20, 2.6-latest]
-        restore_target: [minio, local]
     steps:
       - uses: actions/checkout@v7
 
@@ -422,76 +422,31 @@ jobs:
           sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml up -d --wait
           sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml ps -a
 
-      - name: Export docker-compose status after deploy
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
-          echo "=== Docker Compose Status ==="
-          sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml ps -a || true
-          echo "=== Standalone Container Full Logs ==="
-          sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml logs standalone || true
-          echo "=== All Containers Status ==="
-          sudo docker ps -a || true
-
-      - name: Prepare data
-        timeout-minutes: 5
+      - name: Prepare data and back up from local storage
+        timeout-minutes: 15
         shell: bash
         run: |
+          set -euo pipefail
           python example/prepare_data.py
-
-      - name: Fix permissions after data preparation
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
           # The container writes binlogs as root; the backup binary runs as the
           # runner user and reads the local directory directly.
-          sudo chmod -R 777 volumes
+          sudo chmod -R 777 deployment/standalone/volumes
 
-      - name: List milvus local data before backup
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
-          sudo apt-get install -y tree > /dev/null 2>&1 || true
-          echo "=== milvus local data tree (before backup) ==="
-          sudo tree volumes/milvus/data | sed -n '1,500p'
-
-      - name: Configure backup.yaml for local storage
-        timeout-minutes: 1
-        shell: bash
-        run: |
           yq -i '.log.level = "debug"' configs/backup.yaml
           yq -i '.milvus.storage.provider = "local"' configs/backup.yaml
           # Host directory backing Milvus localStorage.path (mounted at
           # /var/lib/milvus in the container).
           yq -i '.milvus.storage.rootPath = "deployment/standalone/volumes/milvus/data"' configs/backup.yaml
           yq -i '.milvus.storage.bucketName = ""' configs/backup.yaml
-          cat configs/backup.yaml
 
-      - name: Backup
-        timeout-minutes: 10
-        shell: bash
-        run: |
           ./milvus-backup check
           ./milvus-backup list
           ./milvus-backup create -n my_backup
           ./milvus-backup list
 
-      - name: List MinIO files after backup
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
-          echo "=== MinIO volume tree (after backup) ==="
-          sudo tree volumes/minio/ -I '.minio.sys' | sed -n '1,500p'
-
-      - name: Save Backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
           sudo cp -r deployment/standalone/volumes/minio/a-bucket/backup local-backup
 
-      - name: Uninstall Milvus
+      - name: Uninstall source Milvus
         timeout-minutes: 5
         shell: bash
         working-directory: deployment/standalone
@@ -499,69 +454,70 @@ jobs:
           sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml down
           sudo rm -rf volumes
 
-      - name: Configure backup.yaml for ${{ matrix.restore_target }} storage target
-        timeout-minutes: 1
+      - name: Restore and verify against minio and local targets
+        timeout-minutes: 25
         shell: bash
         run: |
-          if [ "${{ matrix.restore_target }}" = "local" ]; then
-            yq -i '.milvus.storage.provider = "local"' configs/backup.yaml
-            # Host directory backing the target Milvus localStorage.path, and the
-            # path the container process resolves it at.
-            yq -i '.milvus.storage.rootPath = "deployment/standalone/volumes/milvus/data"' configs/backup.yaml
-            yq -i '.milvus.storage.localPath = "/var/lib/milvus/data"' configs/backup.yaml
-            yq -i '.milvus.storage.bucketName = ""' configs/backup.yaml
-          else
-            yq -i '.milvus.storage.provider = "minio"' configs/backup.yaml
-            yq -i '.milvus.storage.rootPath = "files"' configs/backup.yaml
-            yq -i '.milvus.storage.bucketName = "a-bucket"' configs/backup.yaml
-          fi
-          cat configs/backup.yaml
+          set -euo pipefail
+          target_tag=$(python scripts/get_image_tag_by_short_name.py --tag 2.6-latest) && echo "${target_tag}"
+          yq -i ".services.standalone.image=\"milvusdb/milvus:${target_tag}\"" deployment/standalone/docker-compose.yml
 
-      - name: Deploy target Milvus with ${{ matrix.restore_target }} storage
-        timeout-minutes: 15
+          for restore_target in minio local; do
+            echo "=== Restoring local-storage backup to ${restore_target} target ==="
+            if [ "${restore_target}" = "local" ]; then
+              yq -i '.milvus.storage.provider = "local"' configs/backup.yaml
+              # Host directory backing the target Milvus localStorage.path, and the
+              # path the container process resolves it at.
+              yq -i '.milvus.storage.rootPath = "deployment/standalone/volumes/milvus/data"' configs/backup.yaml
+              yq -i '.milvus.storage.localPath = "/var/lib/milvus/data"' configs/backup.yaml
+              yq -i '.milvus.storage.bucketName = ""' configs/backup.yaml
+              compose_args=(-f docker-compose.yml -f docker-compose.local.yaml)
+            else
+              yq -i '.milvus.storage.provider = "minio"' configs/backup.yaml
+              yq -i '.milvus.storage.rootPath = "files"' configs/backup.yaml
+              yq -i 'del(.milvus.storage.localPath)' configs/backup.yaml
+              yq -i '.milvus.storage.bucketName = "a-bucket"' configs/backup.yaml
+              compose_args=(-f docker-compose.yml)
+            fi
+
+            (
+              cd deployment/standalone
+              mkdir -p volumes/etcd volumes/minio volumes/milvus
+              sudo chmod -R 777 volumes
+              sudo docker compose "${compose_args[@]}" up -d --wait
+              sudo docker compose "${compose_args[@]}" ps -a
+              if [ "${restore_target}" = "local" ]; then
+                # The container initializes its storage directory as root; the restore
+                # binary runs as the runner user and must write restore temp files
+                # into the same directory for the container to import.
+                sudo chmod -R 777 volumes
+              fi
+            )
+
+            sudo mkdir -p deployment/standalone/volumes/minio/a-bucket/backup
+            sudo cp -r local-backup/my_backup deployment/standalone/volumes/minio/a-bucket/backup
+
+            ./milvus-backup restore -n my_backup -s _recover
+            python example/verify_data.py
+
+            (
+              cd deployment/standalone
+              sudo docker compose "${compose_args[@]}" down
+              sudo rm -rf volumes
+            )
+          done
+
+      - name: Export logs on failure
+        if: ${{ failure() }}
         shell: bash
         working-directory: deployment/standalone
         run: |
-          tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag 2.6-latest) && echo $tag
-          yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
-          mkdir -p volumes/etcd volumes/minio volumes/milvus
-          sudo chmod -R 777 volumes
-          if [ "${{ matrix.restore_target }}" = "local" ]; then
-            sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml up -d --wait
-            sudo docker compose -f docker-compose.yml -f docker-compose.local.yaml ps -a
-          else
-            sudo docker compose -f docker-compose.yml up -d --wait
-            sudo docker compose -f docker-compose.yml ps -a
-          fi
-
-      - name: Fix permissions for restore
-        if: matrix.restore_target == 'local'
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
-          # The container initializes its storage directory as root; the restore
-          # binary runs as the runner user and must write restore temp files
-          # into the same directory for the container to import.
-          sudo chmod -R 777 volumes
-
-      - name: Copy Backup to target MinIO
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          sudo mkdir -p deployment/standalone/volumes/minio/a-bucket/backup
-          sudo cp -r local-backup/my_backup deployment/standalone/volumes/minio/a-bucket/backup
-
-      - name: Restore backup
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          ./milvus-backup restore -n my_backup -s _recover
-
-      - name: Verify data
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          python example/verify_data.py
+          echo "=== Docker Compose Status ==="
+          sudo docker compose -f docker-compose.yml ps -a || true
+          echo "=== Standalone Container Full Logs ==="
+          sudo docker compose -f docker-compose.yml logs standalone || true
+          echo "=== All Containers Status ==="
+          sudo docker ps -a || true
 
   test-backup-restore-after-upgrade:
     needs: build
@@ -1404,15 +1360,13 @@ jobs:
 
   test-backup-restore-with-rbac-config:
     needs: build
-    name: Backup and restore with rbac config
+    name: Backup and restore with rbac (${{ matrix.image_tag }})
     runs-on: ubuntu-latest
     # Master legs do not gate CI (see cross-version for the rationale).
     continue-on-error: ${{ matrix.image_tag == 'master-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        deploy_tools: [helm]
-        milvus_mode: [standalone]
         image_tag: [master-latest, 3.0-latest, 2.6-latest]
 
     steps:
@@ -1432,84 +1386,66 @@ jobs:
       - name: Make binaries executable
         run: chmod +x milvus-backup
 
-      - name: Creating kind cluster
-        if: ${{ matrix.deploy_tools == 'helm' }}
-        uses: helm/kind-action@v1.15.2
-
-      - name: Configure backup.yaml
-        timeout-minutes: 1
-        shell: bash
-        run: |
-          yq -i '.log.level = "debug"' configs/backup.yaml
-          yq -i '.milvus.storage.bucketName = "milvus-bucket"' configs/backup.yaml
-          yq -i '.milvus.storage.rootPath = "file"' configs/backup.yaml
-          yq -i '.backup.storage.port = 9010' configs/backup.yaml
-          yq -i '.backup.storage.bucketName = "milvus-bucket"' configs/backup.yaml
-          yq -i '.backup.storage.rootPath = "backup"' configs/backup.yaml
-          yq -i '.transfer.mode = "streaming"' configs/backup.yaml
-          cat configs/backup.yaml || true
       - name: Install dependency
-
         timeout-minutes: 5
         working-directory: tests
         shell: bash
         run: |
           pip install -r requirements.txt --trusted-host https://test.pypi.org
-      - name: Milvus deploy
 
+      - name: Milvus deploy
         timeout-minutes: 15
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
-          if [ ${{ matrix.deploy_tools}} == "helm" ]; then
-            helm repo add milvus https://zilliztech.github.io/milvus-helm
-            helm repo update
-            tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
-            yq -i ".image.all.tag=\"${tag}\"" rbac-values.yaml
-            helm install --wait --debug --timeout 600s milvus-backup milvus/milvus -f rbac-values.yaml
-            helm install --wait --debug --timeout 600s milvus-restore milvus/milvus -f rbac-values.yaml
-            kubectl get pods
-            kubectl port-forward service/milvus-backup 19530 >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-backup-minio 9000  >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-backup 9091 >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-restore 19531:19530 >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-restore-minio 9010:9000  >/dev/null 2>&1 &
-            sleep 10
-            nc -vz 127.0.0.1 19530
-            nc -vz 127.0.0.1 9000
-            nc -vz 127.0.0.1 9091
-            nc -vz 127.0.0.1 19531
-            nc -vz 127.0.0.1 9010
-            sleep 10
-            kubectl get pods -n default | grep milvus-backup
-            kubectl get pods -n default | grep milvus-restore
-          fi
-          if [ ${{ matrix.deploy_tools}} == "docker-compose" ]; then
-            tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
-            yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
-            mkdir -p volumes/etcd volumes/minio volumes/milvus
-            sudo chmod -R 777 volumes
-            sudo docker compose -f docker-compose.yml up -d --wait
-            sudo docker compose -f docker-compose.yml ps -a
-          fi
-      - name: Prepare data
-        timeout-minutes: 5
+          set -euo pipefail
+          tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
+          yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
+          yq -i ".services.standalone-restore.image=\"milvusdb/milvus:${tag}\"" docker-compose.rbac-dual.yaml
+          mkdir -p volumes/etcd volumes/minio volumes/minio-restore volumes/milvus volumes/milvus-restore
+          sudo chmod -R 777 volumes
+          sudo docker compose -f docker-compose.yml -f docker-compose.rbac.yaml -f docker-compose.rbac-dual.yaml up -d --wait
+          sudo docker compose -f docker-compose.yml -f docker-compose.rbac.yaml -f docker-compose.rbac-dual.yaml ps -a
+
+      # Run the RBAC API pytest suite first against the primary standalone
+      # (19530 / MinIO 9000). Its teardown cleans up all collections and custom
+      # RBAC entries, leaving both Milvus instances clean for the cross-instance
+      # streaming CLI test below.
+      - name: Run RBAC API tests
+        timeout-minutes: 10
         shell: bash
         run: |
+          set -euo pipefail
+          yq -i '.log.level = "debug"' configs/backup.yaml
+          nohup ./milvus-backup server > server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in {1..50}; do
+            if curl -fsS http://localhost:8080/api/v1/hello > /dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "${ready}" -ne 1 ]; then
+            cat server.log || true
+            exit 1
+          fi
+          (cd tests && pytest -s -v --tags RBAC)
+
+      - name: CLI cross-instance streaming RBAC backup and restore
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          yq -i '.backup.storage.port = 9010' configs/backup.yaml
+          yq -i '.transfer.mode = "streaming"' configs/backup.yaml
+          cat configs/backup.yaml
+
           python example/prepare_data.py --uri http://127.0.0.1:19530
           python example/prepare_rbac.py --uri http://127.0.0.1:19530
 
-      - name: List MinIO files before backup
-        shell: bash
-        run: |
-          MINIO_POD=$(kubectl get pods -o name | grep milvus-backup.*minio | sed -n '1p')
-          echo "=== MinIO file tree (before backup) ==="
-          kubectl exec $MINIO_POD -- sh -c "apt-get install -y tree > /dev/null 2>&1 || true; tree /export/ -I '.minio.sys' | head -500"
-
-      - name: Backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
           ./milvus-backup check
           ./milvus-backup list
           # Exercise default format selection: binlog on 2.6, snapshot on 3.0+.
@@ -1519,61 +1455,38 @@ jobs:
           # cluster's own MinIO (port 9010) on the same storage backend.
           ./milvus-backup create -n my_backup --rbac
           ./milvus-backup list
-      - name: Modify Restore Config
-        timeout-minutes: 5
-        shell: bash
-        run: |
+
           yq -i '.milvus.grpc.port = 19531' configs/backup.yaml
           yq -i '.milvus.storage.port = 9010' configs/backup.yaml
-      - name: Restore backup
-        timeout-minutes: 5
-        shell: bash
-        run: |
+          yq -i '.milvus.management.endpoint = "http://localhost:9092"' configs/backup.yaml
+          yq -i '.milvus.etcd.rootPath = "by-dev-restore"' configs/backup.yaml
+
           ./milvus-backup restore -n my_backup -s _recover --rbac
-      - name: Verify data
-        timeout-minutes: 5
-        shell: bash
-        run: |
           python example/verify_data.py --uri http://127.0.0.1:19531
           python example/verify_rbac.py --uri http://127.0.0.1:19531
 
-      - name: List MinIO files after backup
-        if: ${{ always() }}
+      - name: Export logs on failure
+        if: ${{ failure() }}
         shell: bash
+        working-directory: deployment/standalone
         run: |
-          MINIO_POD=$(kubectl get pods -o name | grep milvus-backup.*minio | sed -n '1p')
-          echo "=== MinIO file tree (after backup) ==="
-          kubectl exec $MINIO_POD -- sh -c "apt-get install -y tree > /dev/null 2>&1 || true; tree /export/ -I '.minio.sys' | head -500"
-
-      - name: Export logs
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          if [ ${{ matrix.deploy_tools}} == "helm" ]; then
-            kubectl get pods
-            bash ../../scripts/export_log_k8s.sh default milvus-backup logs
-            bash ../../scripts/export_log_k8s.sh default milvus-restore logs
-          fi
-          if [ ${{ matrix.deploy_tools}} == "docker-compose" ]; then
+          COMPOSE_FILE="docker-compose.yml:docker-compose.rbac.yaml:docker-compose.rbac-dual.yaml" \
             bash ../../scripts/export_log_docker.sh logs
-          fi
+          sudo docker ps -a > logs/docker_ps.txt 2>&1 || true
+
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
-          name: custom-config-${{ matrix.deploy_tools }}-${{ matrix.milvus_mode }}
+          name: rbac-test-logs-${{ matrix.image_tag }}
           path: |
             ./logs
             ./server.log
             /tmp/ci_logs
-            deployment/${{ matrix.milvus_mode }}/logs
-
-
-
+            deployment/standalone/logs
 
   test-backup-restore-api:
-    name: Backup and restore api (${{ matrix.image_tag }}, ${{ matrix.suite }})
+    name: Backup and restore api (${{ matrix.image_tag }})
     runs-on: ubuntu-latest
     needs: build
     # Master legs do not gate CI (see cross-version for the rationale).
@@ -1582,7 +1495,6 @@ jobs:
       fail-fast: false
       matrix:
         image_tag: [master-latest, 3.0-latest, 2.6-latest]
-        suite: [e2e, rbac]
 
     steps:
       - uses: actions/checkout@v7
@@ -1620,12 +1532,6 @@ jobs:
         shell: bash
         working-directory: deployment/standalone
         run: |
-          compose_args=(-f docker-compose.yml)
-          if [ "${{ matrix.suite }}" == "rbac" ]; then
-            compose_args+=(-f docker-compose.rbac.yaml)
-          else
-            compose_args+=(-f docker-compose.tei.yaml)
-          fi
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.image_tag }}) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
           # On 3.0 and master, keep auto compaction on even though the
@@ -1642,8 +1548,8 @@ jobs:
           cat custom_config.yaml || true
           mkdir -p volumes/etcd volumes/minio volumes/milvus volumes/embeddings-data
           sudo chmod -R 777 volumes
-          sudo docker compose "${compose_args[@]}" up -d --wait
-          sudo docker compose "${compose_args[@]}" ps -a
+          sudo docker compose -f docker-compose.yml -f docker-compose.tei.yaml up -d --wait
+          sudo docker compose -f docker-compose.yml -f docker-compose.tei.yaml ps -a
 
       - name: Start backup server
         timeout-minutes: 2
@@ -1664,17 +1570,13 @@ jobs:
         shell: bash
         working-directory: tests
         run: |
-          if [ "${{ matrix.suite }}" == "rbac" ]; then
-            pytest -s -v --tags RBAC
-          else
-            # MASTER-tagged cases cover features that landed in 3.0 (MinHash
-            # functions), so they run on master and 3.0 but not on 2.6.
-            tags=(L0 L1 L2 RELEASE)
-            if [ "${{ matrix.image_tag }}" != "2.6-latest" ]; then
-              tags+=(MASTER)
-            fi
-            pytest -s -v --tags "${tags[@]}" -n 4 --tei_endpoint http://text-embeddings:80
+          # MASTER-tagged cases cover features that landed in 3.0 (MinHash
+          # functions), so they run on master and 3.0 but not on 2.6.
+          tags=(L0 L1 L2 RELEASE)
+          if [ "${{ matrix.image_tag }}" != "2.6-latest" ]; then
+            tags+=(MASTER)
           fi
+          pytest -s -v --tags "${tags[@]}" -n 4 --tei_endpoint http://text-embeddings:80
 
       - name: Get Milvus status
         if: ${{ always() }}
@@ -1690,15 +1592,13 @@ jobs:
         run: |
           bash ../../scripts/export_log_docker.sh logs
           sudo docker ps -a > logs/docker_ps.txt 2>&1 || true
-          if [ "${{ matrix.suite }}" == "e2e" ]; then
-            sudo docker logs text-embeddings-inference > logs/text-embeddings-inference.log 2>&1 || true
-          fi
+          sudo docker logs text-embeddings-inference > logs/text-embeddings-inference.log 2>&1 || true
 
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
-          name: api-test-logs-docker-compose-standalone-${{ matrix.image_tag }}-${{ matrix.suite }}
+          name: api-test-logs-docker-compose-standalone-${{ matrix.image_tag }}
           path: |
             ./logs
             ./server.log

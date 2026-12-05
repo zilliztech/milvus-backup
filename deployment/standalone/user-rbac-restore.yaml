@@ -1,0 +1,8 @@
+etcd:
+  rootPath: by-dev-restore
+msgChannel:
+  chanNamePrefix:
+    cluster: by-dev-restore
+common:
+  security:
+    authorizationEnabled: true
