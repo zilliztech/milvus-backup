@@ -84,6 +84,9 @@ func Parse(s string) (Filter, error) {
 		switch ruleType {
 		case 1:
 			db := ruleStr[:len(ruleStr)-2]
+			if _, ok := dbCollFilter[db]; ok {
+				return Filter{}, fmt.Errorf("filter: conflicting rule %s for database %s", ruleStr, db)
+			}
 			dbCollFilter[db] = CollFilter{AllowAll: true}
 		case 2, 3:
 			collRef, err := collref.Parse(ruleStr)
@@ -91,12 +94,19 @@ func Parse(s string) (Filter, error) {
 				return Filter{}, fmt.Errorf("filter: invalid collection name %s", ruleStr)
 			}
 
-			if _, ok := dbCollFilter[collRef.DBName()]; !ok {
-				dbCollFilter[collRef.DBName()] = CollFilter{CollName: make(map[string]struct{})}
+			cf, ok := dbCollFilter[collRef.DBName()]
+			if !ok {
+				cf = CollFilter{CollName: make(map[string]struct{})}
+				dbCollFilter[collRef.DBName()] = cf
+			} else if cf.AllowAll || cf.CollName == nil {
+				return Filter{}, fmt.Errorf("filter: conflicting rule %s for database %s", ruleStr, collRef.DBName())
 			}
-			dbCollFilter[collRef.DBName()].CollName[collRef.CollName()] = struct{}{}
+			cf.CollName[collRef.CollName()] = struct{}{}
 		case 4:
 			db := ruleStr[:len(ruleStr)-1]
+			if _, ok := dbCollFilter[db]; ok {
+				return Filter{}, fmt.Errorf("filter: conflicting rule %s for database %s", ruleStr, db)
+			}
 			dbCollFilter[db] = CollFilter{}
 		default:
 			return Filter{}, fmt.Errorf("invalid filter rule: %s", ruleStr)
