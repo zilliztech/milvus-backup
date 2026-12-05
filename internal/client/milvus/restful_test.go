@@ -2,18 +2,32 @@ package milvus
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zilliztech/milvus-backup/internal/cfg"
+	"github.com/zilliztech/milvus-backup/internal/cfg/param"
 )
 
 func TestRestfulAuth(t *testing.T) {
@@ -212,5 +226,224 @@ func TestPostImportJobAction(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "import job is not uncommitted")
 		assert.Equal(t, int32(1), calls.Load())
+	})
+}
+
+type testPKIPaths struct {
+	caCert     string
+	serverCert tls.Certificate
+	clientCert string
+	clientKey  string
+}
+
+func generateTestPKI(t *testing.T, serverDNS string) testPKIPaths {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	caPath := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600))
+
+	signLeaf := func(serial int64, dns []string, usage x509.ExtKeyUsage) ([]byte, []byte) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: "leaf"},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			DNSNames:     dns,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		require.NoError(t, err)
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		require.NoError(t, err)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+			pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	}
+
+	srvCertPEM, srvKeyPEM := signLeaf(2, []string{serverDNS}, x509.ExtKeyUsageServerAuth)
+	srvTLS, err := tls.X509KeyPair(srvCertPEM, srvKeyPEM)
+	require.NoError(t, err)
+
+	cliCertPEM, cliKeyPEM := signLeaf(3, nil, x509.ExtKeyUsageClientAuth)
+	cliCertPath := filepath.Join(dir, "client.pem")
+	cliKeyPath := filepath.Join(dir, "client-key.pem")
+	require.NoError(t, os.WriteFile(cliCertPath, cliCertPEM, 0o600))
+	require.NoError(t, os.WriteFile(cliKeyPath, cliKeyPEM, 0o600))
+
+	return testPKIPaths{
+		caCert:     caPath,
+		serverCert: srvTLS,
+		clientCert: cliCertPath,
+		clientKey:  cliKeyPath,
+	}
+}
+
+func TestNewRestfulTLS(t *testing.T) {
+	pki := generateTestPKI(t, "milvus.internal")
+
+	caBytes, err := os.ReadFile(pki.caCert)
+	require.NoError(t, err)
+	clientPool := x509.NewCertPool()
+	require.True(t, clientPool.AppendCertsFromPEM(caBytes))
+
+	t.Run("ServerTLSWithPrivateCAAndServerName", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{pki.serverCert}}
+		srv.StartTLS()
+		defer srv.Close()
+
+		c := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:    param.Value[string]{Val: cfg.TLSServer},
+				CACertPath: param.Value[string]{Val: pki.caCert},
+				ServerName: param.Value[string]{Val: "milvus.internal"},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: srv.URL},
+			},
+		}
+		cli, err := NewRestful(c)
+		require.NoError(t, err)
+		assert.NoError(t, cli.CommitImport(t.Context(), "db1", "job1"))
+
+		// Without ServerName, verification against the loopback IP fails because the cert SAN is milvus.internal.
+		cNoSAN := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:    param.Value[string]{Val: cfg.TLSServer},
+				CACertPath: param.Value[string]{Val: pki.caCert},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: srv.URL},
+			},
+		}
+		cliNoSAN, err := NewRestful(cNoSAN)
+		require.NoError(t, err)
+		_, err = cliNoSAN.GetSegmentInfo(t.Context(), "db1", 1, 1)
+		var hostErr x509.HostnameError
+		assert.ErrorAs(t, err, &hostErr)
+	})
+
+	t.Run("MutualTLSPresentsClientCert", func(t *testing.T) {
+		var peerCount atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS != nil {
+				peerCount.Store(int32(len(r.TLS.PeerCertificates)))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}))
+		srv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    clientPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		c := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:      param.Value[string]{Val: cfg.TLSMutual},
+				CACertPath:   param.Value[string]{Val: pki.caCert},
+				ServerName:   param.Value[string]{Val: "milvus.internal"},
+				MTLSCertPath: param.Value[string]{Val: pki.clientCert},
+				MTLSKeyPath:  param.Value[string]{Val: pki.clientKey},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: srv.URL},
+			},
+		}
+		cli, err := NewRestful(c)
+		require.NoError(t, err)
+		require.NoError(t, cli.CommitImport(t.Context(), "db1", "job1"))
+		assert.Equal(t, int32(1), peerCount.Load())
+
+		// Without a client certificate, mTLS handshake is rejected.
+		cServerOnly := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:    param.Value[string]{Val: cfg.TLSServer},
+				CACertPath: param.Value[string]{Val: pki.caCert},
+				ServerName: param.Value[string]{Val: "milvus.internal"},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: srv.URL},
+			},
+		}
+		cliServerOnly, err := NewRestful(cServerOnly)
+		require.NoError(t, err)
+		_, err = cliServerOnly.GetSegmentInfo(t.Context(), "db1", 1, 1)
+		assert.Error(t, err)
+	})
+
+	t.Run("MutualTLSMissingKeyPairReturnsError", func(t *testing.T) {
+		c := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:      param.Value[string]{Val: cfg.TLSMutual},
+				CACertPath:   param.Value[string]{Val: pki.caCert},
+				MTLSCertPath: param.Value[string]{Val: "/no/such/cert.pem"},
+				MTLSKeyPath:  param.Value[string]{Val: "/no/such/key.pem"},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: "https://milvus.internal:19530"},
+			},
+		}
+		_, err := NewRestful(c)
+		assert.Error(t, err)
+	})
+
+	t.Run("InvalidCACertReturnsError", func(t *testing.T) {
+		badCA := filepath.Join(t.TempDir(), "bad-ca.pem")
+		require.NoError(t, os.WriteFile(badCA, []byte("not-a-valid-pem"), 0o600))
+
+		c := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:    param.Value[string]{Val: cfg.TLSServer},
+				CACertPath: param.Value[string]{Val: badCA},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: "https://milvus.internal:19530"},
+			},
+		}
+		_, err := NewRestful(c)
+		assert.ErrorContains(t, err, "append ca certificates")
+	})
+
+	t.Run("PlaintextEndpointSkipsTLSConfig", func(t *testing.T) {
+		c := &cfg.MilvusConfig{
+			Grpc: cfg.MilvusGrpcConfig{
+				TLSMode:      param.Value[string]{Val: cfg.TLSMutual},
+				CACertPath:   param.Value[string]{Val: "/no/such/ca.pem"},
+				MTLSCertPath: param.Value[string]{Val: "/no/such/cert.pem"},
+				MTLSKeyPath:  param.Value[string]{Val: "/no/such/key.pem"},
+			},
+			Rest: cfg.MilvusRestConfig{
+				Endpoint: param.Value[string]{Val: "http://127.0.0.1:19530"},
+			},
+		}
+		cli, err := NewRestful(c)
+		require.NoError(t, err)
+		assert.NotNil(t, cli)
 	})
 }

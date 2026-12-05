@@ -281,9 +281,9 @@ func grpcAuth(username, password string) string {
 	return ""
 }
 
-func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error) {
-	if c.TLSMode.Val == cfg.TLSDisabled {
-		return insecure.NewCredentials(), nil
+func buildTLSConfig(c *cfg.MilvusGrpcConfig) (*tls.Config, error) {
+	if c.TLSMode.Val == cfg.TLSDisabled || c.TLSMode.Val == "" {
+		return nil, nil
 	}
 
 	// Both server and mutual verify the server certificate.
@@ -311,6 +311,18 @@ func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error
 			return nil, fmt.Errorf("client: load client cert: %w", err)
 		}
 		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsCfg, nil
+}
+
+func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error) {
+	tlsCfg, err := buildTLSConfig(c)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg == nil {
+		return insecure.NewCredentials(), nil
 	}
 
 	return credentials.NewTLS(tlsCfg), nil
