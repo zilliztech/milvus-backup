@@ -14,6 +14,7 @@
 package log
 
 import (
+	"io"
 	"time"
 
 	"go.uber.org/zap"
@@ -42,6 +43,9 @@ type Config struct {
 	Level string `toml:"level" json:"level"`
 	// Console
 	Console bool `toml:"console" json:"console"`
+	// ConsoleWriter is the destination used when Console is true.
+	// When nil, os.Stdout is used.
+	ConsoleWriter io.Writer `toml:"-" json:"-"`
 	// grpc log level
 	GrpcLevel string `toml:"grpc-level" json:"grpc-level"`
 	// Log format. one of json, text, or console.
