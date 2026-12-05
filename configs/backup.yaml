@@ -42,6 +42,16 @@ milvus:
   # which covers deployments where one proxy serves both protocols.
   rest:
     endpoint: ""
+    # TLS settings for an https endpoint. Left unset, they are inherited from
+    # milvus.grpc when its tlsMode is server or mutual (the client key pair only
+    # from mutual). Setting one here, even to "", overrides the inherited value,
+    # which is how REST behind a different proxy gets its own CA or server name.
+    # They are rejected when the endpoint is http.
+    # caCertPath: ""
+    # serverName: ""
+    # Setting the client key pair enables mutual TLS; both are required together.
+    # mtlsCertPath: ""
+    # mtlsKeyPath: ""
 
   # The Milvus internal management endpoint, serving GC pause/resume.
   management:
