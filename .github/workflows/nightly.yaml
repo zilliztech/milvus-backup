@@ -8,24 +8,40 @@ on:
 env:
   go-version: 1.26
 
-
 jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Go ${{ env.go-version }}
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.go-version }}
+          cache: true
+      - name: Build milvus-backup
+        timeout-minutes: 5
+        run: go build -o milvus-backup .
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: milvus-backup
+          if-no-files-found: error
+          retention-days: 1
+
+  # main.yaml already runs full 2.6-latest, 3.0-latest, and master-latest E2E
+  # and RBAC suites on its daily 00:00 UTC schedule. Keep nightly.yaml focused
+  # on 2.5 compatibility so daily runs do not duplicate those versions.
   test-backup-restore-api:
+    name: Backup and restore api (${{ matrix.milvus_version }}, ${{ matrix.suite }})
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        milvus_version: ["master", "3.0", "2.6", "2.5"]
-        case_tag: [L0, L1, L2, MASTER, RELEASE, RBAC]
-        # MASTER-tagged cases cover features that landed in 3.0 (MinHash
-        # functions), so they run on master and 3.0 but not on 2.6/2.5.
-        exclude:
-          - milvus_version: 2.5
-            case_tag: MASTER
-          - milvus_version: 2.6
-            case_tag: MASTER
-          - milvus_version: 2.5
-            case_tag: RELEASE
+        milvus_version: ["2.5"]
+        suite: [e2e, rbac]
 
     steps:
       - uses: actions/checkout@v7
@@ -36,21 +52,22 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
 
-      - name: Build
-        timeout-minutes: 5
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
+
+      - name: Configure backup.yaml
+        timeout-minutes: 1
         shell: bash
         run: |
           yq -i '.log.level = "debug"' configs/backup.yaml
           cat configs/backup.yaml || true
-          go get
-          go build
-      - name: Install dependency
 
+      - name: Install dependency
         timeout-minutes: 5
         working-directory: tests
         shell: bash
@@ -58,92 +75,81 @@ jobs:
           pip install -r requirements.txt --trusted-host https://test.pypi.org
 
       - name: Milvus deploy
-
         timeout-minutes: 15
         shell: bash
         working-directory: deployment/standalone
         run: |
           compose_args=(-f docker-compose.yml)
-          if [ "${{ matrix.case_tag }}" == "RBAC" ]; then
+          if [ "${{ matrix.suite }}" == "rbac" ]; then
             compose_args+=(-f docker-compose.rbac.yaml)
-          elif [ "${{ matrix.case_tag }}" == "MASTER" ] || [ "${{ matrix.case_tag }}" == "RELEASE" ] || [ "${{ matrix.milvus_version }}" == "master" ]; then
-            compose_args+=(-f docker-compose.tei.yaml)
           fi
           tag=$(python ../../scripts/get_image_tag_by_short_name.py --tag ${{ matrix.milvus_version }}-latest) && echo $tag
           yq -i ".services.standalone.image=\"milvusdb/milvus:${tag}\"" docker-compose.yml
-          # On 3.0 and master, keep auto compaction on even though the
-          # l0compact suite wants it off: 3.0+ enables sort compaction, whose
-          # event-driven trigger ignores enableAutoCompaction while the
-          # periodic retry honors it. With it off, a sort compaction rejected
-          # by a snapshot export pin is never retried, the segment stays
-          # unsorted and is never indexed, and any create_index on the
-          # collection hangs forever. The l0compact cases only pass on 2.6
-          # anyway.
-          # Same override as main.yaml; without it the master L1/RELEASE legs
-          # hang in test_milvus_restore_back_all_supported_data_type until the
-          # 180min job timeout kills the whole leg.
-          if [ "${{ matrix.milvus_version }}" == "master" ] || [ "${{ matrix.milvus_version }}" == "3.0" ]; then
-            yq -i '.dataCoord.compaction.enableAutoCompaction = true' custom_config.yaml
-          fi
           cat custom_config.yaml || true
-          mkdir -p volumes/etcd volumes/minio volumes/milvus volumes/embeddings-data
+          mkdir -p volumes/etcd volumes/minio volumes/milvus
           sudo chmod -R 777 volumes
           sudo docker compose "${compose_args[@]}" up -d --wait
           sudo docker compose "${compose_args[@]}" ps -a
 
-      - name: Start server
-        timeout-minutes: 5
+      - name: Start backup server
+        timeout-minutes: 2
         shell: bash
         run: |
-          ./milvus-backup server > server.log 2>&1 &
+          nohup ./milvus-backup server > server.log 2>&1 &
+          for _ in {1..50}; do
+            if curl -fsS http://localhost:8080/api/v1/hello > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          cat server.log || true
+          exit 1
 
       - name: Run test
-        timeout-minutes: 180
+        timeout-minutes: 60
         shell: bash
         working-directory: tests
         run: |
-          if [ ${{ matrix.case_tag }} == "RBAC" ]; then
-            pytest -s -v --tags ${{ matrix.case_tag }}
-          elif [ ${{ matrix.case_tag }} == "MASTER" ] || [ ${{ matrix.case_tag }} == "RELEASE" ] || [ ${{ matrix.milvus_version }} == "master" ]; then
-            pytest -s -v --tags ${{ matrix.case_tag }} -n 4 --tei_endpoint http://text-embeddings:80
+          if [ "${{ matrix.suite }}" == "rbac" ]; then
+            pytest -s -v --tags RBAC
           else
-            pytest -s -v --tags ${{ matrix.case_tag }} -n 4
+            pytest -s -v --tags L0 L1 L2 -n 4
           fi
 
-      - name: Get Milvus status
-        shell: bash
-        working-directory: deployment/standalone
-        run: |
-          sudo docker compose -f docker-compose.yml ps -a || true
-          kubectl get pods -n default || true
-
-      - name: Export logs
-        if: ${{ always() }}
+      - name: Export logs on failure
+        if: ${{ failure() }}
         shell: bash
         working-directory: deployment/standalone
         run: |
           bash ../../scripts/export_log_docker.sh logs
+          sudo docker ps -a > logs/docker_ps.txt 2>&1 || true
 
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
-          name: logs-docker-standalone-${{ matrix.milvus_version }}-${{ matrix.case_tag }}
+          name: logs-docker-standalone-${{ matrix.milvus_version }}-${{ matrix.suite }}
           path: |
             ./logs
             ./server.log
             /tmp/ci_logs
             deployment/standalone/logs
 
+  # Keep 2 diagonal Helm/kind smoke legs covering both MinIO rootPath values
+  # ("" and "file") and both backup bucket modes (separate "milvus-backup" vs
+  # shared "milvus-bucket") so K8s/Helm deployment coverage remains intact.
   test-backup-restore-with-custom-config:
+    name: Backup and restore with custom config (${{ matrix.milvus_minio_rootpath || 'empty' }}, ${{ matrix.backup_bucket_name }})
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        deploy_tools: [helm]
-        milvus_mode: [standalone]
-        milvus_minio_rootpath: ["", "file"]
-        backup_bucket_name: ["milvus-backup", "milvus-bucket"]
+        include:
+          - milvus_minio_rootpath: ""
+            backup_bucket_name: milvus-backup
+          - milvus_minio_rootpath: file
+            backup_bucket_name: milvus-bucket
 
     steps:
       - uses: actions/checkout@v7
@@ -154,78 +160,68 @@ jobs:
           python-version: '3.10'
           cache: pip
 
-      - uses: actions/setup-go@v7
+      - name: Download binaries
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.go-version }}
-          cache: true
+          name: binaries
+
+      - name: Make binaries executable
+        run: chmod +x milvus-backup
 
       - name: Creating kind cluster
-        if: ${{ matrix.deploy_tools == 'helm' }}
         uses: helm/kind-action@v1.15.2
 
       - name: Modify Milvus config
-
-        timeout-minutes: 15
+        timeout-minutes: 5
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
           # values.yaml holds the milvus helm chart's values, not a milvus-backup config,
           # so this key is the chart's own spelling and does not track the backup schema.
           yq -i '.minio.rootPath = "${{ matrix.milvus_minio_rootpath }}"' values.yaml
-      - name: Build
-        timeout-minutes: 5
+
+      - name: Configure backup.yaml
+        timeout-minutes: 1
         shell: bash
         run: |
-          if [ ${{ matrix.deploy_tools }} == 'helm' ]; then
-            yq -i '.milvus.storage.bucketName = "milvus-bucket"' configs/backup.yaml
-            yq -i '.milvus.storage.rootPath = "${{ matrix.milvus_minio_rootpath }}"' configs/backup.yaml
-            yq -i '.backup.storage.bucketName = "${{ matrix.backup_bucket_name }}"' configs/backup.yaml
-
-          fi
+          yq -i '.milvus.storage.bucketName = "milvus-bucket"' configs/backup.yaml
+          yq -i '.milvus.storage.rootPath = "${{ matrix.milvus_minio_rootpath }}"' configs/backup.yaml
+          yq -i '.backup.storage.bucketName = "${{ matrix.backup_bucket_name }}"' configs/backup.yaml
           yq -i '.log.level = "debug"' configs/backup.yaml
           cat configs/backup.yaml || true
-          go get
-          go build
-      - name: Install dependency
 
+      - name: Install dependency
         timeout-minutes: 5
         working-directory: tests
         shell: bash
         run: |
           pip install -r requirements.txt --trusted-host https://test.pypi.org
-      - name: Milvus deploy
 
+      - name: Milvus deploy
         timeout-minutes: 15
         shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
+        working-directory: deployment/standalone
         run: |
-          if [ ${{ matrix.deploy_tools}} == "helm" ]; then
-            helm repo add milvus https://milvus-io.github.io/milvus-helm
-            helm repo update
-            helm install --wait --timeout 600s milvus-backup milvus/milvus -f values.yaml
-            kubectl get pods
-            kubectl port-forward service/milvus-backup 19530 >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-backup-minio 9000  >/dev/null 2>&1 &
-            kubectl port-forward service/milvus-backup 9091 >/dev/null 2>&1 &
-            sleep 10
-            nc -vz 127.0.0.1 19530
-            nc -vz 127.0.0.1 9000
-            nc -vz 127.0.0.1 9091
-            sleep 10
-            kubectl get pods -n default | grep milvus-backup
-          fi
+          helm repo add milvus https://milvus-io.github.io/milvus-helm
+          helm repo update
+          helm install --wait --timeout 600s milvus-backup milvus/milvus -f values.yaml
+          kubectl get pods
+          kubectl port-forward service/milvus-backup 19530 >/dev/null 2>&1 &
+          kubectl port-forward service/milvus-backup-minio 9000  >/dev/null 2>&1 &
+          kubectl port-forward service/milvus-backup 9091 >/dev/null 2>&1 &
+          sleep 10
+          nc -vz 127.0.0.1 19530
+          nc -vz 127.0.0.1 9000
+          nc -vz 127.0.0.1 9091
+          sleep 10
+          kubectl get pods -n default | grep milvus-backup
 
-          if [ ${{ matrix.deploy_tools}} == "docker-compose" ]; then
-            mkdir -p volumes/etcd volumes/minio volumes/milvus
-            sudo chmod -R 777 volumes
-            sudo docker compose -f docker-compose.yml up -d --wait
-            sudo docker compose -f docker-compose.yml ps -a
-          fi
       - name: Prepare data
         timeout-minutes: 5
         shell: bash
         run: |
           python example/prepare_data.py
+
       - name: Backup
         timeout-minutes: 5
         shell: bash
@@ -234,36 +230,33 @@ jobs:
           ./milvus-backup list
           ./milvus-backup create -n my_backup
           ./milvus-backup list
+
       - name: Restore backup
         timeout-minutes: 5
         shell: bash
         run: |
           ./milvus-backup restore -n my_backup -s _recover
+
       - name: Verify data
         timeout-minutes: 5
         shell: bash
         run: |
           python example/verify_data.py
-      - name: Export logs
-        if: ${{ always() }}
-        shell: bash
-        working-directory: deployment/${{ matrix.milvus_mode }}
-        run: |
-          if [ ${{ matrix.deploy_tools}} == "helm" ]; then
-            bash ../../scripts/export_log_k8s.sh default milvus-backup logs
-          fi
 
-          if [ ${{ matrix.deploy_tools}} == "docker-compose" ]; then
-            bash ../../scripts/export_log_docker.sh logs
-          fi
+      - name: Export logs on failure
+        if: ${{ failure() }}
+        shell: bash
+        working-directory: deployment/standalone
+        run: |
+          bash ../../scripts/export_log_k8s.sh default milvus-backup logs
 
       - name: Upload logs
         if: ${{ ! success() }}
         uses: actions/upload-artifact@v7
         with:
-          name: custom-config-${{ matrix.deploy_tools }}-${{ matrix.milvus_mode }}
+          name: custom-config-helm-${{ matrix.milvus_minio_rootpath || 'empty' }}-${{ matrix.backup_bucket_name }}
           path: |
             ./logs
             ./server.log
             /tmp/ci_logs
-            deployment/${{ matrix.milvus_mode }}/logs
+            deployment/standalone/logs

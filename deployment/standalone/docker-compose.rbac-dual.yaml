@@ -1,0 +1,57 @@
+# Adds a second isolated Milvus standalone + MinIO pair alongside the primary
+# RBAC standalone from docker-compose.yml + docker-compose.rbac.yaml, sharing
+# etcd under a separate rootPath (by-dev-restore). Used by CI to verify
+# cross-instance streaming backup/restore with RBAC without kind/Helm overhead.
+#
+# Deploy with:
+#   docker compose -f docker-compose.yml -f docker-compose.rbac.yaml -f docker-compose.rbac-dual.yaml up -d --wait
+services:
+  minio-restore:
+    container_name: milvus-minio-restore
+    # The upstream minio/minio images are gone from both Docker Hub and quay;
+    # milvusdb/minio is the Zilliz-maintained multi-arch mirror on Docker Hub
+    # (synced from the approved source image, see milvus-io/milvus#53889).
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9011:9001"
+      - "9010:9000"
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio-restore:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 20s
+      retries: 3
+
+  standalone-restore:
+    container_name: milvus-standalone-restore
+    image: milvusdb/milvus:v2.6.6
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+    - seccomp:unconfined
+    environment:
+      MINIO_REGION: us-east-1
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio-restore:9000
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus-restore:/var/lib/milvus
+      - ./user-rbac-restore.yaml:/milvus/configs/user.yaml
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 5s
+      start_period: 90s
+      start_interval: 2s
+      timeout: 20s
+      retries: 3
+    ports:
+      - "19531:19530"
+      - "9092:9091"
+    depends_on:
+      - "etcd"
+      - "minio-restore"
