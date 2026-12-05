@@ -79,6 +79,7 @@ func TestValidateName(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "Valid", input: "backup"},
+		{name: "Empty", input: "", wantErr: true},
 		{name: "Whitespace", input: "backup ", wantErr: true},
 		{name: "Length", input: strings.Repeat("a", 129), wantErr: true},
 		{name: "StartWithNumber", input: "1backup", wantErr: true},
