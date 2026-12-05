@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/imroc/req/v3"
@@ -391,6 +392,15 @@ func newRestful(c *cfg.MilvusConfig, auth string) (*RestfulClient, error) {
 	log.Info("new milvus restful client", zap.String("baseURL", baseURL))
 
 	cli := req.C().SetBaseURL(baseURL)
+	if strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+		tlsCfg, err := buildTLSConfig(&c.Grpc)
+		if err != nil {
+			return nil, fmt.Errorf("client: create restful tls config: %w", err)
+		}
+		if tlsCfg != nil {
+			cli.SetTLSClientConfig(tlsCfg)
+		}
+	}
 	if len(auth) != 0 {
 		cli.SetCommonBearerAuthToken(auth)
 	}
