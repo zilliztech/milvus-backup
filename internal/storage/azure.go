@@ -503,16 +503,11 @@ func isAzureBatchDeleteUnsupported(err error) bool {
 func (a *AzureClient) BucketExist(ctx context.Context, _ string) (bool, error) {
 	_, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).
 		GetProperties(ctx, &container.GetPropertiesOptions{})
-
 	if err != nil {
-		azErr, ok := errors.AsType[*azcore.ResponseError](err)
-		if !ok {
-			return false, fmt.Errorf("storage: azure get container properties: %w", err)
-		}
-
-		if azErr.ErrorCode == string(bloberror.ContainerNotFound) {
+		if bloberror.HasCode(err, bloberror.ContainerNotFound) {
 			return false, nil
 		}
+		return false, fmt.Errorf("storage: azure get container properties: %w", err)
 	}
 
 	return true, nil

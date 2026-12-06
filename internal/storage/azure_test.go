@@ -343,3 +343,43 @@ func TestAzureSASUsesUTC(t *testing.T) {
 		assert.Equal(t, "2026-11-27T07:59:50Z", query.Get("se"))
 	})
 }
+
+func TestAzureBucketExist(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		errorCode bloberror.Code
+		wantExist bool
+		wantErr   bool
+	}{
+		{"Exists", http.StatusOK, "", true, false},
+		{"ContainerNotFound", http.StatusNotFound, bloberror.ContainerNotFound, false, false},
+		{"Forbidden", http.StatusForbidden, bloberror.AuthorizationPermissionMismatch, false, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newAzureBatchTestClient(t, func(r *http.Request) (*http.Response, error) {
+				h := http.Header{}
+				if tt.errorCode != "" {
+					h.Set("x-ms-error-code", string(tt.errorCode))
+				}
+				return &http.Response{
+					StatusCode: tt.status,
+					Header:     h,
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			})
+
+			exist, err := cli.BucketExist(t.Context(), "")
+			assert.Equal(t, tt.wantExist, exist)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.True(t, bloberror.HasCode(err, tt.errorCode))
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
