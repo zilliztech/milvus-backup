@@ -12,6 +12,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg/loader"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
+	"github.com/zilliztech/milvus-backup/internal/progressbar"
 )
 
 type Options struct {
@@ -42,8 +43,9 @@ func (o *Options) InitGlobalVars() *cfg.Config {
 // log package does not have to know about a configuration schema.
 func logConfig(c *cfg.LogConfig) *log.Config {
 	return &log.Config{
-		Level:   c.Level.Val,
-		Console: c.Console.Val,
+		Level:         c.Level.Val,
+		Console:       c.Console.Val,
+		ConsoleWriter: progressbar.Stdout,
 		File: log.FileLogConfig{
 			Filename:   c.File.Path.Val,
 			MaxSize:    c.File.MaxSizeMiB.Val,

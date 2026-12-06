@@ -38,8 +38,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
-
-	"github.com/zilliztech/milvus-backup/internal/progressbar"
 )
 
 var (
@@ -77,8 +75,11 @@ func initLogger(cfg *Config, opts ...zap.Option) (*zap.Logger, *ZapProperties, e
 		outputs = append(outputs, zapcore.AddSync(lg))
 	}
 	if cfg.Console {
-		stdOut := zapcore.AddSync(progressbar.Stdout)
-		outputs = append(outputs, stdOut)
+		w := cfg.ConsoleWriter
+		if w == nil {
+			w = os.Stdout
+		}
+		outputs = append(outputs, zapcore.AddSync(w))
 	}
 	writer := zap.CombineWriteSyncers(outputs...)
 	return InitLoggerWithWriteSyncer(cfg, writer, opts...)
