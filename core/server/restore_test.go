@@ -286,28 +286,25 @@ func TestNewBackupFilter(t *testing.T) {
 		}
 		f, err := newBackupFilter(request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"db1":     {AllowAll: true},
-			"db2":     {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-			"default": {CollName: map[string]struct{}{"coll3": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("db1.*,db2.coll1,db2.coll2,default.coll3")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("FromCollectionNames", func(t *testing.T) {
 		request := &apiv1.RestoreBackupRequest{CollectionNames: []string{"coll1", "db2.coll2"}}
 		f, err := newBackupFilter(request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"default": {CollName: map[string]struct{}{"coll1": {}}},
-			"db2":     {CollName: map[string]struct{}{"coll2": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("default.coll1,db2.coll2")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("Empty", func(t *testing.T) {
 		request := &apiv1.RestoreBackupRequest{}
 		f, err := newBackupFilter(request)
 		require.NoError(t, err)
-		assert.Empty(t, f.DBCollFilter)
+		assert.Equal(t, filter.Spec{}, f)
 	})
 }
 
@@ -324,10 +321,18 @@ func TestNewTaskFilter(t *testing.T) {
 			}}
 		f, err := newTaskFilter(request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"db1": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-			"db2": {CollName: map[string]struct{}{"coll3": {}, "coll4": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("db1.coll1,db1.coll2,db2.coll3,db2.coll4")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
+	})
+
+	t.Run("FromPlanWithoutFilterAllowsAll", func(t *testing.T) {
+		request := &apiv1.RestoreBackupRequest{
+			RestorePlan: &apiv1.RestorePlan{},
+		}
+		f, err := newTaskFilter(request)
+		require.NoError(t, err)
+		assert.Equal(t, filter.Spec{}, f)
 	})
 
 	t.Run("FromDBCollections", func(t *testing.T) {
@@ -335,18 +340,16 @@ func TestNewTaskFilter(t *testing.T) {
 			`{"db1":[],"db2":["coll1","coll2"], "": ["coll3"]}`)}
 		f, err := newTaskFilter(request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"db1":     {AllowAll: true},
-			"db2":     {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-			"default": {CollName: map[string]struct{}{"coll3": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("db1.*,db2.coll1,db2.coll2,default.coll3")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("Empty", func(t *testing.T) {
 		request := &apiv1.RestoreBackupRequest{}
 		f, err := newTaskFilter(request)
 		require.NoError(t, err)
-		assert.Empty(t, f.DBCollFilter)
+		assert.Equal(t, filter.Spec{}, f)
 	})
 }
 

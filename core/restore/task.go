@@ -39,7 +39,7 @@ type Plan struct {
 	// BackupFilter filters databases and collections from the backup.
 	// It is mainly for backward compatibility and can be
 	// removed after the dbCollection parameter is completely deprecated.
-	BackupFilter filter.Filter
+	BackupFilter filter.Spec
 
 	// mapping
 	DBMapper   map[string][]DBMapping
@@ -49,7 +49,7 @@ type Plan struct {
 	CollOverrides map[string]CollOverride
 
 	// TaskFilter filters databases and collections after mapping.
-	TaskFilter filter.Filter
+	TaskFilter filter.Spec
 }
 
 // CollMapper is the interface for renaming collection.

@@ -1,33 +1,24 @@
 package filter
 
 import (
+	"context"
 	"fmt"
-	"regexp"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/zilliztech/milvus-backup/internal/collref"
 )
 
-// filter format
-//
-// rule 1. key: db1.*
-// rule 2. key: db1.coll1
-// rule 3. key: coll1, means use default db
-// rule 4. key: db1.
-
-var (
-	_rule1Regex = regexp.MustCompile(`^(\w+)\.\*$`)
-	_rule2Regex = regexp.MustCompile(`^(\w+)\.(\w+)$`)
-	_rule3Regex = regexp.MustCompile(`^(\w+)$`)
-	_rule4Regex = regexp.MustCompile(`^(\w+)\.$`)
-)
-
-type ruleKind int
+// ruleKind identifies the syntactic form of a filter or mapper token.
+// Its numeric values match the rule types returned by InferMapperRuleType.
+type ruleKind uint8
 
 const (
-	ruleAllowAll ruleKind = iota + 1 // db1.* (all collections in database)
-	ruleColl                         // db1.coll1 or coll1 (specific collection)
-	ruleEmptyDB                      // db1. (database only, empty collection list)
+	ruleAllowAll    ruleKind = iota + 1 // 1: "db.*"    — all collections in db
+	ruleDBColl                          // 2: "db.coll" — specific collection in db
+	ruleDefaultColl                     // 3: "coll"    — specific collection in default db
+	ruleEmptyDB                         // 4: "db."     — db only, no collections
 )
 
 type rule struct {
@@ -37,50 +28,79 @@ type rule struct {
 	coll string
 }
 
-// parseRule parses a single filter token into its structured form (syntax only).
-func parseRule(s string) (rule, error) {
-	if m := _rule1Regex.FindStringSubmatch(s); m != nil {
-		return rule{kind: ruleAllowAll, raw: s, db: m[1]}, nil
-	}
-
-	if m := _rule2Regex.FindStringSubmatch(s); m != nil {
-		return rule{kind: ruleColl, raw: s, db: m[1], coll: m[2]}, nil
-	}
-
-	if m := _rule3Regex.FindStringSubmatch(s); m != nil {
-		return rule{kind: ruleColl, raw: s, db: collref.DefaultDBName, coll: m[1]}, nil
-	}
-
-	if m := _rule4Regex.FindStringSubmatch(s); m != nil {
-		return rule{kind: ruleEmptyDB, raw: s, db: m[1]}, nil
-	}
-
-	return rule{}, fmt.Errorf("filter: invalid filter rule: %s", s)
-}
-
-// FromDBColls builds the filter from a plain database-to-collections map,
-// the shape the transports normalize their filter fields into. The single
-// entry ["*"] selects every collection of the database.
-func FromDBColls(filter map[string][]string) (Filter, error) {
-	dbCollFilter := make(map[string]CollFilter)
-	for dbName, colls := range filter {
-		if len(colls) == 1 && colls[0] == "*" {
-			dbCollFilter[dbName] = CollFilter{AllowAll: true}
-			continue
-		}
-
-		dbCollFilter[dbName] = CollFilter{CollName: make(map[string]struct{}, len(colls))}
-		for _, coll := range colls {
-			dbCollFilter[dbName].CollName[coll] = struct{}{}
-		}
-	}
-
-	return Filter{DBCollFilter: dbCollFilter}, nil
-}
-
-func Parse(s string) (Filter, error) {
+func isIdent(s string) bool {
 	if s == "" {
-		return Filter{}, nil
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseRule parses a single filter or mapper token into its structured form (syntax only).
+// Supported forms (identifiers match [A-Za-z0-9_]+):
+//   - "db.*"    -> ruleAllowAll (all collections in db)
+//   - "db.coll" -> ruleDBColl (specific collection in db)
+//   - "coll"    -> ruleDefaultColl (specific collection in default db)
+//   - "db."     -> ruleEmptyDB (db only, no collections)
+func parseRule(s string) (rule, error) {
+	before, after, hasDot := strings.Cut(s, ".")
+	if !hasDot {
+		if !isIdent(s) {
+			return rule{}, fmt.Errorf("filter: invalid filter rule: %s", s)
+		}
+		return rule{kind: ruleDefaultColl, raw: s, db: collref.DefaultDBName, coll: s}, nil
+	}
+
+	if !isIdent(before) {
+		return rule{}, fmt.Errorf("filter: invalid filter rule: %s", s)
+	}
+	switch {
+	case after == "*":
+		return rule{kind: ruleAllowAll, raw: s, db: before}, nil
+	case after == "":
+		return rule{kind: ruleEmptyDB, raw: s, db: before}, nil
+	case isIdent(after):
+		return rule{kind: ruleDBColl, raw: s, db: before, coll: after}, nil
+	default:
+		return rule{}, fmt.Errorf("filter: invalid filter rule: %s", s)
+	}
+}
+
+// Spec selects which databases and collections are in scope for a backup or restore.
+// The zero value is unfiltered and matches all databases and collections.
+type Spec struct {
+	byDB map[string]dbSpec
+}
+
+type dbSpec struct {
+	allowAll bool
+	colls    map[string]struct{} // non-nil only when len(colls) > 0
+}
+
+// Lister supplies database and collection names when resolving wildcards in a Spec.
+type Lister interface {
+	ListDatabases(ctx context.Context) ([]string, error)
+	ListCollections(ctx context.Context, db string) ([]string, error)
+}
+
+// Parse parses a comma-separated CLI filter string (e.g. "db1.*,db2.coll1,coll3,db3.").
+//
+// Each rule must have one of four forms (identifiers match [A-Za-z0-9_]+):
+//   - "db.*"    — all collections in db
+//   - "db.coll" — a specific collection in db
+//   - "coll"    — a specific collection in the default database
+//   - "db."     — db only, with no collections
+//
+// An empty string returns the zero-value unfiltered Spec.
+// Conflicting rules for the same database (e.g. "db1.*,db1.coll1") return an error.
+func Parse(s string) (Spec, error) {
+	if s == "" {
+		return Spec{}, nil
 	}
 
 	// Stage 1: syntax — parse every token and group rules by database.
@@ -89,7 +109,7 @@ func Parse(s string) (Filter, error) {
 	for raw := range strings.SplitSeq(s, ",") {
 		r, err := parseRule(raw)
 		if err != nil {
-			return Filter{}, err
+			return Spec{}, err
 		}
 		if _, seen := byDB[r.db]; !seen {
 			dbOrder = append(dbOrder, r.db)
@@ -97,94 +117,221 @@ func Parse(s string) (Filter, error) {
 		byDB[r.db] = append(byDB[r.db], r)
 	}
 
-	// Stage 2: semantics — validate and lower each database's rules into CollFilter.
-	dbCollFilter := make(map[string]CollFilter, len(byDB))
+	// Stage 2: semantics — validate and lower each database's rules into dbSpec.
+	specs := make(map[string]dbSpec, len(byDB))
 	for _, db := range dbOrder {
-		cf, err := buildCollFilter(db, byDB[db])
+		ds, err := buildDBSpec(db, byDB[db])
 		if err != nil {
-			return Filter{}, err
+			return Spec{}, err
 		}
-		dbCollFilter[db] = cf
+		specs[db] = ds
 	}
 
-	return Filter{DBCollFilter: dbCollFilter}, nil
+	return Spec{byDB: specs}, nil
 }
 
-func buildCollFilter(db string, rules []rule) (CollFilter, error) {
+func buildDBSpec(db string, rules []rule) (dbSpec, error) {
 	if len(rules) == 1 {
 		switch rules[0].kind {
 		case ruleAllowAll:
-			return CollFilter{AllowAll: true}, nil
+			return dbSpec{allowAll: true}, nil
 		case ruleEmptyDB:
-			return CollFilter{}, nil
+			return dbSpec{}, nil
 		}
 	}
 
 	// Otherwise every rule for the database must name a specific collection.
 	colls := make(map[string]struct{}, len(rules))
 	for _, r := range rules {
-		if r.kind != ruleColl {
-			return CollFilter{}, fmt.Errorf("filter: conflicting rule %s for database %s", r.raw, db)
+		if r.kind != ruleDBColl && r.kind != ruleDefaultColl {
+			return dbSpec{}, fmt.Errorf("filter: conflicting rule %s for database %s", r.raw, db)
 		}
 		colls[r.coll] = struct{}{}
 	}
-	return CollFilter{CollName: colls}, nil
+	return dbSpec{colls: colls}, nil
 }
 
-type CollFilter struct {
-	AllowAll bool
-	CollName map[string]struct{}
+// FromDBColls builds a Spec from the wire filter map (database -> collection list).
+// For a database, ["*"] selects every collection and [] selects the database with no collections.
+// An empty map returns the zero-value unfiltered Spec.
+func FromDBColls(dbColls map[string][]string) (Spec, error) {
+	if len(dbColls) == 0 {
+		return Spec{}, nil
+	}
+
+	specs := make(map[string]dbSpec, len(dbColls))
+	for dbName, colls := range dbColls {
+		if !isIdent(dbName) {
+			return Spec{}, fmt.Errorf("filter: invalid database name: %s", dbName)
+		}
+		if len(colls) == 0 {
+			specs[dbName] = dbSpec{}
+			continue
+		}
+		if len(colls) == 1 && colls[0] == "*" {
+			specs[dbName] = dbSpec{allowAll: true}
+			continue
+		}
+
+		set := make(map[string]struct{}, len(colls))
+		for _, coll := range colls {
+			if coll == "*" {
+				return Spec{}, fmt.Errorf("filter: conflicting wildcard * for database %s", dbName)
+			}
+			if !isIdent(coll) {
+				return Spec{}, fmt.Errorf("filter: invalid collection name %s in database %s", coll, dbName)
+			}
+			set[coll] = struct{}{}
+		}
+		specs[dbName] = dbSpec{colls: set}
+	}
+
+	return Spec{byDB: specs}, nil
 }
 
-type Filter struct {
-	DBCollFilter map[string]CollFilter
+// FromLegacyDBColls builds a Spec from the deprecated db_collections map, where
+// an empty slice [] selects all collections in the database and an empty database
+// key "" normalizes to the default database.
+func FromLegacyDBColls(dbColls map[string][]string) (Spec, error) {
+	if len(dbColls) == 0 {
+		return Spec{}, nil
+	}
+
+	specs := make(map[string]dbSpec, len(dbColls))
+	for dbName, colls := range dbColls {
+		if dbName == "" {
+			dbName = collref.DefaultDBName
+		}
+		if _, exists := specs[dbName]; exists {
+			return Spec{}, fmt.Errorf("filter: duplicate database entry for %s", dbName)
+		}
+
+		if len(colls) == 0 {
+			specs[dbName] = dbSpec{allowAll: true}
+			continue
+		}
+
+		set := make(map[string]struct{}, len(colls))
+		for _, coll := range colls {
+			set[coll] = struct{}{}
+		}
+		specs[dbName] = dbSpec{colls: set}
+	}
+
+	return Spec{byDB: specs}, nil
 }
 
-func (f Filter) AllowDB(dbName string) bool {
-	if f.DBCollFilter == nil {
+// FromCollNames builds a Spec from the deprecated collection_names list
+// (entries of the form "db.coll" or "coll").
+func FromCollNames(names []string) (Spec, error) {
+	if len(names) == 0 {
+		return Spec{}, nil
+	}
+
+	specs := make(map[string]dbSpec)
+	for _, nameStr := range names {
+		collRef, err := collref.Parse(nameStr)
+		if err != nil {
+			return Spec{}, fmt.Errorf("filter: invalid collection name %s: %w", nameStr, err)
+		}
+		ds, ok := specs[collRef.DBName()]
+		if !ok {
+			ds = dbSpec{colls: make(map[string]struct{})}
+			specs[collRef.DBName()] = ds
+		}
+		ds.colls[collRef.CollName()] = struct{}{}
+	}
+
+	return Spec{byDB: specs}, nil
+}
+
+func (s Spec) AllowDB(dbName string) bool {
+	if s.byDB == nil {
 		return true
 	}
 
-	_, ok := f.DBCollFilter[dbName]
+	_, ok := s.byDB[dbName]
 	return ok
 }
 
-func (f Filter) AllowName(collRef collref.Name) bool {
-	if f.DBCollFilter == nil {
+func (s Spec) AllowName(collRef collref.Name) bool {
+	if s.byDB == nil {
 		return true
 	}
 
-	collFilter, ok := f.DBCollFilter[collRef.DBName()]
+	ds, ok := s.byDB[collRef.DBName()]
 	if !ok {
 		return false
 	}
 
-	if collFilter.AllowAll {
+	if ds.allowAll {
 		return true
 	}
 
-	_, ok = collFilter.CollName[collRef.CollName()]
+	_, ok = ds.colls[collRef.CollName()]
 	return ok
 }
 
-// InferMapperRuleType determines if both key and value match the same rule type.
-// Used for rename/mapping operations.
+// Resolve turns s into concrete database names and collection references,
+// querying lister only where wildcards require listing.
+func (s Spec) Resolve(ctx context.Context, lister Lister) ([]string, []collref.Name, error) {
+	if s.byDB == nil {
+		dbNames, err := lister.ListDatabases(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("filter: list databases: %w", err)
+		}
+
+		var collRefs []collref.Name
+		for _, dbName := range dbNames {
+			colls, err := lister.ListCollections(ctx, dbName)
+			if err != nil {
+				return nil, nil, fmt.Errorf("filter: list collections for db %s: %w", dbName, err)
+			}
+			for _, coll := range colls {
+				collRefs = append(collRefs, collref.New(dbName, coll))
+			}
+		}
+		return dbNames, collRefs, nil
+	}
+
+	dbNames := slices.Sorted(maps.Keys(s.byDB))
+	var collRefs []collref.Name
+	for _, dbName := range dbNames {
+		ds := s.byDB[dbName]
+		if ds.allowAll {
+			colls, err := lister.ListCollections(ctx, dbName)
+			if err != nil {
+				return nil, nil, fmt.Errorf("filter: list collections for db %s: %w", dbName, err)
+			}
+			for _, coll := range colls {
+				collRefs = append(collRefs, collref.New(dbName, coll))
+			}
+			continue
+		}
+
+		for _, coll := range slices.Sorted(maps.Keys(ds.colls)) {
+			collRefs = append(collRefs, collref.New(dbName, coll))
+		}
+	}
+
+	return dbNames, collRefs, nil
+}
+
+// InferMapperRuleType determines if both key and value match the same rule form,
+// returning the rule type used for rename/mapping operations:
+//   - 1: "db1.*"     -> "db2.*"     (all collections in a database)
+//   - 2: "db1.coll1" -> "db2.coll2" (explicit database and collection)
+//   - 3: "coll1"     -> "coll2"     (collection in the default database)
+//   - 4: "db1."      -> "db2."      (database only, no collections)
 func InferMapperRuleType(k, v string) (int, error) {
-	if _rule1Regex.MatchString(k) && _rule1Regex.MatchString(v) {
-		return 1, nil
+	rk, err := parseRule(k)
+	if err != nil {
+		return 0, fmt.Errorf("filter: invalid mapper rule: %s -> %s", k, v)
+	}
+	rv, err := parseRule(v)
+	if err != nil || rk.kind != rv.kind {
+		return 0, fmt.Errorf("filter: invalid mapper rule: %s -> %s", k, v)
 	}
 
-	if _rule2Regex.MatchString(k) && _rule2Regex.MatchString(v) {
-		return 2, nil
-	}
-
-	if _rule3Regex.MatchString(k) && _rule3Regex.MatchString(v) {
-		return 3, nil
-	}
-
-	if _rule4Regex.MatchString(k) && _rule4Regex.MatchString(v) {
-		return 4, nil
-	}
-
-	return 0, fmt.Errorf("filter: invalid mapper rule: %s -> %s", k, v)
+	return int(rk.kind), nil
 }

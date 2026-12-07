@@ -574,7 +574,9 @@ func TestNewTaskChecksEffectiveTargetsBeforeRegistration(t *testing.T) {
 	_, err = store.GetRestoreTask("job")
 	assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 
-	args.Plan.BackupFilter = filter.Filter{DBCollFilter: map[string]filter.CollFilter{"db": {CollName: map[string]struct{}{"a": {}}}}}
+	backupSpec, err := filter.Parse("db.a")
+	require.NoError(t, err)
+	args.Plan.BackupFilter = backupSpec
 	task, err := NewTask(t.Context(), args)
 	require.NoError(t, err)
 	require.Len(t, task.collTargets, 1)

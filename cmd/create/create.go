@@ -100,14 +100,10 @@ func (o *options) addFlags(cmd *cobra.Command) {
 	flags.AddRemoved(cmd, removedFlags)
 }
 
-func (o *options) toFilter() (filter.Filter, error) {
-	if o.filter == "" {
-		return filter.Filter{}, nil
-	}
-
+func (o *options) toFilter() (filter.Spec, error) {
 	f, err := filter.Parse(o.filter)
 	if err != nil {
-		return filter.Filter{}, fmt.Errorf("parse filter: %w", err)
+		return filter.Spec{}, fmt.Errorf("parse filter: %w", err)
 	}
 
 	return f, nil

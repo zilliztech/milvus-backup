@@ -262,10 +262,9 @@ func TestCreateBackupToFilter(t *testing.T) {
 			"db2": {Colls: []string{"coll1", "coll2"}},
 		}})
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"db1": {AllowAll: true},
-			"db2": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("db1.*,db2.coll1,db2.coll2")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("FromDBCollections", func(t *testing.T) {
@@ -275,11 +274,9 @@ func TestCreateBackupToFilter(t *testing.T) {
 			[]byte(`{"db_collections":{"db1":["coll1","coll2"],"db2":["coll3","coll4"],"db3":[]}}`), &request))
 		f, err := toFilter(&request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"db1": {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
-			"db2": {CollName: map[string]struct{}{"coll3": {}, "coll4": {}}},
-			"db3": {AllowAll: true},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("db1.coll1,db1.coll2,db2.coll3,db2.coll4,db3.*")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("FromCollectionNames", func(t *testing.T) {
@@ -287,16 +284,15 @@ func TestCreateBackupToFilter(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"collection_names":["coll1","db2.coll2"]}`), &request))
 		f, err := toFilter(&request)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]filter.CollFilter{
-			"default": {CollName: map[string]struct{}{"coll1": {}}},
-			"db2":     {CollName: map[string]struct{}{"coll2": {}}},
-		}, f.DBCollFilter)
+		want, err := filter.Parse("default.coll1,db2.coll2")
+		require.NoError(t, err)
+		assert.Equal(t, want, f)
 	})
 
 	t.Run("EmptyRequestFiltersNothing", func(t *testing.T) {
 		f, err := toFilter(&apiv1.CreateBackupRequest{})
 		require.NoError(t, err)
-		assert.Nil(t, f.DBCollFilter)
+		assert.Equal(t, filter.Spec{}, f)
 	})
 }
 
@@ -304,6 +300,9 @@ func TestCreateBackupToFilter(t *testing.T) {
 // JSON string holding the JSON object, or the object itself. Both must keep
 // building the same filter through the real bind path.
 func TestCreateBackupDbCollectionsWireForms(t *testing.T) {
+	want, err := filter.Parse("db1.*,db2.c1")
+	require.NoError(t, err)
+
 	for name, body := range map[string]string{
 		"StringForm": `{"backup_name":"backup1","db_collections":"{\"db1\":[],\"db2\":[\"c1\"]}"}`,
 		"ObjectForm": `{"backup_name":"backup1","db_collections":{"db1":[],"db2":["c1"]}}`,
@@ -318,10 +317,7 @@ func TestCreateBackupDbCollectionsWireForms(t *testing.T) {
 			s.engine.ServeHTTP(w, req)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
-			assert.Equal(t, map[string]filter.CollFilter{
-				"db1": {AllowAll: true},
-				"db2": {CollName: map[string]struct{}{"c1": {}}},
-			}, stub.req.Option.Filter.DBCollFilter)
+			assert.Equal(t, want, stub.req.Option.Filter)
 		})
 	}
 }
