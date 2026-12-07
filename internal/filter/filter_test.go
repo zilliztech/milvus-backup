@@ -40,6 +40,51 @@ func TestParse(t *testing.T) {
 		}, f.DBCollFilter)
 	})
 
+	t.Run("MultipleCollectionsSameDB", func(t *testing.T) {
+		f, err := Parse("db1.coll1,db1.coll2,coll3,default.coll4")
+		assert.NoError(t, err)
+		assert.Equal(t, map[string]CollFilter{
+			"db1":     {CollName: map[string]struct{}{"coll1": {}, "coll2": {}}},
+			"default": {CollName: map[string]struct{}{"coll3": {}, "coll4": {}}},
+		}, f.DBCollFilter)
+	})
+
+	t.Run("DuplicateCollectionsSameDB", func(t *testing.T) {
+		f, err := Parse("db1.coll1,db1.coll1,coll2,default.coll2")
+		assert.NoError(t, err)
+		assert.Equal(t, map[string]CollFilter{
+			"db1":     {CollName: map[string]struct{}{"coll1": {}}},
+			"default": {CollName: map[string]struct{}{"coll2": {}}},
+		}, f.DBCollFilter)
+	})
+
+	t.Run("ConflictingRules", func(t *testing.T) {
+		cases := []struct {
+			name string
+			rule string
+		}{
+			{"AllowAllThenColl", "db1.*,db1.coll1"},
+			{"EmptyDBThenColl", "db1.,db1.coll1"},
+			{"DefaultAllowAllThenImplicitColl", "default.*,coll1"},
+			{"DefaultEmptyDBThenImplicitColl", "default.,coll1"},
+			{"CollThenAllowAll", "db1.coll1,db1.*"},
+			{"CollThenEmptyDB", "db1.coll1,db1."},
+			{"ImplicitCollThenDefaultAllowAll", "coll1,default.*"},
+			{"ImplicitCollThenDefaultEmptyDB", "coll1,default."},
+			{"AllowAllThenEmptyDB", "db1.*,db1."},
+			{"EmptyDBThenAllowAll", "db1.,db1.*"},
+			{"DuplicateAllowAll", "db1.*,db1.*"},
+			{"DuplicateEmptyDB", "db1.,db1."},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Parse(tc.rule)
+				assert.ErrorContains(t, err, "conflicting rule")
+			})
+		}
+	})
+
 	t.Run("Invalid", func(t *testing.T) {
 		_, err := Parse("db1.*.,db2.coll1,coll3,db3.")
 		assert.Error(t, err)
