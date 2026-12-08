@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	aws "github.com/aws/aws-sdk-go-v2/aws"
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awscred "github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -66,6 +68,13 @@ const (
 	// uploads larger than this are split by the SDK's transfer manager into parts
 	// of this size, matching the part size the minio client used for large writes.
 	_uploadMultipartThreshold int64 = 64 * _MiB
+
+	// aws-sdk-go-v2 defaults to MaxIdleConnsPerHost=10 and MaxIdleConns=100,
+	// which evicts warm S3/OSS connections between copy bursts when
+	// transfer.concurrency is 128+. Size the idle pool at 2x transfer
+	// concurrency, clamped to a safe floor and ceiling.
+	_minIdleConnsPerHost = 128
+	_maxIdleConnsPerHost = 1024
 )
 
 var _ Client = (*S3Client)(nil)
@@ -168,15 +177,11 @@ func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) 
 		}
 		opts.BaseEndpoint = aws.String(scheme + "://" + cfg.Endpoint)
 	}
-	if cfg.CACertPath != "" {
-		// The SDK's TLS configuration is reachable only through the transport,
-		// so trusting a private CA means supplying one.
-		tr, err := tlsTransport(cfg.CACertPath)
-		if err != nil {
-			return s3.Options{}, fmt.Errorf("storage: %s create tls transport: %w", cfg.Provider, err)
-		}
-		opts.HTTPClient = &http.Client{Transport: tr}
+	httpCli, err := s3HTTPClient(cfg)
+	if err != nil {
+		return s3.Options{}, err
 	}
+	opts.HTTPClient = httpCli
 	if usePathStyle {
 		opts.UsePathStyle = true
 	}
@@ -190,6 +195,37 @@ func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) 
 	})
 
 	return opts, nil
+}
+
+func s3MaxIdleConnsPerHost(transferConcurrency int) int {
+	return min(max(2*transferConcurrency, _minIdleConnsPerHost), _maxIdleConnsPerHost)
+}
+
+// s3HTTPClient builds the SDK's HTTP client with an idle connection pool sized
+// for the transfer concurrency budget, and merges any custom CA bundle onto the
+// same transport so private-CA deployments keep the same pool sizing and SDK
+// transport defaults.
+func s3HTTPClient(cfg Config) (*awshttp.BuildableClient, error) {
+	var rootCAs *x509.CertPool
+	if cfg.CACertPath != "" {
+		var err error
+		rootCAs, err = loadRootCAs(cfg.CACertPath)
+		if err != nil {
+			return nil, fmt.Errorf("storage: %s create tls transport: %w", cfg.Provider, err)
+		}
+	}
+
+	maxIdle := s3MaxIdleConnsPerHost(cfg.TransferConcurrency)
+	return awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+		tr.MaxIdleConnsPerHost = maxIdle
+		tr.MaxIdleConns = maxIdle
+		if rootCAs != nil {
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			tr.TLSClientConfig.RootCAs = rootCAs
+		}
+	}), nil
 }
 
 // s3Retryer returns the SDK standard retryer configured for S3 operations,

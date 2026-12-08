@@ -74,6 +74,11 @@ type Config struct {
 	// MultipartCopyThresholdMiB is the file size threshold above which multipart copy is used.
 	// Default is 500 MiB if not set. GCP does not support multipart copy.
 	MultipartCopyThresholdMiB int64
+
+	// TransferConcurrency is the object-transfer concurrency budget used to
+	// size per-host HTTP idle connection pools so warm connections survive
+	// between copy bursts. Zero falls back to the pool's minimum floor.
+	TransferConcurrency int
 }
 
 type Credential struct {

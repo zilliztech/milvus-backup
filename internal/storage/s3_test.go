@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"crypto/md5"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
@@ -649,5 +651,67 @@ func TestS3ClientSelfSignedTLS(t *testing.T) {
 
 		_, err = cli.HeadObject(context.Background(), "key")
 		assert.NoError(t, err)
+	})
+}
+
+func TestS3MaxIdleConnsPerHost(t *testing.T) {
+	tests := []struct {
+		name        string
+		concurrency int
+		want        int
+	}{
+		{name: "NegativeUsesFloor", concurrency: -1, want: _minIdleConnsPerHost},
+		{name: "ZeroUsesFloor", concurrency: 0, want: _minIdleConnsPerHost},
+		{name: "BelowHalfFloorUsesFloor", concurrency: 32, want: _minIdleConnsPerHost},
+		{name: "DefaultDoublesConcurrency", concurrency: 128, want: 256},
+		{name: "HigherDoublesConcurrency", concurrency: 256, want: 512},
+		{name: "AboveHalfCeilingClampsToCeiling", concurrency: 2000, want: _maxIdleConnsPerHost},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, s3MaxIdleConnsPerHost(tt.concurrency))
+		})
+	}
+}
+
+func TestS3HTTPClient(t *testing.T) {
+	t.Run("SizesIdlePoolFromTransferConcurrency", func(t *testing.T) {
+		cfg := staticS3Cfg("test-bucket")
+		cfg.TransferConcurrency = 128
+
+		cli, err := s3HTTPClient(cfg)
+		require.NoError(t, err)
+
+		tr := cli.GetTransport()
+		assert.Equal(t, 256, tr.MaxIdleConnsPerHost)
+		assert.Equal(t, 256, tr.MaxIdleConns)
+		assert.Equal(t, awshttp.DefaultHTTPTransportMaxConnsPerHost, tr.MaxConnsPerHost)
+		assert.Equal(t, awshttp.DefaultHTTPTransportIdleConnTimeout, tr.IdleConnTimeout)
+		assert.True(t, tr.ForceAttemptHTTP2)
+	})
+
+	t.Run("CustomCAKeepsIdlePoolSizing", func(t *testing.T) {
+		cfg := staticS3Cfg("test-bucket")
+		cfg.TransferConcurrency = 200
+		cfg.CACertPath = writeTestCA(t)
+
+		cli, err := s3HTTPClient(cfg)
+		require.NoError(t, err)
+
+		tr := cli.GetTransport()
+		assert.Equal(t, 400, tr.MaxIdleConnsPerHost)
+		assert.Equal(t, 400, tr.MaxIdleConns)
+		require.NotNil(t, tr.TLSClientConfig)
+		assert.Equal(t, uint16(tls.VersionTLS12), tr.TLSClientConfig.MinVersion)
+		assert.NotNil(t, tr.TLSClientConfig.RootCAs)
+	})
+
+	t.Run("MissingCAFailsClientConstruction", func(t *testing.T) {
+		cfg := staticS3Cfg("test-bucket")
+		cfg.CACertPath = filepath.Join(t.TempDir(), "no-such-ca.pem")
+
+		_, err := s3HTTPClient(cfg)
+		assert.ErrorContains(t, err, "read ca cert")
 	})
 }

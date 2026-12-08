@@ -248,3 +248,30 @@ func TestStorageClientCreationLogsProviderAndAuthType(t *testing.T) {
 		assert.Zero(t, logs.FilterMessage("create storage client").Len())
 	})
 }
+
+func TestStorageConfigPropagatesTransferConcurrency(t *testing.T) {
+	c := &cfg.Config{
+		Transfer: cfg.TransferConfig{
+			Concurrency:               param.Value[int]{Val: 256},
+			MultipartCopyThresholdMiB: param.Value[int64]{Val: 64},
+		},
+	}
+
+	t.Run("MilvusStorageConfig", func(t *testing.T) {
+		got := MilvusStorageConfig(c)
+		assert.Equal(t, 256, got.TransferConcurrency)
+		assert.Equal(t, int64(64), got.MultipartCopyThresholdMiB)
+	})
+
+	t.Run("BackupStorageConfig", func(t *testing.T) {
+		got := BackupStorageConfig(c)
+		assert.Equal(t, 256, got.TransferConcurrency)
+		assert.Equal(t, int64(64), got.MultipartCopyThresholdMiB)
+	})
+
+	t.Run("PersistenceStorageConfig", func(t *testing.T) {
+		got := PersistenceStorageConfig(&c.Backup.Storage)
+		assert.Zero(t, got.TransferConcurrency)
+		assert.Zero(t, got.MultipartCopyThresholdMiB)
+	})
+}
