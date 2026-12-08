@@ -197,10 +197,6 @@ func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) 
 	return opts, nil
 }
 
-func s3MaxIdleConnsPerHost(transferConcurrency int) int {
-	return min(max(2*transferConcurrency, _minIdleConnsPerHost), _maxIdleConnsPerHost)
-}
-
 // s3HTTPClient builds the SDK's HTTP client with an idle connection pool sized
 // for the transfer concurrency budget, and merges any custom CA bundle onto the
 // same transport so private-CA deployments keep the same pool sizing and SDK
@@ -215,7 +211,7 @@ func s3HTTPClient(cfg Config) (*awshttp.BuildableClient, error) {
 		}
 	}
 
-	maxIdle := s3MaxIdleConnsPerHost(cfg.TransferConcurrency)
+	maxIdle := min(max(2*cfg.TransferConcurrency, _minIdleConnsPerHost), _maxIdleConnsPerHost)
 	return awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
 		tr.MaxIdleConnsPerHost = maxIdle
 		tr.MaxIdleConns = maxIdle
