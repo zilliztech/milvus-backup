@@ -631,3 +631,80 @@ func TestMetaBuilder_DynamicSchemaCollections(t *testing.T) {
 		assert.Empty(t, b.dynamicSchemaCollections())
 	})
 }
+
+func TestAddSchemaVersions(t *testing.T) {
+	t.Run("BackfillsZeroVersionAndPreservesNonzero", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("db1", "coll_zero"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "db1",
+			CollectionName: "coll_zero",
+			Schema:         &backuppb.CollectionSchema{Name: "coll_zero", Version: 0},
+		}))
+		require.NoError(t, builder.addCollection(collref.New("db1", "coll_set"), &backuppb.CollectionBackupInfo{
+			CollectionId:   2,
+			DbId:           1,
+			DbName:         "db1",
+			CollectionName: "coll_set",
+			Schema:         &backuppb.CollectionSchema{Name: "coll_set", Version: 5},
+		}))
+
+		require.NoError(t, builder.addSchemaVersions(map[int64]int32{
+			1: 3,
+			2: 9,
+		}))
+
+		assert.Equal(t, int32(3), builder.collectionBackups[1].GetSchema().GetVersion())
+		assert.Equal(t, int32(5), builder.collectionBackups[2].GetSchema().GetVersion())
+	})
+
+	t.Run("UnknownCollectionID", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		err := builder.addSchemaVersions(map[int64]int32{999: 2})
+		assert.ErrorContains(t, err, "collection 999 not in backup")
+	})
+}
+
+func TestMetaBuilder_CollectionsWithoutSchemaVersion(t *testing.T) {
+	t.Run("FiltersNonzeroAndResolvesDBIDFromDatabaseBackup", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		builder.addDatabase(&backuppb.DatabaseBackupInfo{DbId: 42, DbName: "custom_db"})
+		require.NoError(t, builder.addCollection(collref.New("custom_db", "needs_lookup"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           0,
+			DbName:         "custom_db",
+			CollectionName: "needs_lookup",
+			Schema:         &backuppb.CollectionSchema{Name: "needs_lookup", Version: 0},
+		}))
+		require.NoError(t, builder.addCollection(collref.New("default", "already_has_version"), &backuppb.CollectionBackupInfo{
+			CollectionId:   2,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "already_has_version",
+			Schema:         &backuppb.CollectionSchema{Name: "already_has_version", Version: 4},
+		}))
+
+		got := builder.collectionsWithoutSchemaVersion()
+		require.Len(t, got, 1)
+		assert.Equal(t, collEtcdRef{dbID: 42, collID: 1, dbName: "custom_db", name: "needs_lookup"}, got[0])
+	})
+}
+
+func TestAddSnapshot_BackfillsSchemaVersion(t *testing.T) {
+	collRef := collref.New("db1", "coll1")
+	builder := newMetaBuilder("task1", "backup1")
+	require.NoError(t, builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
+		CollectionId:   1,
+		DbName:         "db1",
+		CollectionName: "coll1",
+		Schema:         &backuppb.CollectionSchema{Name: "coll1", Version: 0},
+	}))
+
+	bundleSchema := &schemapb.CollectionSchema{
+		Name:    "coll1",
+		Version: 6,
+	}
+	require.NoError(t, builder.addSnapshot(collRef, &backuppb.SnapshotBackupInfo{}, 456, bundleSchema, nil))
+	assert.Equal(t, int32(6), builder.collectionBackups[1].GetSchema().GetVersion())
+}

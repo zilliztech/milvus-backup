@@ -14,29 +14,35 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-// fakeKV implements etcdReader with an in-memory map for prefix Get and a
-// healthy Status. Any other method would panic via the embedded nil interface,
-// surfacing accidental use.
+// fakeKV implements etcdReader with an in-memory map for exact and prefix Get
+// and a healthy Status. Any other method would panic via the embedded nil
+// interface, surfacing accidental use.
 type fakeKV struct {
 	clientv3.KV
 
 	data map[string][]byte
 
-	// gotKeys records every prefix asked for, so a test can assert which
+	// gotKeys records every key or prefix asked for, so a test can assert which
 	// collections were read rather than only what came back.
 	gotKeys []string
 }
 
-func (f *fakeKV) Get(_ context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+func (f *fakeKV) Get(_ context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	f.gotKeys = append(f.gotKeys, key)
 
 	resp := &clientv3.GetResponse{}
-	for k, v := range f.data {
-		if strings.HasPrefix(k, key) {
-			resp.Kvs = append(resp.Kvs, &mvccpb.KeyValue{Key: []byte(k), Value: v})
+	if clientv3.OpGet(key, opts...).IsOptsWithPrefix() {
+		for k, v := range f.data {
+			if strings.HasPrefix(k, key) {
+				resp.Kvs = append(resp.Kvs, &mvccpb.KeyValue{Key: []byte(k), Value: v})
+			}
 		}
+		return resp, nil
 	}
 
+	if v, ok := f.data[key]; ok {
+		resp.Kvs = append(resp.Kvs, &mvccpb.KeyValue{Key: []byte(key), Value: v})
+	}
 	return resp, nil
 }
 
@@ -122,6 +128,35 @@ func TestEtcdMeta_Probe(t *testing.T) {
 	t.Run("NoEndpoint", func(t *testing.T) {
 		etcd := newEtcdMeta(&fakeKV{}, nil)
 		assert.ErrorContains(t, etcd.probe(context.Background()), "no etcd endpoint configured")
+	})
+}
+
+func TestEtcdMeta_Get(t *testing.T) {
+	t.Run("ExactKeyMatch", func(t *testing.T) {
+		kv := &fakeKV{data: map[string][]byte{
+			"by-dev/meta/root-coord/database/collection-info/1/1":  []byte("coll1"),
+			"by-dev/meta/root-coord/database/collection-info/1/10": []byte("coll10"),
+		}}
+		etcd := newEtcdMeta(kv, []string{"127.0.0.1:2379"})
+
+		resp, err := etcd.get(context.Background(), "by-dev/meta/root-coord/database/collection-info/1/1")
+		require.NoError(t, err)
+		require.Len(t, resp.Kvs, 1)
+		assert.Equal(t, []byte("coll1"), resp.Kvs[0].Value)
+	})
+
+	t.Run("SilentEndpointDoesNotBlock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			etcd := newEtcdMeta(&blockingEtcd{}, []string{"127.0.0.1:2379"})
+
+			start := time.Now()
+			_, err := etcd.get(context.Background(), "by-dev/meta/root-coord/database/collection-info/1/1")
+			require.Error(t, err)
+			assert.Equal(t, _etcdRequestTimeout, time.Since(start))
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Contains(t, err.Error(), "127.0.0.1:2379")
+			assert.Contains(t, err.Error(), "by-dev/meta/root-coord/database/collection-info/1/1")
+		})
 	})
 }
 
