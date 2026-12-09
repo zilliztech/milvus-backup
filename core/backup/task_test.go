@@ -7,10 +7,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
@@ -259,4 +261,57 @@ func TestTask_resolveFormat(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestTask_backupCollSchemaVersion(t *testing.T) {
+	t.Run("SkipsWhenEtcdNil", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll1",
+			Schema:         &backuppb.CollectionSchema{Name: "coll1", Version: 0},
+		}))
+
+		task := &Task{
+			taskID:       "task1",
+			logger:       zap.NewNop(),
+			etcdRootPath: "by-dev",
+			metaBuilder:  builder,
+		}
+
+		require.NoError(t, task.backupCollSchemaVersion(context.Background()))
+		assert.Equal(t, int32(0), builder.collectionBackups[1].GetSchema().GetVersion())
+	})
+
+	t.Run("BackfillsWhenEtcdPresent", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll1",
+			Schema:         &backuppb.CollectionSchema{Name: "coll1", Version: 0},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{
+			"by-dev/meta/root-coord/database/collection-info/1/1": mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     1,
+				DbId:   1,
+				Schema: &schemapb.CollectionSchema{Name: "coll1", Version: 6},
+			}),
+		}}
+
+		task := &Task{
+			taskID:       "task1",
+			logger:       zap.NewNop(),
+			etcd:         newEtcdMeta(kv, []string{"127.0.0.1:2379"}),
+			etcdRootPath: "by-dev",
+			metaBuilder:  builder,
+		}
+
+		require.NoError(t, task.backupCollSchemaVersion(context.Background()))
+		assert.Equal(t, int32(6), builder.collectionBackups[1].GetSchema().GetVersion())
+	})
 }

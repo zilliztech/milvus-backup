@@ -14,8 +14,8 @@ import (
 // there is no reason for this tool to wait longer than the server it reads from.
 const _etcdRequestTimeout = 10 * time.Second
 
-// etcdReader is the part of *clientv3.Client the backup uses: prefix reads for
-// the Milvus metadata, and Status for the reachability probe.
+// etcdReader is the part of *clientv3.Client the backup uses: exact and prefix
+// reads for the Milvus metadata, and Status for the reachability probe.
 type etcdReader interface {
 	Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error)
 	Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error)
@@ -67,6 +67,20 @@ func (e *etcdMeta) probe(ctx context.Context) error {
 	}
 
 	return fmt.Errorf("backup: etcd is unreachable at %v: %w", e.endpoints, errors.Join(errs...))
+}
+
+// get reads a single exact key. The deadline mirrors getPrefix so an
+// unresponsive endpoint cannot block the backup indefinitely.
+func (e *etcdMeta) get(ctx context.Context, key string) (*clientv3.GetResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+
+	resp, err := e.cli.Get(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("etcd get %s from %v: %w", key, e.endpoints, err)
+	}
+
+	return resp, nil
 }
 
 // getPrefix reads every key under prefix. The deadline is the point of the

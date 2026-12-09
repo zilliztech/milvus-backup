@@ -68,8 +68,16 @@ type snapshotRecord struct {
 	// the collection has no dynamic schema. The snapshot metadata holds the
 	// internal schema, which keeps the dynamic field the public
 	// DescribeCollection hides from the DDL half.
-	dynField *backuppb.FieldSchema
-	indexes  []*indexpb.IndexInfo
+	dynField      *backuppb.FieldSchema
+	schemaVersion int32
+	indexes       []*indexpb.IndexInfo
+}
+
+type collEtcdRef struct {
+	dbID   int64
+	collID int64
+	dbName string
+	name   string
 }
 
 func newMetaBuilder(taskID, backupName string) *metaBuilder {
@@ -194,7 +202,13 @@ func (builder *metaBuilder) addSnapshot(
 	if err != nil {
 		return fmt.Errorf("backup: snapshot bundle of %s: %w", collRef.String(), err)
 	}
-	record := snapshotRecord{snapshot: snapshot, snapshotTs: snapshotTs, dynField: dynField, indexes: bundleIndexes}
+	record := snapshotRecord{
+		snapshot:      snapshot,
+		snapshotTs:    snapshotTs,
+		dynField:      dynField,
+		schemaVersion: bundleSchema.GetVersion(),
+		indexes:       bundleIndexes,
+	}
 
 	builder.mu.Lock()
 	defer builder.mu.Unlock()
@@ -251,6 +265,9 @@ func (builder *metaBuilder) setCollSnapshot(collBackup *backuppb.CollectionBacku
 	// recorded comes from DescribeCollection, which hides the field.
 	if record.dynField != nil {
 		collBackup.Schema.Fields = append(collBackup.Schema.Fields, record.dynField)
+	}
+	if record.schemaVersion > 0 && collBackup.GetSchema() != nil && collBackup.Schema.Version == 0 {
+		collBackup.Schema.Version = record.schemaVersion
 	}
 
 	builder.mergeSnapshotIndexExtra(collBackup, record.indexes)
@@ -394,6 +411,65 @@ func (builder *metaBuilder) backupCollectionIDs() []int64 {
 	}
 
 	return ids
+}
+
+// collectionsWithoutSchemaVersion returns the backed-up collections whose
+// schema version is still 0. Collections that already received a nonzero
+// version from DescribeCollection do not need an etcd lookup.
+func (builder *metaBuilder) collectionsWithoutSchemaVersion() []collEtcdRef {
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+
+	dbIDByName := make(map[string]int64, len(builder.data.GetDatabaseBackups()))
+	for _, db := range builder.data.GetDatabaseBackups() {
+		if db.GetDbId() != 0 {
+			dbIDByName[db.GetDbName()] = db.GetDbId()
+		}
+	}
+
+	colls := builder.data.GetCollectionBackups()
+	refs := make([]collEtcdRef, 0, len(colls))
+	for _, coll := range colls {
+		if coll.GetSchema() == nil || coll.GetSchema().GetVersion() > 0 {
+			continue
+		}
+		dbID := coll.GetDbId()
+		if dbID == 0 {
+			dbID = dbIDByName[coll.GetDbName()]
+		}
+		refs = append(refs, collEtcdRef{
+			dbID:   dbID,
+			collID: coll.GetCollectionId(),
+			dbName: coll.GetDbName(),
+			name:   coll.GetCollectionName(),
+		})
+	}
+
+	return refs
+}
+
+// addSchemaVersions backfills Schema.Version from etcd for collections whose
+// schema version is still 0 (either genuinely 0 or omitted by
+// DescribeCollection on older Milvus builds). Nonzero versions already
+// recorded from DescribeCollection are preserved.
+func (builder *metaBuilder) addSchemaVersions(versions map[int64]int32) error {
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+
+	for collID, version := range versions {
+		coll, ok := builder.collectionBackups[collID]
+		if !ok {
+			return fmt.Errorf("backup: schema version references collection %d not in backup", collID)
+		}
+		if coll.GetSchema() == nil || coll.GetSchema().GetVersion() > 0 {
+			continue
+		}
+		if version > 0 {
+			coll.Schema.Version = version
+		}
+	}
+
+	return nil
 }
 
 // dynamicSchemaCollections names the backed-up collections that have dynamic

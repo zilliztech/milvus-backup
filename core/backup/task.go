@@ -191,10 +191,10 @@ func (t *Task) initClients(ctx context.Context) error {
 	}
 	t.manage = milvus.NewManage(manageAddr)
 
-	// etcd is read only by the index extra and dynamic field steps, and both run
-	// after every collection has been copied. Probe it here instead, so a cluster
-	// whose etcd this tool cannot reach fails in the first seconds of the backup
-	// rather than at the end of it.
+	// etcd is read only by the index extra, dynamic field, and schema version
+	// steps, all of which run after every collection has been copied. Probe it
+	// here instead, so a cluster whose etcd this tool cannot reach fails in the
+	// first seconds of the backup rather than at the end of it.
 	if t.option.BackupIndexExtra {
 		endpoints := t.params.Milvus.Etcd.Endpoints.Val
 		etcdCli, err := clientv3.New(clientv3.Config{
@@ -307,6 +307,10 @@ func (t *Task) privateExecute(ctx context.Context) error {
 
 	if err := t.backupCollDynField(ctx); err != nil {
 		return fmt.Errorf("backup: run coll dyn field task: %w", err)
+	}
+
+	if err := t.backupCollSchemaVersion(ctx); err != nil {
+		return fmt.Errorf("backup: run coll schema version task: %w", err)
 	}
 
 	if err := t.writeMeta(ctx); err != nil {
@@ -685,6 +689,25 @@ func (t *Task) backupCollDynField(ctx context.Context) error {
 	dynFieldTask := newCollDynFieldTask(t.taskID, t.etcd, t.etcdRootPath, t.metaBuilder)
 	if err := dynFieldTask.Execute(ctx); err != nil {
 		return fmt.Errorf("backup: execute coll dyn field task: %w", err)
+	}
+
+	return nil
+}
+
+// backupCollSchemaVersion reads each collection's CollectionInfo from etcd to
+// backfill Schema.Version when DescribeCollection returned 0. It runs whenever
+// the etcd client is initialized and skips otherwise.
+func (t *Task) backupCollSchemaVersion(ctx context.Context) error {
+	if t.etcd == nil {
+		t.logger.Info("skip backup collection schema version, etcd client is not initialized")
+		return nil
+	}
+
+	t.logger.Info("start backup collection schema version")
+
+	schemaVersionTask := newCollSchemaVersionTask(t.taskID, t.etcd, t.etcdRootPath, t.metaBuilder)
+	if err := schemaVersionTask.Execute(ctx); err != nil {
+		return fmt.Errorf("backup: execute coll schema version task: %w", err)
 	}
 
 	return nil
