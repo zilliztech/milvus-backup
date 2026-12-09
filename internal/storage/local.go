@@ -4,12 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"os"
 	"path/filepath"
 )
 
-var _ Client = (*LocalClient)(nil)
+var (
+	_ Client        = (*LocalClient)(nil)
+	_ prefixCleaner = (*LocalClient)(nil)
+)
 
 type LocalClient struct {
 	config Config
@@ -155,6 +159,9 @@ func listLocalPrefix(prefix string, recursive bool) ([]ObjectAttr, error) {
 func listRecursive(prefix string) ([]ObjectAttr, error) {
 	var entries []ObjectAttr
 	err := filepath.Walk(prefix, func(path string, info os.FileInfo, err error) error {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -198,6 +205,62 @@ func (l *LocalClient) DeleteObject(_ context.Context, key string) error {
 	if err := os.Remove(key); err != nil {
 		return fmt.Errorf("storage: local delete object: %w", err)
 	}
+	return nil
+}
+
+// CleanEmptyPrefix removes empty directories under prefix bottom-up, including
+// prefix itself when it is an empty directory. Non-empty directories are left
+// intact, symlinks are not traversed, and a missing prefix is a no-op.
+func (l *LocalClient) CleanEmptyPrefix(ctx context.Context, prefix string) error {
+	root := filepath.Clean(prefix)
+	info, err := os.Lstat(root)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("storage: local clean empty prefix stat: %w", err)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	var dirs []string
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if os.IsNotExist(walkErr) {
+			return nil
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("storage: local clean empty prefix walk: %w", err)
+	}
+
+	// WalkDir visits parents before children, so reverse order removes the
+	// deepest directories first. os.Remove only removes empty directories, so
+	// anything that became non-empty concurrently is left untouched.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := os.Remove(dirs[i])
+		if err == nil || os.IsNotExist(err) {
+			continue
+		}
+		if entries, readErr := os.ReadDir(dirs[i]); readErr == nil && len(entries) > 0 {
+			continue
+		}
+		return fmt.Errorf("storage: local clean empty prefix remove %s: %w", dirs[i], err)
+	}
+
 	return nil
 }
 

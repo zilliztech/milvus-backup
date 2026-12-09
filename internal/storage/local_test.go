@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/samber/lo"
@@ -142,5 +143,128 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 		assert.Len(t, entries, 2)
 		names := lo.Map(entries, func(entry ObjectAttr, _ int) string { return entry.Key })
 		assert.ElementsMatch(t, []string{filepath.Join(dir, "backup", "binlogs"), filepath.Join(dir, "backup", "meta")}, names)
+	})
+}
+
+func TestLocalClient_DeletePrefix(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("RemovesNestedEmptyDirectoriesAndPrefix", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		targetDir := filepath.Join(root, "backup_20261202")
+		siblingDir := filepath.Join(root, "backup_20261203")
+		targetKeys := []string{
+			filepath.Join(targetDir, "meta", "full_meta.json"),
+			filepath.Join(targetDir, "binlogs", "insert_log", "1", "2", "3"),
+			filepath.Join(targetDir, "binlogs", "delta_log", "1", "2", "4"),
+		}
+		siblingKey := filepath.Join(siblingDir, "meta", "full_meta.json")
+
+		for _, key := range append(targetKeys, siblingKey) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(key), 0o755))
+			require.NoError(t, os.WriteFile(key, []byte("data"), 0o644))
+		}
+
+		// Trailing slash matches mpath.BackupDir output.
+		var deleted atomic.Int64
+		err := DeleteWithCallback(ctx, cli, targetDir+string(os.PathSeparator), func(n int) {
+			deleted.Add(int64(n))
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, int64(len(targetKeys)), deleted.Load())
+		assert.NoDirExists(t, targetDir)
+		assert.FileExists(t, siblingKey)
+
+		exist, err := Exist(ctx, cli, targetDir+string(os.PathSeparator))
+		require.NoError(t, err)
+		assert.False(t, exist)
+
+		var remaining []string
+		for attr, iterErr := range cli.NewObjectIter(ctx, root, false) {
+			require.NoError(t, iterErr)
+			remaining = append(remaining, attr.Key)
+		}
+		assert.Equal(t, []string{siblingDir}, remaining)
+	})
+
+	t.Run("RemovesAlreadyEmptyDirectoryTree", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		targetDir := filepath.Join(root, "backup_empty")
+		require.NoError(t, os.MkdirAll(filepath.Join(targetDir, "meta"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(targetDir, "binlogs", "1", "2"), 0o755))
+
+		require.NoError(t, DeletePrefix(ctx, cli, targetDir+string(os.PathSeparator)))
+		assert.NoDirExists(t, targetDir)
+		assert.DirExists(t, root)
+	})
+
+	t.Run("PrefixIsFileDoesNotRemoveParentDir", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		parent := filepath.Join(root, "nested")
+		file := filepath.Join(parent, "only.txt")
+		require.NoError(t, os.MkdirAll(parent, 0o755))
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+		require.NoError(t, DeletePrefix(ctx, cli, file))
+		assert.NoFileExists(t, file)
+		assert.DirExists(t, parent)
+	})
+
+	t.Run("MissingPrefixIsNoOp", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		assert.NoError(t, DeletePrefix(ctx, cli, filepath.Join(root, "absent")))
+	})
+
+	t.Run("CleanEmptyPrefixPreservesNonEmptyDirectory", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		targetDir := filepath.Join(root, "backup_partial")
+		emptySub := filepath.Join(targetDir, "empty_sub")
+		keepSub := filepath.Join(targetDir, "keep_sub")
+		keepFile := filepath.Join(keepSub, "fresh.bin")
+		require.NoError(t, os.MkdirAll(emptySub, 0o755))
+		require.NoError(t, os.MkdirAll(keepSub, 0o755))
+		require.NoError(t, os.WriteFile(keepFile, []byte("new"), 0o644))
+
+		require.NoError(t, cli.CleanEmptyPrefix(ctx, targetDir))
+		assert.NoDirExists(t, emptySub)
+		assert.FileExists(t, keepFile)
+		assert.DirExists(t, targetDir)
+	})
+
+	t.Run("CleanEmptyPrefixDoesNotTraverseSymlink", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		realDir := filepath.Join(root, "real")
+		require.NoError(t, os.MkdirAll(filepath.Join(realDir, "sub"), 0o755))
+		link := filepath.Join(root, "link")
+		require.NoError(t, os.Symlink(realDir, link))
+
+		require.NoError(t, cli.CleanEmptyPrefix(ctx, link+string(os.PathSeparator)))
+		assert.DirExists(t, filepath.Join(realDir, "sub"))
+	})
+
+	t.Run("CleanEmptyPrefixHonorsCanceledContext", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		targetDir := filepath.Join(root, "canceled")
+		require.NoError(t, os.MkdirAll(filepath.Join(targetDir, "sub"), 0o755))
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		err := cli.CleanEmptyPrefix(canceledCtx, targetDir)
+		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

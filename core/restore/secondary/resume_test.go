@@ -220,7 +220,7 @@ func TestSecondaryResumeImports(t *testing.T) {
 				relative, err := filepath.Rel(root, binlogPath)
 				require.NoError(t, err)
 				dir := filepath.Join(c.Milvus.Storage.RootPath.Val, "restore-temp-job-default-test_coll")
-				assert.DirExists(t, dir)
+				assert.NoDirExists(t, dir)
 				assert.NoFileExists(t, filepath.Join(dir, relative))
 				assert.FileExists(t, binlogPath)
 				return
