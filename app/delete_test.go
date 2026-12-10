@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,8 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 )
 
 func TestDeleteJobRun(t *testing.T) {
@@ -74,6 +78,51 @@ func TestDeleteJobRun(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, jobstate.DeleteStateFail, status.State)
 		assert.Contains(t, status.ErrorMessage, "connection closed")
+	})
+
+	t.Run("LocalStorageRemovesBackupDirAndDisappearsFromList", func(t *testing.T) {
+		ctx := context.Background()
+		root := t.TempDir()
+		cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+		require.NoError(t, err)
+
+		for _, name := range []string{"backup_old", "backup_keep"} {
+			backupDir := mpath.BackupDir(root, name)
+			require.NoError(t, meta.Write(ctx, cli, backupDir, &backuppb.BackupInfo{
+				Id:   "id-" + name,
+				Name: name,
+			}))
+			for _, sub := range []string{"binlogs/insert_log/1/2/seg1", "binlogs/delta_log/1/2/seg2"} {
+				require.NoError(t, storage.Write(ctx, cli, filepath.Join(backupDir, sub), []byte("payload")))
+			}
+		}
+
+		var expectedFiles int64
+		for _, iterErr := range cli.NewObjectIter(ctx, mpath.BackupDir(root, "backup_old"), true) {
+			require.NoError(t, iterErr)
+			expectedFiles++
+		}
+		require.Greater(t, expectedFiles, int64(2))
+
+		store := jobstate.NewStore()
+		job, err := newDeleteJob(ctx, store, cli, root,
+			DeleteBackupRequest{TaskID: "task-local", BackupName: "backup_old"})
+		require.NoError(t, err)
+
+		job.Run(ctx)
+		status, err := job.Wait(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, jobstate.DeleteStateSuccess, status.State)
+		assert.Equal(t, expectedFiles, status.Deleted)
+		assert.NoDirExists(t, filepath.Join(root, "backup_old"))
+		assert.DirExists(t, filepath.Join(root, "backup_keep"))
+
+		// Listing backups afterwards must only see the surviving backup.
+		listUC := &ListBackups{cli: cli, rootPath: root}
+		backups, err := listUC.Execute(ctx)
+		require.NoError(t, err)
+		require.Len(t, backups, 1)
+		assert.Equal(t, "backup_keep", backups[0].Name)
 	})
 }
 
