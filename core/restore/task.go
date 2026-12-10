@@ -650,11 +650,12 @@ func (t *Task) checkFieldIDsReproducible(colls []collTarget, plan tasklet.Taskle
 	return errors.Join(errs...)
 }
 
-// checkImport2PCSetup validates the secondaries option against what the target
-// cluster is. Two-phase commit exists only on servers new enough to have it,
-// and means something only when the target's import jobs are mirrored to a
-// secondary by replication; every mismatch fails here, before any DDL runs,
-// rather than as one rejected import job per collection.
+// checkImport2PCSetup validates the target cluster's replication state and
+// secondaries option before any DDL runs. On 3.0+ targets, two-phase commit
+// imports require secondaries iff the target is replicating. On 2.6 targets
+// (which lack two-phase commit), Milvus rejects bulk imports in a replication
+// topology outright, so plain restore fails early here instead of leaving
+// empty collections behind.
 func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 	hasSecondaries := len(t.args.Option.Secondaries) != 0
 	has2PC := t.grpc.HasFeature(milvus.Import2PC)
@@ -663,9 +664,9 @@ func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 		return fmt.Errorf("restore: the secondaries option asks for two-phase committed imports, which need a " +
 			"Milvus 3.0 or newer target; this server is older")
 	}
-	if !hasSecondaries && !has2PC {
-		// An older server has neither the commit endpoint nor the rejection of
-		// auto-commit imports in a replication topology, so nothing applies.
+	if !has2PC && !t.grpc.HasFeature(milvus.ReplicateConfiguration) {
+		// Servers before 2.6 have neither the two-phase commit endpoint nor the
+		// 2.6 replication topology that rejects bulk imports, so nothing applies.
 		return nil
 	}
 
@@ -674,7 +675,7 @@ func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 		if hasSecondaries {
 			return fmt.Errorf("restore: read the target's replication configuration to validate secondaries: %w", err)
 		}
-		t.logger.Warn("cannot read the target's replication configuration, skipping the two-phase commit check",
+		t.logger.Warn("cannot read the target's replication configuration, skipping the replication check",
 			zap.Error(err))
 		return nil
 	}
@@ -693,6 +694,10 @@ func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 			"remove secondaries, or set up replication first", strings.Join(addresses, ","))
 	}
 	if !hasSecondaries && replicating {
+		if !has2PC {
+			return fmt.Errorf("restore: bulk import is not supported on a replicating Milvus 2.6 cluster; " +
+				"use `restore secondary` to seed a secondary, or remove the cluster from the replication topology first")
+		}
 		return fmt.Errorf("restore: the target is part of a replication topology, where Milvus " +
 			"rejects auto-commit import jobs; configure secondaries with their REST addresses " +
 			"so imports commit two-phase on all ends (the target also needs " +
