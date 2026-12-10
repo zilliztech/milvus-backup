@@ -81,7 +81,7 @@ func (clt *collLoadTask) Execute(ctx context.Context) error {
 
 func (clt *collLoadTask) buildLoadFields() []*messagespb.LoadFieldConfig {
 	indexField := lo.SliceToMap(clt.collBackup.GetIndexInfos(), func(index *backuppb.IndexInfo) (int64, *backuppb.IndexInfo) {
-		return index.GetIndexId(), index
+		return index.GetFieldId(), index
 	})
 
 	fieldConfigs := make([]*messagespb.LoadFieldConfig, 0, len(clt.collBackup.GetSchema().GetFields()))
