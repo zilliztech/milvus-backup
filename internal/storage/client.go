@@ -206,12 +206,3 @@ type batchDeleter interface {
 	// ceiling (Azure Blob Batch allows 256) report their own.
 	DeleteObjectsBatchSize() int
 }
-
-// prefixCleaner is an optional Client capability for backends where removing
-// every object under a prefix still leaves directory entries behind (the local
-// filesystem). DeleteWithCallback calls CleanEmptyPrefix after all objects
-// under prefix have been removed so subsequent listings and Exist checks see
-// an absent prefix, matching object-store semantics.
-type prefixCleaner interface {
-	CleanEmptyPrefix(ctx context.Context, prefix string) error
-}

@@ -162,11 +162,13 @@ func TestImportViaGRPCTaskExecute(t *testing.T) {
 		assert.True(t, strings.HasSuffix(gotPaths[0], "/backup/binlog/insert_log/1/2/3/"))
 		assert.Equal(t, strings.TrimSuffix(gotPaths[0], "backup/binlog/insert_log/1/2/3/")+"delta/", gotPaths[1])
 
-		// the task removed its temp files once the import was done. LocalClient
-		// deletes objects only, so the empty dir hierarchy may remain.
+		// the task removed its temp files and empty temp directory once the import was done
 		copied, err := filepath.Glob(stagedGlob)
 		require.NoError(t, err)
 		assert.Empty(t, copied, "temp files should be removed")
+		stagedDirs, err := filepath.Glob(filepath.Join(task.args.milvusLocalPath, "restore-temp-task1-db-coll-*"))
+		require.NoError(t, err)
+		assert.Empty(t, stagedDirs, "empty temp dir should be removed")
 
 		// the backup itself is untouched
 		_, err = os.Stat(filepath.Join(backupRoot, "backup/binlog/insert_log/1/2/3/file1"))

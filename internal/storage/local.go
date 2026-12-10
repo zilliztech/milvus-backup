@@ -10,10 +10,7 @@ import (
 	"path/filepath"
 )
 
-var (
-	_ Client        = (*LocalClient)(nil)
-	_ prefixCleaner = (*LocalClient)(nil)
-)
+var _ Client = (*LocalClient)(nil)
 
 type LocalClient struct {
 	config Config
@@ -208,10 +205,10 @@ func (l *LocalClient) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
-// CleanEmptyPrefix removes empty directories under prefix bottom-up, including
+// cleanEmptyPrefix removes empty directories under prefix bottom-up, including
 // prefix itself when it is an empty directory. Non-empty directories are left
 // intact, symlinks are not traversed, and a missing prefix is a no-op.
-func (l *LocalClient) CleanEmptyPrefix(ctx context.Context, prefix string) error {
+func (l *LocalClient) cleanEmptyPrefix(ctx context.Context, prefix string) error {
 	root := filepath.Clean(prefix)
 	info, err := os.Lstat(root)
 	if os.IsNotExist(err) {

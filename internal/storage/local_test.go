@@ -224,7 +224,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 		assert.NoError(t, DeletePrefix(ctx, cli, filepath.Join(root, "absent")))
 	})
 
-	t.Run("CleanEmptyPrefixPreservesNonEmptyDirectory", func(t *testing.T) {
+	t.Run("PreservesNonEmptyDirectory", func(t *testing.T) {
 		root := t.TempDir()
 		cli := &LocalClient{}
 
@@ -236,13 +236,13 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 		require.NoError(t, os.MkdirAll(keepSub, 0o755))
 		require.NoError(t, os.WriteFile(keepFile, []byte("new"), 0o644))
 
-		require.NoError(t, cli.CleanEmptyPrefix(ctx, targetDir))
+		require.NoError(t, cli.cleanEmptyPrefix(ctx, targetDir))
 		assert.NoDirExists(t, emptySub)
 		assert.FileExists(t, keepFile)
 		assert.DirExists(t, targetDir)
 	})
 
-	t.Run("CleanEmptyPrefixDoesNotTraverseSymlink", func(t *testing.T) {
+	t.Run("DoesNotTraverseSymlink", func(t *testing.T) {
 		root := t.TempDir()
 		cli := &LocalClient{}
 
@@ -251,11 +251,11 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 		link := filepath.Join(root, "link")
 		require.NoError(t, os.Symlink(realDir, link))
 
-		require.NoError(t, cli.CleanEmptyPrefix(ctx, link+string(os.PathSeparator)))
+		require.NoError(t, cli.cleanEmptyPrefix(ctx, link+string(os.PathSeparator)))
 		assert.DirExists(t, filepath.Join(realDir, "sub"))
 	})
 
-	t.Run("CleanEmptyPrefixHonorsCanceledContext", func(t *testing.T) {
+	t.Run("HonorsCanceledContext", func(t *testing.T) {
 		root := t.TempDir()
 		cli := &LocalClient{}
 
@@ -264,7 +264,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
-		err := cli.CleanEmptyPrefix(canceledCtx, targetDir)
+		err := cli.cleanEmptyPrefix(canceledCtx, targetDir)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }

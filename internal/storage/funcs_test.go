@@ -229,53 +229,6 @@ func TestDeleteWithCallbackBatch(t *testing.T) {
 	})
 }
 
-type mockPrefixCleanerClient struct {
-	*MockClient
-
-	cleanCalled bool
-	cleanPrefix string
-	cleanErr    error
-}
-
-var _ prefixCleaner = (*mockPrefixCleanerClient)(nil)
-
-func (m *mockPrefixCleanerClient) CleanEmptyPrefix(_ context.Context, prefix string) error {
-	m.cleanCalled = true
-	m.cleanPrefix = prefix
-	return m.cleanErr
-}
-
-func TestDeleteWithCallbackPrefixCleaner(t *testing.T) {
-	t.Run("SkipsCleanupWhenDeleteFails", func(t *testing.T) {
-		cli := &mockPrefixCleanerClient{MockClient: NewMockClient(t)}
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b", true).
-			Return(NewMockObjectIterator([]ObjectAttr{{Key: "a/b/c", Length: 1}}))
-		cli.EXPECT().
-			DeleteObject(mock.Anything, "a/b/c").
-			Return(assert.AnError)
-
-		err := DeleteWithCallback(context.Background(), cli, "a/b", nil)
-		assert.Error(t, err)
-		assert.False(t, cli.cleanCalled)
-	})
-
-	t.Run("SurfacesCleanupError", func(t *testing.T) {
-		cli := &mockPrefixCleanerClient{MockClient: NewMockClient(t), cleanErr: assert.AnError}
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b", true).
-			Return(NewMockObjectIterator([]ObjectAttr{{Key: "a/b/c", Length: 1}}))
-		cli.EXPECT().
-			DeleteObject(mock.Anything, "a/b/c").
-			Return(nil)
-
-		err := DeleteWithCallback(context.Background(), cli, "a/b", nil)
-		assert.ErrorIs(t, err, assert.AnError)
-		assert.True(t, cli.cleanCalled)
-		assert.Equal(t, "a/b", cli.cleanPrefix)
-	})
-}
-
 func TestExist(t *testing.T) {
 	t.Run("Exist", func(t *testing.T) {
 		cli := NewMockClient(t)

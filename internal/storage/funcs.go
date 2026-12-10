@@ -73,8 +73,8 @@ func DeleteWithCallback(ctx context.Context, cli Client, prefix string, onDelete
 		return err
 	}
 
-	if pc, ok := cli.(prefixCleaner); ok {
-		if err := pc.CleanEmptyPrefix(ctx, prefix); err != nil {
+	if lc, ok := cli.(*LocalClient); ok {
+		if err := lc.cleanEmptyPrefix(ctx, prefix); err != nil {
 			return fmt.Errorf("storage: delete prefix clean empty dirs: %w", err)
 		}
 	}
