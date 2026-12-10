@@ -8,6 +8,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 var _ Client = (*LocalClient)(nil)
@@ -244,18 +245,18 @@ func (l *LocalClient) cleanEmptyPrefix(ctx context.Context, prefix string) error
 	// WalkDir visits parents before children, so reverse order removes the
 	// deepest directories first. os.Remove only removes empty directories, so
 	// anything that became non-empty concurrently is left untouched.
-	for i := len(dirs) - 1; i >= 0; i-- {
+	for _, dir := range slices.Backward(dirs) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := os.Remove(dirs[i])
+		err := os.Remove(dir)
 		if err == nil || os.IsNotExist(err) {
 			continue
 		}
-		if entries, readErr := os.ReadDir(dirs[i]); readErr == nil && len(entries) > 0 {
+		if entries, readErr := os.ReadDir(dir); readErr == nil && len(entries) > 0 {
 			continue
 		}
-		return fmt.Errorf("storage: local clean empty prefix remove %s: %w", dirs[i], err)
+		return fmt.Errorf("storage: local clean empty prefix remove %s: %w", dir, err)
 	}
 
 	return nil

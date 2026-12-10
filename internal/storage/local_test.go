@@ -264,7 +264,18 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
-		err := cli.cleanEmptyPrefix(canceledCtx, targetDir)
+		err := DeleteWithCallback(canceledCtx, cli, targetDir, nil)
 		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("StatErrorSurfacesFromCleanEmptyPrefix", func(t *testing.T) {
+		root := t.TempDir()
+		cli := &LocalClient{}
+
+		file := filepath.Join(root, "file.txt")
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+		err := cli.cleanEmptyPrefix(ctx, filepath.Join(file, "nested"))
+		assert.Error(t, err)
 	})
 }
