@@ -65,8 +65,7 @@ type Option struct {
 	// only.
 	DropSnapshotIfExists bool
 
-	// dbName -> CollFilter
-	Filter filter.Filter
+	Filter filter.Spec
 }
 
 type Task struct {
@@ -378,87 +377,32 @@ func (t *Task) newDataTask(format string) dataTaskFactory {
 // name itself is already restricted to letters, digits and underscores.
 func (t *Task) snapshotName() string { return "mbk_" + t.option.BackupName }
 
+type milvusLister struct {
+	grpc milvus.Grpc
+}
+
+func (l milvusLister) ListDatabases(ctx context.Context) ([]string, error) {
+	if !l.grpc.HasFeature(milvus.MultiDatabase) {
+		return []string{collref.DefaultDBName}, nil
+	}
+	return l.grpc.ListDatabases(ctx)
+}
+
+func (l milvusLister) ListCollections(ctx context.Context, db string) ([]string, error) {
+	resp, err := l.grpc.ListCollections(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	return resp.CollectionNames, nil
+}
+
 func (t *Task) listDBAndNames(ctx context.Context) ([]string, []collref.Name, error) {
-	f := t.option.Filter
-
-	if f.DBCollFilter == nil {
-		return t.listAllDBAndNames(ctx)
+	dbNames, collRefs, err := t.option.Filter.Resolve(ctx, milvusLister{grpc: t.grpc})
+	if err != nil {
+		return nil, nil, fmt.Errorf("backup: resolve filter: %w", err)
 	}
 
-	return t.listFilteredDBAndNames(ctx, f)
-}
-
-func (t *Task) listAllDBAndNames(ctx context.Context) ([]string, []collref.Name, error) {
-	var dbNames []string
-	var err error
-
-	if t.grpc.HasFeature(milvus.MultiDatabase) {
-		dbNames, err = t.grpc.ListDatabases(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("backup: list databases: %w", err)
-		}
-	} else {
-		dbNames = []string{collref.DefaultDBName}
-	}
-
-	var collRefs []collref.Name
-	for _, dbName := range dbNames {
-		resp, err := t.grpc.ListCollections(ctx, dbName)
-		if err != nil {
-			return nil, nil, fmt.Errorf("backup: list collections for db %s: %w", dbName, err)
-		}
-		for _, coll := range resp.CollectionNames {
-			collRefs = append(collRefs, collref.New(dbName, coll))
-		}
-	}
-
-	t.logger.Info("listed all collections",
-		zap.Strings("db", dbNames),
-		zap.Strings("colls", nameStrings(collRefs)))
-
-	return dbNames, collRefs, nil
-}
-
-func (t *Task) listFilteredDBAndNames(ctx context.Context, f filter.Filter) ([]string, []collref.Name, error) {
-	// With filter: process each filter entry:
-	// - db.*: list all collections in the db
-	// - db.coll1,db.coll2: list collections with existence check
-	// - db.: database only (no collections)
-	dbNameSet := make(map[string]struct{}, len(f.DBCollFilter))
-	var collRefs []collref.Name
-
-	for dbName, collFilter := range f.DBCollFilter {
-		dbNameSet[dbName] = struct{}{}
-
-		if collFilter.AllowAll {
-			resp, err := t.grpc.ListCollections(ctx, dbName)
-			if err != nil {
-				return nil, nil, fmt.Errorf("backup: list collections for db %s: %w", dbName, err)
-			}
-			for _, coll := range resp.CollectionNames {
-				collRefs = append(collRefs, collref.New(dbName, coll))
-			}
-			continue
-		}
-
-		for collName := range collFilter.CollName {
-			exists, err := t.grpc.HasCollection(ctx, dbName, collName)
-			if err != nil {
-				return nil, nil, fmt.Errorf("backup: check collection %s.%s: %w", dbName, collName, err)
-			}
-			if !exists {
-				return nil, nil, fmt.Errorf("backup: filter collection %s.%s not found in milvus", dbName, collName)
-			}
-			collRefs = append(collRefs, collref.New(dbName, collName))
-		}
-	}
-
-	dbNames := make([]string, 0, len(dbNameSet))
-	for dbName := range dbNameSet {
-		dbNames = append(dbNames, dbName)
-	}
-
-	t.logger.Info("listed collections (filtered)",
+	t.logger.Info("listed collections",
 		zap.Strings("db", dbNames),
 		zap.Strings("colls", nameStrings(collRefs)))
 

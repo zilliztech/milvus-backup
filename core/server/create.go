@@ -17,7 +17,6 @@ import (
 	"github.com/zilliztech/milvus-backup/core/backup"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/filter"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
@@ -207,24 +206,24 @@ func (s *Server) toCreateBackupRequest(request *apiv1.CreateBackupRequest) (app.
 	}, nil
 }
 
-func toFilter(request *apiv1.CreateBackupRequest) (filter.Filter, error) {
-	if request.Filter != nil {
+func toFilter(request *apiv1.CreateBackupRequest) (filter.Spec, error) {
+	if len(request.Filter) > 0 {
 		return filterFromWire(request.Filter)
 	}
 
 	dbCollectionsStr, err := dbCollectionsJSON(request.DbCollections) //nolint:staticcheck // SA1019: deprecated field for backward compatibility
 	if err != nil {
-		return filter.Filter{}, err
+		return filter.Spec{}, err
 	}
 	if len(dbCollectionsStr) > 0 {
 		return dbCollectionsToFilter(dbCollectionsStr)
 	}
 
 	if len(request.CollectionNames) > 0 { //nolint:staticcheck // SA1019: deprecated field for backward compatibility
-		return collectionNamesToFilter(request.CollectionNames) //nolint:staticcheck // SA1019: deprecated field for backward compatibility
+		return filter.FromCollNames(request.CollectionNames) //nolint:staticcheck // SA1019: deprecated field for backward compatibility
 	}
 
-	return filter.Filter{}, nil
+	return filter.Spec{}, nil
 }
 
 // dbCollectionsJSON renders the deprecated db_collections family into the
@@ -250,46 +249,20 @@ func dbCollectionsJSON(raw apiv1.JSON) (string, error) {
 	return string(trimmed), nil
 }
 
-func dbCollectionsToFilter(dbCollectionsStr string) (filter.Filter, error) {
+func dbCollectionsToFilter(dbCollectionsStr string) (filter.Spec, error) {
 	var dbCollections map[string][]string
 	if err := json.Unmarshal([]byte(dbCollectionsStr), &dbCollections); err != nil {
-		return filter.Filter{}, fmt.Errorf("server: unmarshal dbCollections: %w", err)
+		return filter.Spec{}, fmt.Errorf("server: unmarshal dbCollections: %w", err)
 	}
 
-	dbCollFilter := make(map[string]filter.CollFilter)
-	for dbName, colls := range dbCollections {
-		if len(colls) == 0 {
-			dbCollFilter[dbName] = filter.CollFilter{AllowAll: true}
-		} else {
-			collName := make(map[string]struct{}, len(colls))
-			for _, coll := range colls {
-				collName[coll] = struct{}{}
-			}
-			dbCollFilter[dbName] = filter.CollFilter{CollName: collName}
-		}
+	f, err := filter.FromLegacyDBColls(dbCollections)
+	if err != nil {
+		return filter.Spec{}, fmt.Errorf("server: build filter from dbCollections: %w", err)
 	}
-
-	return filter.Filter{DBCollFilter: dbCollFilter}, nil
+	return f, nil
 }
 
-func collectionNamesToFilter(collectionNames []string) (filter.Filter, error) {
-	dbCollFilter := make(map[string]filter.CollFilter)
-	for _, nameStr := range collectionNames {
-		collRef, err := collref.Parse(nameStr)
-		if err != nil {
-			return filter.Filter{}, fmt.Errorf("server: invalid collection name %s", nameStr)
-		}
-
-		if _, ok := dbCollFilter[collRef.DBName()]; !ok {
-			dbCollFilter[collRef.DBName()] = filter.CollFilter{CollName: make(map[string]struct{})}
-		}
-		dbCollFilter[collRef.DBName()].CollName[collRef.CollName()] = struct{}{}
-	}
-
-	return filter.Filter{DBCollFilter: dbCollFilter}, nil
-}
-
-func filterFromWire(wire map[string]apiv1.CollFilter) (filter.Filter, error) {
+func filterFromWire(wire map[string]apiv1.CollFilter) (filter.Spec, error) {
 	colls := make(map[string][]string, len(wire))
 	for dbName, f := range wire {
 		colls[dbName] = f.Colls
@@ -297,7 +270,7 @@ func filterFromWire(wire map[string]apiv1.CollFilter) (filter.Filter, error) {
 
 	f, err := filter.FromDBColls(colls)
 	if err != nil {
-		return filter.Filter{}, fmt.Errorf("server: build filter from wire: %w", err)
+		return filter.Spec{}, fmt.Errorf("server: build filter from wire: %w", err)
 	}
 
 	return f, nil

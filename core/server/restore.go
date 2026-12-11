@@ -485,73 +485,33 @@ func newCollOverridesFromPlan(plan *apiv1.RestorePlan) map[string]restore.CollOv
 	return overrides
 }
 
-func newFilterFromDBCollections(dbCollections string) (filter.Filter, error) {
-	dbColls := make(map[string][]string)
-	if err := json.Unmarshal([]byte(dbCollections), &dbColls); err != nil {
-		return filter.Filter{}, fmt.Errorf("restore: unmarshal dbCollections: %w", err)
-	}
-
-	collFilter := make(map[string]filter.CollFilter, len(dbColls))
-	for dbName, colls := range dbColls {
-		if dbName == "" {
-			dbName = collref.DefaultDBName
-		}
-
-		if len(colls) == 0 {
-			collFilter[dbName] = filter.CollFilter{AllowAll: true}
-		} else {
-			collName := make(map[string]struct{}, len(colls))
-			for _, coll := range colls {
-				collName[coll] = struct{}{}
-			}
-			collFilter[dbName] = filter.CollFilter{CollName: collName}
-		}
-	}
-
-	return filter.Filter{DBCollFilter: collFilter}, nil
-}
-
-func newFilterFromCollectionNames(collectionNames []string) (filter.Filter, error) {
-	collFilter := make(map[string]filter.CollFilter)
-	for _, name := range collectionNames {
-		dbName, err := collref.Parse(name)
-		if err != nil {
-			return filter.Filter{}, fmt.Errorf("restore: parse collection name %s: %w", name, err)
-		}
-		f, ok := collFilter[dbName.DBName()]
-		if !ok {
-			f = filter.CollFilter{CollName: make(map[string]struct{})}
-			collFilter[dbName.DBName()] = f
-		}
-		f.CollName[dbName.CollName()] = struct{}{}
-	}
-
-	return filter.Filter{DBCollFilter: collFilter}, nil
-}
-
-func newBackupFilter(request *apiv1.RestoreBackupRequest) (filter.Filter, error) {
+func newBackupFilter(request *apiv1.RestoreBackupRequest) (filter.Spec, error) {
 	// from db collection
 	dbCollectionsStr, err := dbCollectionsJSON(request.DbCollections)
 	if err != nil {
-		return filter.Filter{}, err
+		return filter.Spec{}, err
 	}
 	if dbCollectionsStr != "" {
-		return newFilterFromDBCollections(dbCollectionsStr)
+		return dbCollectionsToFilter(dbCollectionsStr)
 	}
 
 	// from collection names
 	if len(request.CollectionNames) != 0 {
-		return newFilterFromCollectionNames(request.CollectionNames)
+		f, err := filter.FromCollNames(request.CollectionNames)
+		if err != nil {
+			return filter.Spec{}, fmt.Errorf("restore: %w", err)
+		}
+		return f, nil
 	}
 
-	return filter.Filter{}, nil
+	return filter.Spec{}, nil
 }
 
-func newFilterFromPlan(plan *apiv1.RestorePlan) (filter.Filter, error) {
+func newFilterFromPlan(plan *apiv1.RestorePlan) (filter.Spec, error) {
 	return filterFromWire(plan.Filter)
 }
 
-func newTaskFilter(request *apiv1.RestoreBackupRequest) (filter.Filter, error) {
+func newTaskFilter(request *apiv1.RestoreBackupRequest) (filter.Spec, error) {
 	// from restore plan
 	if request.RestorePlan != nil {
 		return newFilterFromPlan(request.RestorePlan)
@@ -560,11 +520,11 @@ func newTaskFilter(request *apiv1.RestoreBackupRequest) (filter.Filter, error) {
 	// from db collection
 	dbCollectionsStr, err := dbCollectionsJSON(request.DbCollectionsAfterRename)
 	if err != nil {
-		return filter.Filter{}, err
+		return filter.Spec{}, err
 	}
 	if dbCollectionsStr != "" {
-		return newFilterFromDBCollections(dbCollectionsStr)
+		return dbCollectionsToFilter(dbCollectionsStr)
 	}
 
-	return filter.Filter{}, nil
+	return filter.Spec{}, nil
 }

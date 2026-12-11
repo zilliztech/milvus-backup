@@ -53,7 +53,7 @@ func TestTask_listDBAndNames(t *testing.T) {
 		task := &Task{
 			logger: zap.NewNop(),
 			grpc:   mockGrpc,
-			option: Option{Filter: filter.Filter{}},
+			option: Option{Filter: filter.Spec{}},
 		}
 
 		dbNames, collRefs, err := task.listDBAndNames(ctx)
@@ -76,7 +76,7 @@ func TestTask_listDBAndNames(t *testing.T) {
 		task := &Task{
 			logger: zap.NewNop(),
 			grpc:   mockGrpc,
-			option: Option{Filter: filter.Filter{}},
+			option: Option{Filter: filter.Spec{}},
 		}
 
 		dbNames, collRefs, err := task.listDBAndNames(ctx)
@@ -94,14 +94,13 @@ func TestTask_listDBAndNames(t *testing.T) {
 			CollectionNames: []string{"coll1", "coll2"},
 		}, nil)
 
+		spec, err := filter.Parse("db1.*")
+		require.NoError(t, err)
+
 		task := &Task{
 			logger: zap.NewNop(),
 			grpc:   mockGrpc,
-			option: Option{Filter: filter.Filter{
-				DBCollFilter: map[string]filter.CollFilter{
-					"db1": {AllowAll: true},
-				},
-			}},
+			option: Option{Filter: spec},
 		}
 
 		dbNames, collRefs, err := task.listDBAndNames(ctx)
@@ -113,44 +112,22 @@ func TestTask_listDBAndNames(t *testing.T) {
 		}, collRefs)
 	})
 
-	t.Run("TargetedPattern", func(t *testing.T) {
+	t.Run("TargetedPatternMakesZeroRPCCalls", func(t *testing.T) {
 		mockGrpc := milvus.NewMockGrpc(t)
-		mockGrpc.EXPECT().HasCollection(ctx, "db1", "coll1").Return(true, nil)
+
+		spec, err := filter.Parse("db1.coll1")
+		require.NoError(t, err)
 
 		task := &Task{
 			logger: zap.NewNop(),
 			grpc:   mockGrpc,
-			option: Option{Filter: filter.Filter{
-				DBCollFilter: map[string]filter.CollFilter{
-					"db1": {CollName: map[string]struct{}{"coll1": {}}},
-				},
-			}},
+			option: Option{Filter: spec},
 		}
 
 		dbNames, collRefs, err := task.listDBAndNames(ctx)
 		assert.NoError(t, err)
-		assert.ElementsMatch(t, []string{"db1"}, dbNames)
-		assert.ElementsMatch(t, []collref.Name{
-			collref.New("db1", "coll1"),
-		}, collRefs)
-	})
-
-	t.Run("CollectionNotFound", func(t *testing.T) {
-		mockGrpc := milvus.NewMockGrpc(t)
-		mockGrpc.EXPECT().HasCollection(ctx, "db1", "not_exist").Return(false, nil)
-
-		task := &Task{
-			logger: zap.NewNop(),
-			grpc:   mockGrpc,
-			option: Option{Filter: filter.Filter{
-				DBCollFilter: map[string]filter.CollFilter{
-					"db1": {CollName: map[string]struct{}{"not_exist": {}}},
-				},
-			}},
-		}
-
-		_, _, err := task.listDBAndNames(ctx)
-		assert.ErrorContains(t, err, "filter collection db1.not_exist not found")
+		assert.Equal(t, []string{"db1"}, dbNames)
+		assert.Equal(t, []collref.Name{collref.New("db1", "coll1")}, collRefs)
 	})
 }
 

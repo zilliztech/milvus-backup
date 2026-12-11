@@ -176,7 +176,7 @@ func (o *options) toOption() (*restore.Option, error) {
 	}, nil
 }
 
-func (o *options) toTaskFilter() (filter.Filter, error) {
+func (o *options) toTaskFilter() (filter.Spec, error) {
 	return filter.Parse(o.filter)
 }
 
