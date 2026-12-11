@@ -241,6 +241,10 @@ func TestFeatureConstraints(t *testing.T) {
 		{"Snapshot3.0.0", Snapshot, "3.0.0", true},
 		{"Snapshot3.0.0RC", Snapshot, "3.0.0-rc1", true},
 		{"Snapshot3.1.0", Snapshot, "3.1.0", true},
+		{"ReplicateConfiguration2.5.99", ReplicateConfiguration, "2.5.99", false},
+		{"ReplicateConfiguration2.6.0", ReplicateConfiguration, "2.6.0", true},
+		{"ReplicateConfiguration2.6.28", ReplicateConfiguration, "2.6.28", true},
+		{"ReplicateConfiguration3.0.0", ReplicateConfiguration, "3.0.0", true},
 	}
 
 	constraintsByFlag := make(map[FeatureFlag]*semver.Constraints, len(_featureTuples))

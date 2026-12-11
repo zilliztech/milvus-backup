@@ -91,6 +91,7 @@ func TestResumeMetaOnlyAfterIndexFailure(t *testing.T) {
 		cli.EXPECT().HasCollection(mock.Anything, "db", name.CollName()).Return(true, nil).Once()
 	}
 	cli.EXPECT().HasFeature(milvus.Import2PC).Return(false).Once()
+	cli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(false).Once()
 	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
 	require.True(t, task.tracker.Start())
 	require.NoError(t, task.prepare(t.Context()))

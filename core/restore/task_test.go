@@ -294,11 +294,64 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 		assert.ErrorContains(t, err, "3.0")
 	})
 
-	// An older server has neither the commit endpoint nor the rejection of
-	// auto-commit imports, so nothing is probed.
+	// Servers before 2.6 have neither the commit endpoint nor the 2.6
+	// replication topology that rejects bulk imports, so nothing is probed.
 	t.Run("NoSecondariesOnOldServerSkips", func(t *testing.T) {
 		grpcCli := milvus.NewMockGrpc(t)
 		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(false)
+
+		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
+	})
+
+	t.Run("NoSecondariesOnReplicating26ServerFails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  *commonpb.ReplicateConfiguration
+		}{
+			{
+				name: "MultipleClusters",
+				cfg:  replicatingCfg,
+			},
+			{
+				name: "TopologyEdge",
+				cfg: &commonpb.ReplicateConfiguration{
+					CrossClusterTopology: []*commonpb.CrossClusterTopology{
+						{SourceClusterId: "a", TargetClusterId: "b"},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				grpcCli := milvus.NewMockGrpc(t)
+				grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+				grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+				grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).Return(tc.cfg, nil)
+
+				err := newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "2.6")
+				assert.Contains(t, err.Error(), "restore secondary")
+			})
+		}
+	})
+
+	t.Run("NoSecondariesOnNonReplicating26ServerOK", func(t *testing.T) {
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).
+			Return(&commonpb.ReplicateConfiguration{}, nil)
+
+		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
+	})
+
+	t.Run("UnreadableReplicationConfigOn26ServerContinues", func(t *testing.T) {
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).
+			Return(nil, errors.New("deadline exceeded"))
 
 		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
 	})

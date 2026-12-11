@@ -56,6 +56,7 @@ const (
 	ImportV2
 	Import2PC
 	ImportSnapshot
+	ReplicateConfiguration
 )
 
 type featureTuple struct {
@@ -107,6 +108,10 @@ var _featureTuples = []featureTuple{
 	// (milvus-io/milvus#52932). It merged after the v3.0.3 tag, so the first release
 	// carrying it on the 3.0 line is 3.0.4.
 	{Constraints: lo.Must(semver.NewConstraint(">= 3.0.4-0")), Flag: ImportSnapshot},
+	// ReplicateConfiguration is the streaming-node cross-cluster replication topology API
+	// (GetReplicateConfiguration) introduced on the 2.6 line. Milvus 2.6 clusters with an
+	// active replication topology reject bulk import jobs outright.
+	{Constraints: lo.Must(semver.NewConstraint(">= 2.6.0-0")), Flag: ReplicateConfiguration},
 }
 
 func defaultDialOpt() []grpc.DialOption {
@@ -274,7 +279,7 @@ type GrpcClient struct {
 
 func grpcAuth(username, password string) string {
 	if username != "" || password != "" {
-		value := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", username, password)))
+		value := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s:%s", username, password))
 		return value
 	}
 
