@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/imroc/req/v3"
@@ -391,6 +391,17 @@ func newRestful(c *cfg.MilvusConfig, auth string) (*RestfulClient, error) {
 	log.Info("new milvus restful client", zap.String("baseURL", baseURL))
 
 	cli := req.C().SetBaseURL(baseURL)
+	if strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+		tlsCfg, err := buildClientTLSConfig(
+			c.Rest.CACertPath.Val, c.Rest.ServerName.Val,
+			c.Rest.MTLSCertPath.Val, c.Rest.MTLSKeyPath.Val,
+			c.Rest.MTLSCertPath.Val != "" || c.Rest.MTLSKeyPath.Val != "",
+		)
+		if err != nil {
+			return nil, fmt.Errorf("client: create restful tls config: %w", err)
+		}
+		cli.SetTLSClientConfig(tlsCfg)
+	}
 	if len(auth) != 0 {
 		cli.SetCommonBearerAuthToken(auth)
 	}
@@ -401,15 +412,4 @@ func newRestful(c *cfg.MilvusConfig, auth string) (*RestfulClient, error) {
 // restfulBaseURL uses the configured REST endpoint, and derives one from the
 // gRPC connection when none is set, which covers the deployments where a single
 // proxy serves both protocols.
-func restfulBaseURL(c *cfg.MilvusConfig) string {
-	if endpoint := c.Rest.Endpoint.Val; endpoint != "" {
-		return endpoint
-	}
-
-	host := net.JoinHostPort(c.Grpc.Address.Val, strconv.Itoa(c.Grpc.Port.Val))
-	if c.Grpc.TLSMode.Val == cfg.TLSDisabled {
-		return "http://" + host
-	}
-
-	return "https://" + host
-}
+func restfulBaseURL(c *cfg.MilvusConfig) string { return c.RestEndpoint() }

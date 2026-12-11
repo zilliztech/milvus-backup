@@ -16,6 +16,10 @@ Milvus.Grpc.ServerName	milvus.local
 Milvus.Grpc.MTLSCertPath	
 Milvus.Grpc.MTLSKeyPath	
 Milvus.Rest.Endpoint	
+Milvus.Rest.CACertPath	/ca.pem
+Milvus.Rest.ServerName	milvus.local
+Milvus.Rest.MTLSCertPath	
+Milvus.Rest.MTLSKeyPath	
 Milvus.Management.Endpoint	http://datacoord:9091
 Milvus.Replicate.RPCChannelName	my-replicate
 Milvus.Etcd.Endpoints	etcd-0:2379,etcd-1:2379

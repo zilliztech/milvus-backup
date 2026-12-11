@@ -1,9 +1,12 @@
 package restore
 
 import (
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -77,6 +80,33 @@ func TestNewSecondaryRestfulAuthentication(t *testing.T) {
 			assert.Equal(t, "http://primary:19530", primary.Rest.Endpoint.Val)
 		})
 	}
+}
+
+// The primary's server name is its own certificate's SAN. Carrying it over to a
+// secondary would make every secondary fail verification, so the secondary is
+// verified by the host in its own address instead.
+func TestNewSecondaryRestfulClearsServerName(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	primary := &cfg.MilvusConfig{}
+	primary.Rest.Endpoint.Val = "https://primary.internal:19530"
+	primary.Rest.CACertPath.Val = caPath
+	primary.Rest.ServerName.Val = "primary.internal"
+
+	cli, err := newSecondaryRestful(primary, Secondary{Address: srv.URL})
+	require.NoError(t, err)
+	require.NoError(t, cli.CommitImport(t.Context(), "db1", "job1"))
+
+	assert.Equal(t, "primary.internal", primary.Rest.ServerName.Val)
+	assert.Equal(t, "https://primary.internal:19530", primary.Rest.Endpoint.Val)
 }
 
 // A format this version does not know has to be refused up front. Restoring it as binlogs

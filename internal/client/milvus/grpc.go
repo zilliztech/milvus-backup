@@ -281,15 +281,30 @@ func grpcAuth(username, password string) string {
 	return ""
 }
 
-func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error) {
-	if c.TLSMode.Val == cfg.TLSDisabled {
-		return insecure.NewCredentials(), nil
+func buildTLSConfig(c *cfg.MilvusGrpcConfig) (*tls.Config, error) {
+	if c.TLSMode.Val == cfg.TLSDisabled || c.TLSMode.Val == "" {
+		return nil, nil
 	}
 
-	// Both server and mutual verify the server certificate.
-	tlsCfg := &tls.Config{ServerName: c.ServerName.Val}
-	if c.CACertPath.Val != "" {
-		b, err := os.ReadFile(c.CACertPath.Val)
+	// Both server and mutual verify the server certificate; mutual additionally
+	// presents a client certificate.
+	return buildClientTLSConfig(
+		c.CACertPath.Val, c.ServerName.Val,
+		c.MTLSCertPath.Val, c.MTLSKeyPath.Val,
+		c.TLSMode.Val == cfg.TLSMutual,
+	)
+}
+
+// buildClientTLSConfig verifies the server certificate against caCertPath (the
+// system pool when empty) and serverName. With mutual set it also presents the
+// client key pair. v1 quietly fell back to server TLS when the key pair was
+// missing; nothing falls back here, because a v2 config is rejected in
+// validation and a v1 config is downgraded while it is translated. Silently
+// weakening TLS is not something to keep doing.
+func buildClientTLSConfig(caCertPath, serverName, certPath, keyPath string, mutual bool) (*tls.Config, error) {
+	tlsCfg := &tls.Config{ServerName: serverName}
+	if caCertPath != "" {
+		b, err := os.ReadFile(caCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("client: read ca cert %w", err)
 		}
@@ -301,16 +316,24 @@ func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error
 		tlsCfg.RootCAs = cp
 	}
 
-	// Mutual additionally presents a client certificate. v1 quietly fell back to
-	// server TLS when the key pair was missing; nothing falls back here, because
-	// a v2 config is rejected in validation and a v1 config is downgraded while
-	// it is translated. Silently weakening TLS is not something to keep doing.
-	if c.TLSMode.Val == cfg.TLSMutual {
-		cert, err := tls.LoadX509KeyPair(c.MTLSCertPath.Val, c.MTLSKeyPath.Val)
+	if mutual {
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
 			return nil, fmt.Errorf("client: load client cert: %w", err)
 		}
 		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsCfg, nil
+}
+
+func transCred(c *cfg.MilvusGrpcConfig) (credentials.TransportCredentials, error) {
+	tlsCfg, err := buildTLSConfig(c)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg == nil {
+		return insecure.NewCredentials(), nil
 	}
 
 	return credentials.NewTLS(tlsCfg), nil
