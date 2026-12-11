@@ -20,6 +20,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
@@ -650,4 +651,22 @@ func TestS3ClientSelfSignedTLS(t *testing.T) {
 		_, err = cli.HeadObject(context.Background(), "key")
 		assert.NoError(t, err)
 	})
+}
+
+func TestS3OptionsIdlePoolWithCustomCA(t *testing.T) {
+	cfg := staticS3Cfg("test-bucket")
+	cfg.TransferConcurrency = 200
+	cfg.CACertPath = writeTestCA(t)
+
+	opts, err := s3Options(cfg, staticS3CredProvider(cfg.Credential), true)
+	require.NoError(t, err)
+
+	cli, ok := opts.HTTPClient.(*awshttp.BuildableClient)
+	require.True(t, ok)
+
+	tr := cli.GetTransport()
+	assert.Equal(t, 400, tr.MaxIdleConnsPerHost)
+	assert.Equal(t, 400, tr.MaxIdleConns)
+	require.NotNil(t, tr.TLSClientConfig)
+	assert.NotNil(t, tr.TLSClientConfig.RootCAs)
 }
