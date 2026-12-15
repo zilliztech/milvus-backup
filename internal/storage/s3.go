@@ -70,11 +70,9 @@ const (
 	_uploadMultipartThreshold int64 = 64 * _MiB
 
 	// aws-sdk-go-v2 defaults to MaxIdleConnsPerHost=10 and MaxIdleConns=100,
-	// which evicts warm S3/OSS connections between copy bursts when
-	// transfer.concurrency is 128+. Size the idle pool at 2x transfer
-	// concurrency, clamped to a safe floor and ceiling.
-	_minIdleConnsPerHost = 128
-	_maxIdleConnsPerHost = 1024
+	// which evicts warm S3/OSS connections between copy bursts at the default
+	// transfer concurrency (128).
+	_maxIdleConnsPerHost = 256
 )
 
 var _ Client = (*S3Client)(nil)
@@ -197,10 +195,9 @@ func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) 
 	return opts, nil
 }
 
-// s3HTTPClient builds the SDK's HTTP client with an idle connection pool sized
-// for the transfer concurrency budget, and merges any custom CA bundle onto the
-// same transport so private-CA deployments keep the same pool sizing and SDK
-// transport defaults.
+// s3HTTPClient builds the SDK's HTTP client with a larger idle connection pool,
+// and merges any custom CA bundle onto the same transport so private-CA
+// deployments keep the same pool sizing and SDK transport defaults.
 func s3HTTPClient(cfg Config) (*awshttp.BuildableClient, error) {
 	var rootCAs *x509.CertPool
 	if cfg.CACertPath != "" {
@@ -211,14 +208,10 @@ func s3HTTPClient(cfg Config) (*awshttp.BuildableClient, error) {
 		}
 	}
 
-	maxIdle := min(max(2*cfg.TransferConcurrency, _minIdleConnsPerHost), _maxIdleConnsPerHost)
 	return awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
-		tr.MaxIdleConnsPerHost = maxIdle
-		tr.MaxIdleConns = maxIdle
+		tr.MaxIdleConnsPerHost = _maxIdleConnsPerHost
+		tr.MaxIdleConns = _maxIdleConnsPerHost
 		if rootCAs != nil {
-			if tr.TLSClientConfig == nil {
-				tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-			}
 			tr.TLSClientConfig.RootCAs = rootCAs
 		}
 	}), nil

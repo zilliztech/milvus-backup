@@ -655,7 +655,6 @@ func TestS3ClientSelfSignedTLS(t *testing.T) {
 
 func TestS3OptionsIdlePoolWithCustomCA(t *testing.T) {
 	cfg := staticS3Cfg("test-bucket")
-	cfg.TransferConcurrency = 200
 	cfg.CACertPath = writeTestCA(t)
 
 	opts, err := s3Options(cfg, staticS3CredProvider(cfg.Credential), true)
@@ -665,8 +664,8 @@ func TestS3OptionsIdlePoolWithCustomCA(t *testing.T) {
 	require.True(t, ok)
 
 	tr := cli.GetTransport()
-	assert.Equal(t, 400, tr.MaxIdleConnsPerHost)
-	assert.Equal(t, 400, tr.MaxIdleConns)
+	assert.Equal(t, _maxIdleConnsPerHost, tr.MaxIdleConnsPerHost)
+	assert.Equal(t, _maxIdleConnsPerHost, tr.MaxIdleConns)
 	require.NotNil(t, tr.TLSClientConfig)
 	assert.NotNil(t, tr.TLSClientConfig.RootCAs)
 }

@@ -51,9 +51,10 @@ func newCredential(s *cfg.StorageConfig) Credential {
 }
 
 // storageConfig maps one storage section onto a client config.
-// The transfer policy parameters are passed in because they belong to how bytes
-// move between stores rather than to either backend's own section.
-func storageConfig(s *cfg.StorageConfig, multipartCopyThresholdMiB int64, transferConcurrency int) Config {
+// multipartCopyThresholdMiB is passed in because it belongs to the transfer
+// policy rather than to either backend: it describes how bytes move between
+// them.
+func storageConfig(s *cfg.StorageConfig, multipartCopyThresholdMiB int64) Config {
 	return Config{
 		Provider:                  s.Provider.Val,
 		Endpoint:                  net.JoinHostPort(s.Address.Val, strconv.Itoa(s.Port.Val)),
@@ -65,7 +66,6 @@ func storageConfig(s *cfg.StorageConfig, multipartCopyThresholdMiB int64, transf
 		Bucket:                    s.BucketName.Val,
 		SourceSAS:                 s.SourceSASToken.Val,
 		MultipartCopyThresholdMiB: multipartCopyThresholdMiB,
-		TransferConcurrency:       transferConcurrency,
 	}
 }
 
@@ -85,17 +85,17 @@ func milvusEndpoint(s *cfg.StorageConfig) string {
 // MilvusStorageConfig describes the backend the Milvus deployment keeps its
 // data in.
 func MilvusStorageConfig(c *cfg.Config) Config {
-	return storageConfig(&c.Milvus.Storage, c.Transfer.MultipartCopyThresholdMiB.Val, c.Transfer.Concurrency.Val)
+	return storageConfig(&c.Milvus.Storage, c.Transfer.MultipartCopyThresholdMiB.Val)
 }
 
 // BackupStorageConfig describes the backend backup data is written to.
 func BackupStorageConfig(c *cfg.Config) Config {
-	return storageConfig(&c.Backup.Storage, c.Transfer.MultipartCopyThresholdMiB.Val, c.Transfer.Concurrency.Val)
+	return storageConfig(&c.Backup.Storage, c.Transfer.MultipartCopyThresholdMiB.Val)
 }
 
 // PersistenceStorageConfig uses the same endpoint and credentials as other storage sections.
 func PersistenceStorageConfig(s *cfg.StorageConfig) Config {
-	return storageConfig(s, 0, 0)
+	return storageConfig(s, 0)
 }
 
 func clientLogFields(conf Config) []zap.Field {
