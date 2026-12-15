@@ -80,18 +80,18 @@ func (clt *collLoadTask) Execute(ctx context.Context) error {
 }
 
 func (clt *collLoadTask) buildLoadFields() []*messagespb.LoadFieldConfig {
-	indexField := lo.SliceToMap(clt.collBackup.GetIndexInfos(), func(index *backuppb.IndexInfo) (int64, *backuppb.IndexInfo) {
-		return index.GetFieldId(), index
-	})
+	fieldIndexID := make(map[int64]int64, len(clt.collBackup.GetIndexInfos()))
+	for _, index := range clt.collBackup.GetIndexInfos() {
+		fieldIndexID[index.GetFieldId()] = index.GetIndexId()
+	}
 
-	fieldConfigs := make([]*messagespb.LoadFieldConfig, 0, len(clt.collBackup.GetSchema().GetFields()))
-	for _, field := range clt.collBackup.GetSchema().GetFields() {
-		indexInfo := indexField[field.GetFieldID()]
-		fieldConfig := &messagespb.LoadFieldConfig{
+	fields := clt.collBackup.GetSchema().GetFields()
+	fieldConfigs := make([]*messagespb.LoadFieldConfig, 0, len(fields))
+	for _, field := range fields {
+		fieldConfigs = append(fieldConfigs, &messagespb.LoadFieldConfig{
 			FieldId: field.GetFieldID(),
-			IndexId: indexInfo.GetIndexId(),
-		}
-		fieldConfigs = append(fieldConfigs, fieldConfig)
+			IndexId: fieldIndexID[field.GetFieldID()],
+		})
 	}
 
 	return fieldConfigs
