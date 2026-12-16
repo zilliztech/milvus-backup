@@ -1,10 +1,12 @@
 package restore
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/samber/lo"
@@ -12,6 +14,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
@@ -294,13 +298,101 @@ func TestTask_CheckImport2PCSetup(t *testing.T) {
 		assert.ErrorContains(t, err, "3.0")
 	})
 
-	// An older server has neither the commit endpoint nor the rejection of
-	// auto-commit imports, so nothing is probed.
+	// Servers before 2.6.17 either lack GetReplicateConfiguration or do not
+	// forward it in distributed proxy mode, so nothing is probed.
 	t.Run("NoSecondariesOnOldServerSkips", func(t *testing.T) {
 		grpcCli := milvus.NewMockGrpc(t)
 		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(false)
 
 		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
+	})
+
+	t.Run("NoSecondariesOnReplicating26ServerFails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  *commonpb.ReplicateConfiguration
+		}{
+			{
+				name: "MultipleClusters",
+				cfg:  replicatingCfg,
+			},
+			{
+				name: "TopologyEdge",
+				cfg: &commonpb.ReplicateConfiguration{
+					CrossClusterTopology: []*commonpb.CrossClusterTopology{
+						{SourceClusterId: "a", TargetClusterId: "b"},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				grpcCli := milvus.NewMockGrpc(t)
+				grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+				grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+				grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).Return(tc.cfg, nil)
+
+				err := newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "2.6")
+				assert.Contains(t, err.Error(), "restore secondary")
+			})
+		}
+	})
+
+	t.Run("NoSecondariesOnNonReplicating26ServerOK", func(t *testing.T) {
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).
+			Return(&commonpb.ReplicateConfiguration{}, nil)
+
+		assert.NoError(t, newTaskWithSecondaries(nil, grpcCli).checkImport2PCSetup(t.Context()))
+	})
+
+	t.Run("ProbeTimeoutOn26ServerLogsDebugAndContinues", func(t *testing.T) {
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).RunAndReturn(
+			func(ctx context.Context) (*commonpb.ReplicateConfiguration, error) {
+				_, hasDeadline := ctx.Deadline()
+				assert.True(t, hasDeadline)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		)
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		task := newTaskWithSecondaries(nil, grpcCli)
+		task.logger = zap.New(core)
+		task.replicateProbeTimeout = 10 * time.Millisecond
+
+		assert.NoError(t, task.checkImport2PCSetup(t.Context()))
+		assert.Equal(t, 1, logs.FilterLevelExact(zapcore.DebugLevel).Len())
+		assert.Equal(t, 0, logs.FilterLevelExact(zapcore.WarnLevel).Len())
+	})
+
+	t.Run("UnexpectedErrorOn26ServerLogsWarnAndContinues", func(t *testing.T) {
+		grpcCli := milvus.NewMockGrpc(t)
+		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
+		grpcCli.EXPECT().HasFeature(milvus.ReplicateConfiguration).Return(true)
+		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).RunAndReturn(
+			func(ctx context.Context) (*commonpb.ReplicateConfiguration, error) {
+				deadline, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+				assert.WithinDuration(t, time.Now().Add(_defaultReplicateProbeTimeout), deadline, time.Second)
+				return nil, errors.New("permission denied")
+			},
+		)
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		task := newTaskWithSecondaries(nil, grpcCli)
+		task.logger = zap.New(core)
+
+		assert.NoError(t, task.checkImport2PCSetup(t.Context()))
+		assert.Equal(t, 1, logs.FilterLevelExact(zapcore.WarnLevel).Len())
+		assert.Equal(t, 0, logs.FilterLevelExact(zapcore.DebugLevel).Len())
 	})
 
 	t.Run("SecondariesWithoutReplicationFails", func(t *testing.T) {
@@ -396,6 +488,35 @@ func TestTask_SnapshotImport2PCPreflight(t *testing.T) {
 
 		err := newSnapshotTask(StrategyRestoreSnap, nil, grpcCli).prepare(t.Context())
 		assert.NoError(t, err)
+	})
+
+	t.Run("MetaOnlySkipsImportPreflight", func(t *testing.T) {
+		t.Run("Binlog", func(t *testing.T) {
+			grpcCli := milvus.NewMockGrpc(t)
+			grpcCli.EXPECT().HasFeature(milvus.ImportV2).Return(true)
+			grpcCli.EXPECT().HasFeature(milvus.MultiL0InOneJob).Return(true)
+			grpcCli.EXPECT().ListDatabases(mock.Anything).Return([]string{}, nil).Twice()
+
+			task := newTestTask(t, false)
+			task.format = meta.FormatBinlog
+			task.args.Backup = &backuppb.BackupInfo{Format: meta.FormatBinlog}
+			task.args.Option = &Option{MetaOnly: true}
+			task.grpc = grpcCli
+
+			assert.NoError(t, task.prepare(t.Context()))
+		})
+
+		t.Run("ImportSnap", func(t *testing.T) {
+			grpcCli := milvus.NewMockGrpc(t)
+			grpcCli.EXPECT().HasFeature(milvus.Snapshot).Return(true)
+			grpcCli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
+			grpcCli.EXPECT().ListDatabases(mock.Anything).Return([]string{}, nil).Twice()
+
+			task := newSnapshotTask(StrategyImportSnap, nil, grpcCli)
+			task.args.Option.MetaOnly = true
+
+			assert.NoError(t, task.prepare(t.Context()))
+		})
 	})
 }
 
