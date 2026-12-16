@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/samber/lo"
@@ -123,6 +124,14 @@ type TaskArgs struct {
 
 var ErrDuplicateTarget = errors.New("restore: duplicate target collection")
 
+const _defaultReplicateProbeTimeout = 2 * time.Second
+
+// errReplicateProbeTimeout marks the short caller deadline used for the
+// best-effort replication probe on Milvus 2.6 targets. Carrying it as the
+// context cause separates our probe deadline (expected on unconfigured 2.6
+// clusters without milvus-io/milvus#52687) from real RPC errors.
+var errReplicateProbeTimeout = errors.New("replicate configuration probe timed out")
+
 type Task struct {
 	collTargets []collTarget
 
@@ -144,6 +153,10 @@ type Task struct {
 	// secondaries talk to the secondary clusters given with the secondaries
 	// option; empty when the restore commits single-phase.
 	secondaries []importSecondary
+
+	// replicateProbeTimeout overrides _defaultReplicateProbeTimeout for the
+	// best-effort 2.6 replication probe; zero uses the default.
+	replicateProbeTimeout time.Duration
 
 	copySem       *semaphore.Weighted
 	bulkInsertSem *semaphore.Weighted
@@ -564,10 +577,12 @@ func (t *Task) prepare(ctx context.Context) error {
 		return fmt.Errorf("restore: a snapshot format backup needs a milvus 3.0 or newer server")
 	}
 
-	// Two-phase commit belongs to import jobs. Snapshot's restore api has no
-	// import job, but its import path has the same replication contract as binlog.
-	usesImportJobs := t.format == meta.FormatBinlog ||
-		(t.format == meta.FormatSnapshot && snapshotStrategy(t.args.Option) == StrategyImportSnap)
+	// Two-phase commit belongs to import jobs. meta_only runs DDL only and
+	// never submits an import job; snapshot's restore api has no import job
+	// either, while its import path has the same replication contract as binlog.
+	usesImportJobs := !t.args.Option.MetaOnly &&
+		(t.format == meta.FormatBinlog ||
+			(t.format == meta.FormatSnapshot && snapshotStrategy(t.args.Option) == StrategyImportSnap))
 	if usesImportJobs {
 		if err := t.checkImport2PCSetup(ctx); err != nil {
 			return err
@@ -652,10 +667,10 @@ func (t *Task) checkFieldIDsReproducible(colls []collTarget, plan tasklet.Taskle
 
 // checkImport2PCSetup validates the target cluster's replication state and
 // secondaries option before any DDL runs. On 3.0+ targets, two-phase commit
-// imports require secondaries iff the target is replicating. On 2.6 targets
-// (which lack two-phase commit), Milvus rejects bulk imports in a replication
-// topology outright, so plain restore fails early here instead of leaving
-// empty collections behind.
+// imports require secondaries iff the target is replicating. On 2.6.17+
+// targets (which lack two-phase commit), Milvus rejects bulk imports in a
+// replication topology outright, so plain restore probes with a short
+// deadline and fails early here instead of leaving empty collections behind.
 func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 	hasSecondaries := len(t.args.Option.Secondaries) != 0
 	has2PC := t.grpc.HasFeature(milvus.Import2PC)
@@ -665,18 +680,34 @@ func (t *Task) checkImport2PCSetup(ctx context.Context) error {
 			"Milvus 3.0 or newer target; this server is older")
 	}
 	if !has2PC && !t.grpc.HasFeature(milvus.ReplicateConfiguration) {
-		// Servers before 2.6 have neither the two-phase commit endpoint nor the
-		// 2.6 replication topology that rejects bulk imports, so nothing applies.
+		// Servers before 2.6.17 either lack GetReplicateConfiguration or do not
+		// forward it in distributed proxy mode, so skip the probe.
 		return nil
 	}
 
-	repCfg, err := t.grpc.GetReplicateConfiguration(ctx)
+	probeCtx := ctx
+	if !has2PC {
+		timeout := t.replicateProbeTimeout
+		if timeout <= 0 {
+			timeout = _defaultReplicateProbeTimeout
+		}
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeoutCause(ctx, timeout, errReplicateProbeTimeout)
+		defer cancel()
+	}
+
+	repCfg, err := t.grpc.GetReplicateConfiguration(probeCtx)
 	if err != nil {
 		if hasSecondaries {
 			return fmt.Errorf("restore: read the target's replication configuration to validate secondaries: %w", err)
 		}
-		t.logger.Warn("cannot read the target's replication configuration, skipping the replication check",
-			zap.Error(err))
+		if !has2PC && errors.Is(context.Cause(probeCtx), errReplicateProbeTimeout) {
+			t.logger.Debug("replicate configuration probe timed out on 2.6 target, assuming non-replicating",
+				zap.Error(err))
+		} else {
+			t.logger.Warn("cannot read the target's replication configuration, skipping the replication check",
+				zap.Error(err))
+		}
 		return nil
 	}
 	// The same shape the server itself checks: a topology edge, or more than

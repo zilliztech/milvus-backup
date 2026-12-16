@@ -109,9 +109,10 @@ var _featureTuples = []featureTuple{
 	// carrying it on the 3.0 line is 3.0.4.
 	{Constraints: lo.Must(semver.NewConstraint(">= 3.0.4-0")), Flag: ImportSnapshot},
 	// ReplicateConfiguration is the streaming-node cross-cluster replication topology API
-	// (GetReplicateConfiguration) introduced on the 2.6 line. Milvus 2.6 clusters with an
-	// active replication topology reject bulk import jobs outright.
-	{Constraints: lo.Must(semver.NewConstraint(">= 2.6.0-0")), Flag: ReplicateConfiguration},
+	// (GetReplicateConfiguration). Distributed proxy forwarding for this RPC landed in
+	// v2.6.17 (milvus-io/milvus#49810); earlier 2.6 releases either lack the RPC or do
+	// not forward it in distributed mode.
+	{Constraints: lo.Must(semver.NewConstraint(">= 2.6.17-0")), Flag: ReplicateConfiguration},
 }
 
 func defaultDialOpt() []grpc.DialOption {
