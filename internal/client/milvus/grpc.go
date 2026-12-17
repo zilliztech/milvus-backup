@@ -243,20 +243,12 @@ type limiters struct {
 
 func newLimiters() limiters {
 	return limiters{
-		flush:            aimd.NewLimiter(0.01, 50, 5),
-		createCollection: aimd.NewLimiter(1, 100, 5),
-		createPartition:  aimd.NewLimiter(1, 100, 5),
-		createDatabase:   aimd.NewLimiter(1, 100, 5),
-		createIndex:      aimd.NewLimiter(1, 100, 5),
+		flush:            aimd.NewLimiter(0.01, 50, 5, isRateLimitError),
+		createCollection: aimd.NewLimiter(1, 100, 5, isRateLimitError),
+		createPartition:  aimd.NewLimiter(1, 100, 5, isRateLimitError),
+		createDatabase:   aimd.NewLimiter(1, 100, 5, isRateLimitError),
+		createIndex:      aimd.NewLimiter(1, 100, 5, isRateLimitError),
 	}
-}
-
-func (l *limiters) close() {
-	l.flush.Stop()
-	l.createCollection.Stop()
-	l.createPartition.Stop()
-	l.createDatabase.Stop()
-	l.createIndex.Stop()
 }
 
 var _ Grpc = (*GrpcClient)(nil)
@@ -441,7 +433,6 @@ func (g *GrpcClient) connect(ctx context.Context) error {
 }
 
 func (g *GrpcClient) Close() error {
-	g.limiters.close()
 	return g.conn.Close()
 }
 
@@ -621,23 +612,15 @@ func (g *GrpcClient) CreateDatabase(ctx context.Context, dbName string) error {
 	}
 
 	ctx = g.newCtx(ctx)
-	if err := g.limiters.createDatabase.Wait(ctx); err != nil {
-		return fmt.Errorf("client: create database wait: %w", err)
+	err := g.limiters.createDatabase.Do(ctx, func() error {
+		resp, err := g.srv.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+		return checkResponse(resp, err)
+	})
+	if err != nil {
+		return fmt.Errorf("client: create database: %w", err)
 	}
 
-	return retry.Do(ctx, func() error {
-		resp, err := g.srv.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
-		if err := checkResponse(resp, err); err != nil {
-			if isRateLimitError(err) {
-				g.limiters.createDatabase.Failure()
-				return fmt.Errorf("client: create database failed due to rate limit: %w", err)
-			}
-			return retry.Unrecoverable(fmt.Errorf("client: create database: %w", err))
-		}
-		g.limiters.createDatabase.Success()
-
-		return nil
-	})
+	return nil
 }
 
 func (g *GrpcClient) ListDatabases(ctx context.Context) ([]string, error) {
@@ -755,22 +738,15 @@ func (g *GrpcClient) Flush(ctx context.Context, db, collName string) (*milvuspb.
 	collRef := collref.New(db, collName)
 
 	var resp *milvuspb.FlushResponse
-	err := retry.Do(ctx, func() error {
-		start := time.Now()
-		if err := g.limiters.flush.Wait(ctx); err != nil {
-			return retry.Unrecoverable(fmt.Errorf("client: flush wait: %w", err))
-		}
-		cost := time.Since(start)
-		g.logger.Info("flush wait aimd", zap.Duration("cost", cost), zap.String("coll", collRef.String()))
+	waitStart := time.Now()
+	err := g.limiters.flush.Do(ctx, func() error {
+		g.logger.Info("flush wait aimd", zap.Duration("cost", time.Since(waitStart)), zap.String("coll", collRef.String()))
 
 		innerResp, innerErr := g.srv.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{collRef.CollName()}})
+		waitStart = time.Now()
 		if err := checkResponse(innerResp, innerErr); err != nil {
-			if isRateLimitError(err) {
-				g.limiters.flush.Failure()
-			}
-			return fmt.Errorf("client: flush failed due to rate limit: %w", err)
+			return err
 		}
-		g.limiters.flush.Success()
 		resp = innerResp
 		return nil
 	})
@@ -1055,24 +1031,15 @@ func (g *GrpcClient) CreateCollection(ctx context.Context, input CreateCollectio
 		Properties:       input.Properties,
 	}
 
-	return retry.Do(ctx, func() error {
-		if err := g.limiters.createCollection.Wait(ctx); err != nil {
-			return retry.Unrecoverable(fmt.Errorf("client: create collection wait: %w", err))
-		}
-
+	err = g.limiters.createCollection.Do(ctx, func() error {
 		resp, err := g.srv.CreateCollection(ctx, in)
-		if err := checkResponse(resp, err); err != nil {
-			if isRateLimitError(err) {
-				g.limiters.createCollection.Failure()
-				return fmt.Errorf("client: create collection failed: %w", err)
-			}
+		return checkResponse(resp, err)
+	})
+	if err != nil {
+		return fmt.Errorf("client: create collection: %w", err)
+	}
 
-			return retry.Unrecoverable(fmt.Errorf("client: create collection: %w", err))
-		}
-		g.limiters.createCollection.Success()
-
-		return nil
-	}, retry.Attempts(20))
+	return nil
 }
 
 func (g *GrpcClient) AlterCollection(ctx context.Context, db, collName string, properties []*commonpb.KeyValuePair) error {
@@ -1126,23 +1093,15 @@ func (g *GrpcClient) CreatePartition(ctx context.Context, db, collName, partitio
 	ctx = g.newCtxWithDB(ctx, db)
 
 	in := &milvuspb.CreatePartitionRequest{CollectionName: collName, PartitionName: partitionName}
-	return retry.Do(ctx, func() error {
-		if err := g.limiters.createPartition.Wait(ctx); err != nil {
-			return retry.Unrecoverable(fmt.Errorf("client: create partition wait: %w", err))
-		}
-
+	err := g.limiters.createPartition.Do(ctx, func() error {
 		resp, err := g.srv.CreatePartition(ctx, in)
-		if err := checkResponse(resp, err); err != nil {
-			if isRateLimitError(err) {
-				g.limiters.createPartition.Failure()
-				return fmt.Errorf("client: create partition failed due to rate limit: %w", err)
-			}
-			return retry.Unrecoverable(fmt.Errorf("client: create partition: %w", err))
-		}
-		g.limiters.createPartition.Success()
-
-		return nil
+		return checkResponse(resp, err)
 	})
+	if err != nil {
+		return fmt.Errorf("client: create partition: %w", err)
+	}
+
+	return nil
 }
 
 func (g *GrpcClient) HasPartition(ctx context.Context, db, collName, partitionName string) (bool, error) {
@@ -1199,23 +1158,15 @@ func (g *GrpcClient) CreateIndex(ctx context.Context, input CreateIndexInput) er
 		ExtraParams:    mapKvPairs(input.Params),
 	}
 
-	return retry.Do(ctx, func() error {
-		if err := g.limiters.createIndex.Wait(ctx); err != nil {
-			return retry.Unrecoverable(fmt.Errorf("client: create index wait: %w", err))
-		}
-
+	err := g.limiters.createIndex.Do(ctx, func() error {
 		resp, err := g.srv.CreateIndex(ctx, in)
-		if err := checkResponse(resp, err); err != nil {
-			if isRateLimitError(err) {
-				g.limiters.createIndex.Failure()
-				return fmt.Errorf("client: create index failed due to rate limit: %w", err)
-			}
-			return retry.Unrecoverable(fmt.Errorf("client: create index: %w", err))
-		}
-		g.limiters.createIndex.Success()
-
-		return nil
+		return checkResponse(resp, err)
 	})
+	if err != nil {
+		return fmt.Errorf("client: create index: %w", err)
+	}
+
+	return nil
 }
 
 func (g *GrpcClient) DropIndex(ctx context.Context, db, collName, indexName string) error {

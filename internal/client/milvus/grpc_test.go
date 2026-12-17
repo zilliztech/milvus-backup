@@ -692,3 +692,20 @@ func TestGrpcClient_ReplicateReadTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestGrpcClient_RateLimitRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMockMilvusServiceClient(t)
+		cli := &GrpcClient{srv: srv, logger: zap.NewNop(), limiters: newLimiters(), flags: MultiDatabase}
+
+		srv.EXPECT().CreateDatabase(mock.Anything, mock.Anything).
+			Return(&commonpb.Status{Code: 8, Reason: "rate limit exceeded[rate=1]"}, nil).Twice()
+		srv.EXPECT().CreateDatabase(mock.Anything, mock.Anything).
+			Return(&commonpb.Status{Code: 0}, nil).Once()
+		require.NoError(t, cli.CreateDatabase(t.Context(), "db1"))
+
+		srv.EXPECT().CreateDatabase(mock.Anything, mock.Anything).
+			Return(&commonpb.Status{Code: 1, Reason: "permission denied"}, nil).Once()
+		require.ErrorContains(t, cli.CreateDatabase(t.Context(), "db2"), "permission denied")
+	})
+}
