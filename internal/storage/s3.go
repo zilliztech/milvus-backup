@@ -19,6 +19,7 @@ import (
 	"time"
 
 	aws "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	awsretry "github.com/aws/aws-sdk-go-v2/aws/retry"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -55,11 +56,12 @@ const (
 	// caller's, so it needs its own bound to avoid hanging the copy path
 	_abortTimeout = 30 * time.Second
 
-	// the SDK retryer owns transient-error retries for every operation; 10
-	// attempts with a 5s backoff cap spans the window the removed client-layer
-	// loops used to cover, and adds jitter they lacked
-	_sdkRetryAttempts   = 10
-	_sdkRetryMaxBackoff = 5 * time.Second
+	// the SDK retryer owns transient-error retries for every operation; 15
+	// attempts with a 10s full-jitter backoff cap absorbs sustained throttling
+	// bursts on lower-quota S3-compatible backends (e.g. COS/OSS) at 128+
+	// concurrent workers without starving tail requests
+	_sdkRetryAttempts   = 15
+	_sdkRetryMaxBackoff = 10 * time.Second
 
 	// S3 DeleteObjects takes at most 1000 keys per request, so one
 	// DeleteObjects call is one request.
@@ -160,7 +162,7 @@ func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) 
 		Credentials: provider,
 		// Transient errors retry here, inside the SDK retryer, not in
 		// client-method wrappers: one retry domain in the stack, with the
-		// SDK's error classification, jitter and throttle-aware rate limiter.
+		// SDK's error classification and full-jitter exponential backoff.
 		Retryer: s3Retryer(),
 		// Old MinIO, Ceph and OSS releases reject the checksum headers the
 		// SDK adds by default, so only send and validate them when the
@@ -217,15 +219,19 @@ func s3HTTPClient(cfg Config) (*awshttp.BuildableClient, error) {
 	}), nil
 }
 
-// s3Retryer returns the SDK standard retryer configured for S3 operations,
-// failing fast on TLS certificate verification failures.
+// s3Retryer returns the SDK standard retryer configured for batch S3
+// operations: client-side retry-quota circuit breaking is disabled so a
+// throttling burst across 128+ workers cannot exhaust the default 500-token
+// bucket and abort in-flight copies, HTTP 429 responses are retried regardless
+// of vendor error code, and TLS certificate verification failures fail fast.
 func s3Retryer() aws.Retryer {
 	return awsretry.NewStandard(func(o *awsretry.StandardOptions) {
 		o.MaxAttempts = _sdkRetryAttempts
 		o.MaxBackoff = _sdkRetryMaxBackoff
+		o.RateLimiter = ratelimit.None
 		// smithy's RequestSendError marks every transport failure as a
 		// ConnectionError, so RetryableConnectionError would retry an x509
-		// handshake failure across all 10 attempts (~37s). Reject certificate
+		// handshake failure across all attempts. Reject certificate
 		// verification errors up front, like the SDK already does for NXDOMAIN.
 		noRetryTLS := awsretry.IsErrorRetryableFunc(func(err error) aws.Ternary {
 			if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
@@ -233,7 +239,13 @@ func s3Retryer() aws.Retryer {
 			}
 			return aws.UnknownTernary
 		})
-		o.Retryables = append([]awsretry.IsErrorRetryable{noRetryTLS}, o.Retryables...)
+		// DefaultRetryableHTTPStatusCodes covers 500/502/503/504 but omits 429,
+		// relying on AWS-specific XML error codes. Gateways and S3-compatible
+		// backends (COS, OSS, GCS) can emit 429 with vendor codes.
+		retryHTTP429 := awsretry.RetryableHTTPStatusCode{
+			Codes: map[int]struct{}{http.StatusTooManyRequests: {}},
+		}
+		o.Retryables = append(append([]awsretry.IsErrorRetryable{noRetryTLS}, o.Retryables...), retryHTTP429)
 	})
 }
 

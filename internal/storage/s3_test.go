@@ -669,3 +669,50 @@ func TestS3OptionsIdlePoolWithCustomCA(t *testing.T) {
 	require.NotNil(t, tr.TLSClientConfig)
 	assert.NotNil(t, tr.TLSClientConfig.RootCAs)
 }
+
+func TestS3Retryer(t *testing.T) {
+	t.Run("SustainedThrottleBurstDoesNotExhaustRetryQuota", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// 150 concurrent requests each retrying twice (300 retries * 5 = 1500 tokens)
+			// far exceed the SDK's default 500-token fail-fast retry quota bucket.
+			const workers = 150
+			var perKey sync.Map
+
+			cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
+				v, _ := perKey.LoadOrStore(r.URL.Path, new(atomic.Int32))
+				n := v.(*atomic.Int32).Add(1)
+				if n <= 2 {
+					return xmlResponse(http.StatusServiceUnavailable,
+						`<Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>`), nil
+				}
+				return headResponse(), nil
+			})
+
+			var wg sync.WaitGroup
+			for i := range workers {
+				wg.Go(func() {
+					_, err := cli.HeadObject(t.Context(), fmt.Sprintf("key-%d", i))
+					assert.NoError(t, err)
+				})
+			}
+			wg.Wait()
+		})
+	})
+
+	t.Run("RetriesHTTP429WithVendorErrorCode", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts atomic.Int32
+			cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(_ *http.Request) (*http.Response, error) {
+				if attempts.Add(1) < 3 {
+					return xmlResponse(http.StatusTooManyRequests,
+						`<Error><Code>QpsLimitExceeded</Code><Message>Too many requests.</Message></Error>`), nil
+				}
+				return headResponse(), nil
+			})
+
+			_, err := cli.HeadObject(t.Context(), "key")
+			require.NoError(t, err)
+			assert.EqualValues(t, 3, attempts.Load())
+		})
+	})
+}
