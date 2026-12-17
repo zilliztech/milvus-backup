@@ -11,6 +11,7 @@ import (
 	grpcretry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -688,6 +689,117 @@ func TestGrpcClient_ReplicateReadTimeout(t *testing.T) {
 				})
 				require.Error(t, err)
 				assert.NotContains(t, err.Error(), "never been given a replicate configuration")
+			})
+		})
+	}
+}
+
+func TestGrpcClient_AIMDRateLimitedOperations(t *testing.T) {
+	rateLimitedStatus := &commonpb.Status{Code: 8, Reason: "rate limit exceeded[rate=1]"}
+	fatalStatus := &commonpb.Status{Code: 100, Reason: "collection not found"}
+	okStatus := &commonpb.Status{Code: 0}
+
+	ops := []struct {
+		name string
+		run  func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error)
+	}{
+		{
+			name: "CreateDatabase",
+			run: func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error) {
+				calls := 0
+				srv.EXPECT().CreateDatabase(mock.Anything, mock.Anything).RunAndReturn(
+					func(context.Context, *milvuspb.CreateDatabaseRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+						s := statuses[calls]
+						calls++
+						return s, nil
+					},
+				)
+				return calls, cli.CreateDatabase(ctx, "db1")
+			},
+		},
+		{
+			name: "Flush",
+			run: func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error) {
+				calls := 0
+				srv.EXPECT().Flush(mock.Anything, mock.Anything).RunAndReturn(
+					func(context.Context, *milvuspb.FlushRequest, ...grpc.CallOption) (*milvuspb.FlushResponse, error) {
+						s := statuses[calls]
+						calls++
+						return &milvuspb.FlushResponse{Status: s}, nil
+					},
+				)
+				_, err := cli.Flush(ctx, "db1", "coll1")
+				return calls, err
+			},
+		},
+		{
+			name: "CreateCollection",
+			run: func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error) {
+				calls := 0
+				srv.EXPECT().CreateCollection(mock.Anything, mock.Anything).RunAndReturn(
+					func(context.Context, *milvuspb.CreateCollectionRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+						s := statuses[calls]
+						calls++
+						return s, nil
+					},
+				)
+				return calls, cli.CreateCollection(ctx, CreateCollectionInput{DB: "db1", Schema: &schemapb.CollectionSchema{Name: "coll1"}})
+			},
+		},
+		{
+			name: "CreatePartition",
+			run: func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error) {
+				calls := 0
+				srv.EXPECT().CreatePartition(mock.Anything, mock.Anything).RunAndReturn(
+					func(context.Context, *milvuspb.CreatePartitionRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+						s := statuses[calls]
+						calls++
+						return s, nil
+					},
+				)
+				return calls, cli.CreatePartition(ctx, "db1", "coll1", "p1")
+			},
+		},
+		{
+			name: "CreateIndex",
+			run: func(ctx context.Context, cli *GrpcClient, srv *MockMilvusServiceClient, statuses []*commonpb.Status) (int, error) {
+				calls := 0
+				srv.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(
+					func(context.Context, *milvuspb.CreateIndexRequest, ...grpc.CallOption) (*commonpb.Status, error) {
+						s := statuses[calls]
+						calls++
+						return s, nil
+					},
+				)
+				return calls, cli.CreateIndex(ctx, CreateIndexInput{DB: "db1", CollectionName: "coll1", FieldName: "f1", IndexName: "idx1"})
+			},
+		},
+	}
+
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			t.Run("RetriesOnRateLimit", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					srv := NewMockMilvusServiceClient(t)
+					cli := &GrpcClient{srv: srv, logger: zap.NewNop(), limiters: newLimiters(), flags: MultiDatabase}
+
+					seq := []*commonpb.Status{rateLimitedStatus, rateLimitedStatus, okStatus}
+					_, err := op.run(t.Context(), cli, srv, seq)
+					require.NoError(t, err)
+					srv.AssertNumberOfCalls(t, op.name, 3)
+				})
+			})
+
+			t.Run("FailsFastOnNonRateLimitError", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					srv := NewMockMilvusServiceClient(t)
+					cli := &GrpcClient{srv: srv, logger: zap.NewNop(), limiters: newLimiters(), flags: MultiDatabase}
+
+					seq := []*commonpb.Status{fatalStatus}
+					_, err := op.run(t.Context(), cli, srv, seq)
+					require.ErrorContains(t, err, "collection not found")
+					srv.AssertNumberOfCalls(t, op.name, 1)
+				})
 			})
 		})
 	}

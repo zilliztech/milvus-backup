@@ -4,76 +4,129 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"go.uber.org/atomic"
 )
 
-// ErrStopped is returned by Wait when the limiter has been stopped.
-var ErrStopped = errors.New("aimd_limiter: limiter stopped")
+const defaultMaxAttempts = 20
 
-// Limiter is an implementation of Additive Increase Multiplicative Decrease algorithm.
-// It uses leaky bucket to limit the rate.
-type Limiter struct {
-	minRPS float64
-	maxRPS float64
-	curRPS atomic.Float64
+// Option configures a Limiter.
+type Option func(*Limiter)
 
-	bucket chan struct{}
-
-	stop     chan struct{}
-	stopOnce sync.Once
-}
-
-func NewLimiter(minRPS, maxRPS, initRPS float64) *Limiter {
-	a := &Limiter{
-		minRPS: minRPS,
-		maxRPS: maxRPS,
-		bucket: make(chan struct{}),
-		stop:   make(chan struct{}),
-	}
-	a.curRPS.Store(initRPS)
-
-	go a.loop()
-
-	return a
-}
-
-func (a *Limiter) loop() {
-	for {
-		every := time.Duration(float64(time.Second) / a.curRPS.Load())
-		select {
-		case <-time.After(every):
-			a.putToken()
-		case <-a.stop:
-			return
+// WithMaxAttempts sets the maximum number of attempts Do makes when fn keeps
+// failing with a rate-limit error. Values <= 0 are ignored.
+func WithMaxAttempts(attempts int) Option {
+	return func(a *Limiter) {
+		if attempts > 0 {
+			a.maxAttempts = attempts
 		}
 	}
 }
 
-// putToken tries to put a token into the bucket.
-// It returns true if the token is put successfully.
-func (a *Limiter) putToken() {
-	select {
-	case a.bucket <- struct{}{}:
-	case <-a.stop:
-		return
-	}
+// Limiter is an implementation of Additive Increase Multiplicative Decrease algorithm.
+// It uses a goroutine-free leaky bucket to pace requests, so callers do not need to close it.
+type Limiter struct {
+	minRPS      float64
+	maxRPS      float64
+	curRPS      atomic.Float64
+	maxAttempts int
+	isRateLimit func(error) bool
+
+	// gate (capacity 1) serializes the head-of-line waiter and guards last.
+	// Queued callers block on gate without pre-calculating sleep durations so
+	// they always observe the latest curRPS when their turn arrives.
+	gate chan struct{}
+	// recalc (capacity 1) wakes the head-of-line waiter early when success
+	// raises curRPS during a long wait.
+	recalc chan struct{}
+	last   time.Time
 }
 
-func (a *Limiter) Wait(ctx context.Context) error {
+func NewLimiter(minRPS, maxRPS, initRPS float64, isRateLimit func(error) bool, opts ...Option) *Limiter {
+	a := &Limiter{
+		minRPS:      minRPS,
+		maxRPS:      maxRPS,
+		maxAttempts: defaultMaxAttempts,
+		isRateLimit: isRateLimit,
+		gate:        make(chan struct{}, 1),
+		recalc:      make(chan struct{}, 1),
+	}
+	for _, opt := range opts {
+		opt(a)
+	}
+	a.curRPS.Store(initRPS)
+	a.gate <- struct{}{}
+
+	return a
+}
+
+// Do paces fn through the leaky bucket, adjusts the rate via AIMD, and retries
+// automatically when fn fails with an error matching isRateLimit. Non-rate-limit
+// errors return immediately without altering the current RPS.
+func (a *Limiter) Do(ctx context.Context, fn func() error) error {
+	var lastErr error
+	for range a.maxAttempts {
+		if err := a.wait(ctx); err != nil {
+			if lastErr != nil {
+				return errors.Join(lastErr, err)
+			}
+			return err
+		}
+
+		err := fn()
+		if err == nil {
+			a.success()
+			return nil
+		}
+		if a.isRateLimit == nil || !a.isRateLimit(err) {
+			return err
+		}
+
+		a.failure()
+		lastErr = err
+	}
+
+	return fmt.Errorf("aimd_limiter: exhausted %d attempts: %w", a.maxAttempts, lastErr)
+}
+
+func (a *Limiter) wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("aimd_limiter: context canceled: %w", err)
+	}
+
 	select {
-	case <-a.bucket:
-		return nil
-	case <-a.stop:
-		return ErrStopped
+	case <-a.gate:
 	case <-ctx.Done():
 		return fmt.Errorf("aimd_limiter: context canceled: %w", ctx.Err())
 	}
+	defer func() { a.gate <- struct{}{} }()
+
+	if !a.last.IsZero() {
+		for {
+			every := time.Duration(float64(time.Second) / a.curRPS.Load())
+			wait := time.Until(a.last.Add(every))
+			if wait <= 0 {
+				break
+			}
+
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-a.recalc:
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("aimd_limiter: context canceled: %w", ctx.Err())
+			}
+		}
+	}
+
+	a.last = time.Now()
+	return nil
 }
 
-func (a *Limiter) Success() {
+func (a *Limiter) success() {
 	for {
 		oldRPS := a.curRPS.Load()
 		if oldRPS >= a.maxRPS {
@@ -86,12 +139,16 @@ func (a *Limiter) Success() {
 		}
 
 		if a.curRPS.CompareAndSwap(oldRPS, newRPS) {
+			select {
+			case a.recalc <- struct{}{}:
+			default:
+			}
 			return
 		}
 	}
 }
 
-func (a *Limiter) Failure() {
+func (a *Limiter) failure() {
 	for {
 		oldRPS := a.curRPS.Load()
 		newRPS := oldRPS / 2
@@ -106,7 +163,3 @@ func (a *Limiter) Failure() {
 }
 
 func (a *Limiter) CurRPS() float64 { return a.curRPS.Load() }
-
-func (a *Limiter) Stop() {
-	a.stopOnce.Do(func() { close(a.stop) })
-}
