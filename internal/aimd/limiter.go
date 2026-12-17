@@ -9,51 +9,28 @@ import (
 	"go.uber.org/atomic"
 )
 
-const defaultMaxAttempts = 20
+const maxAttempts = 20
 
-// Option configures a Limiter.
-type Option func(*Limiter)
-
-// WithMaxAttempts sets the maximum number of attempts Do makes when fn keeps
-// failing with a rate-limit error. Values <= 0 are ignored.
-func WithMaxAttempts(attempts int) Option {
-	return func(a *Limiter) {
-		if attempts > 0 {
-			a.maxAttempts = attempts
-		}
-	}
-}
-
-// Limiter is an implementation of Additive Increase Multiplicative Decrease algorithm.
-// It uses a goroutine-free leaky bucket to pace requests, so callers do not need to close it.
+// Limiter paces requests with a goroutine-free leaky bucket and adjusts its
+// rate via Additive Increase Multiplicative Decrease.
 type Limiter struct {
 	minRPS      float64
 	maxRPS      float64
 	curRPS      atomic.Float64
-	maxAttempts int
 	isRateLimit func(error) bool
 
-	// gate (capacity 1) serializes the head-of-line waiter and guards last.
-	// Queued callers block on gate without pre-calculating sleep durations so
-	// they always observe the latest curRPS when their turn arrives.
-	gate chan struct{}
-	// recalc (capacity 1) wakes the head-of-line waiter early when success
-	// raises curRPS during a long wait.
-	recalc chan struct{}
+	gate   chan struct{} // capacity 1: serializes head-of-line wait and guards last
+	recalc chan struct{} // capacity 1: wakes head-of-line waiter when curRPS increases
 	last   time.Time
 }
 
-func NewLimiter(minRPS, maxRPS, initRPS float64, isRateLimit func(error) bool, opts ...Option) *Limiter {
+func NewLimiter(minRPS, maxRPS, initRPS float64, isRateLimit func(error) bool) *Limiter {
 	a := &Limiter{
 		minRPS:      minRPS,
 		maxRPS:      maxRPS,
-		maxAttempts: defaultMaxAttempts,
 		isRateLimit: isRateLimit,
 		gate:        make(chan struct{}, 1),
 		recalc:      make(chan struct{}, 1),
-	}
-	for _, opt := range opts {
-		opt(a)
 	}
 	a.curRPS.Store(initRPS)
 	a.gate <- struct{}{}
@@ -61,12 +38,11 @@ func NewLimiter(minRPS, maxRPS, initRPS float64, isRateLimit func(error) bool, o
 	return a
 }
 
-// Do paces fn through the leaky bucket, adjusts the rate via AIMD, and retries
-// automatically when fn fails with an error matching isRateLimit. Non-rate-limit
-// errors return immediately without altering the current RPS.
+// Do paces fn, updates the AIMD rate, and retries on rate-limit errors.
+// Non-rate-limit errors return immediately without changing curRPS.
 func (a *Limiter) Do(ctx context.Context, fn func() error) error {
 	var lastErr error
-	for range a.maxAttempts {
+	for range maxAttempts {
 		if err := a.wait(ctx); err != nil {
 			if lastErr != nil {
 				return errors.Join(lastErr, err)
@@ -87,7 +63,7 @@ func (a *Limiter) Do(ctx context.Context, fn func() error) error {
 		lastErr = err
 	}
 
-	return fmt.Errorf("aimd_limiter: exhausted %d attempts: %w", a.maxAttempts, lastErr)
+	return fmt.Errorf("aimd_limiter: exhausted %d attempts: %w", maxAttempts, lastErr)
 }
 
 func (a *Limiter) wait(ctx context.Context) error {
