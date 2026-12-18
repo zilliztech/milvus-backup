@@ -444,7 +444,7 @@ func (a *AzureClient) DeleteObjects(ctx context.Context, keys []string) error {
 		if isAzureBatchDeleteUnsupported(err) {
 			// A backend without Blob Batch (an emulator on an old API
 			// version) will never learn it, so skip the retries and tell
-			// DeleteWithCallback to degrade to per-key deletion.
+			// prefix deletion to degrade to per-key deletion.
 			return retry.Unrecoverable(fmt.Errorf("%w: %w", errBatchDeleteUnsupported, err))
 		}
 		return err

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 
 	"github.com/samber/lo"
@@ -168,13 +167,9 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 		}
 
 		// Trailing slash matches mpath.BackupDir output.
-		var deleted atomic.Int64
-		err := DeleteWithCallback(ctx, cli, targetDir+string(os.PathSeparator), func(n int) {
-			deleted.Add(int64(n))
-		})
+		err := DeletePrefix(ctx, cli, targetDir+string(os.PathSeparator))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(len(targetKeys)), deleted.Load())
 		assert.NoDirExists(t, targetDir)
 		assert.FileExists(t, siblingKey)
 
@@ -264,7 +259,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 		canceledCtx, cancel := context.WithCancel(ctx)
 		cancel()
-		err := DeleteWithCallback(canceledCtx, cli, targetDir, nil)
+		err := DeletePrefix(canceledCtx, cli, targetDir)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 

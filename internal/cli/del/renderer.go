@@ -93,7 +93,7 @@ func deleteFiller(latest func() jobstate.DeleteStatus) mpb.BarFiller {
 	bar := mpb.BarStyle().Build()
 
 	return mpb.BarFillerFunc(func(w io.Writer, stat decor.Statistics) error {
-		if !latest().ListingDone {
+		if !latest().Meter.TotalExact {
 			return nil
 		}
 
@@ -101,13 +101,13 @@ func deleteFiller(latest func() jobstate.DeleteStatus) mpb.BarFiller {
 	})
 }
 
-// reconcileDeleteBar aligns the bar with one snapshot. Deleted can briefly
-// exceed Discovered — the lister and the deleter each run their own listing of
+// reconcileDeleteBar aligns the bar with one snapshot. Done can briefly
+// exceed Total — the lister and the deleter each run their own listing of
 // the prefix — so the current is clamped to keep the bar below full until the
 // job settles.
 func reconcileDeleteBar(bar *mpb.Bar, status jobstate.DeleteStatus) {
-	bar.SetTotal(status.Discovered, false)
-	bar.SetCurrent(min(status.Deleted, status.Discovered))
+	bar.SetTotal(status.Meter.Total, false)
+	bar.SetCurrent(min(status.Meter.Done, status.Meter.Total))
 }
 
 // settleDeleteBar lands the bar on the outcome: success completes it at 100%
@@ -125,7 +125,7 @@ func settleDeleteBar(bar *mpb.Bar, status jobstate.DeleteStatus) {
 // deletePhase is the git-gc-style stage label. The two strings are padded to
 // the same width so the bar does not jump when the stage flips.
 func deletePhase(status jobstate.DeleteStatus) string {
-	if !status.ListingDone {
+	if !status.Meter.TotalExact {
 		return "listing objects  "
 	}
 
@@ -138,12 +138,12 @@ func deletePhase(status jobstate.DeleteStatus) string {
 // discovered count: the two counters come from independent listings and the
 // deleter can be briefly ahead, which reads as nonsense on a progress line.
 func deleteCounters(status jobstate.DeleteStatus) string {
-	deleted := min(status.Deleted, status.Discovered)
-	if !status.ListingDone {
-		return fmt.Sprintf("~%s found · %s deleted", commas(status.Discovered), commas(deleted))
+	deleted := min(status.Meter.Done, status.Meter.Total)
+	if !status.Meter.TotalExact {
+		return fmt.Sprintf("~%s found · %s deleted", commas(status.Meter.Total), commas(deleted))
 	}
 
-	return fmt.Sprintf("%s / %s", commas(deleted), commas(status.Discovered))
+	return fmt.Sprintf("%s / %s", commas(deleted), commas(status.Meter.Total))
 }
 
 // deleteSpeed renders the average deletion rate over the job's lifetime. It
@@ -160,11 +160,11 @@ func deleteSpeed(status jobstate.DeleteStatus) string {
 // deleteETA renders the time remaining once the total is known. Before that
 // there is no denominator, so there is no estimate.
 func deleteETA(status jobstate.DeleteStatus) string {
-	if !status.ListingDone {
+	if !status.Meter.TotalExact {
 		return ""
 	}
 
-	remaining := status.Discovered - status.Deleted
+	remaining := status.Meter.Total - status.Meter.Done
 	rate := deleteRate(status, time.Now())
 	if remaining <= 0 || rate < 1 {
 		return ""
@@ -178,12 +178,15 @@ func deleteETA(status jobstate.DeleteStatus) string {
 // deleteRate is the average deletions per second since the job started, from
 // one snapshot and one clock read.
 func deleteRate(status jobstate.DeleteStatus, now time.Time) float64 {
+	if status.StartTime.IsZero() || status.Meter.Done <= 0 {
+		return 0
+	}
 	elapsed := now.Sub(status.StartTime)
-	if status.Deleted <= 0 || elapsed <= 0 {
+	if elapsed <= 0 {
 		return 0
 	}
 
-	return float64(status.Deleted) / elapsed.Seconds()
+	return float64(status.Meter.Done) / elapsed.Seconds()
 }
 
 // deleteSummaryLine is the one-line outcome the CLI prints after the bar
@@ -197,7 +200,7 @@ func deleteSummaryLine(status jobstate.DeleteStatus) string {
 		cost = cost.Round(time.Millisecond)
 	}
 
-	return fmt.Sprintf("delete backup %q done: %s objects in %s", status.Name, commas(status.Deleted), cost)
+	return fmt.Sprintf("delete backup %q done: %s objects in %s", status.Name, commas(status.Meter.Done), cost)
 }
 
 // commas renders n with thousands separators, so wide object counts stay

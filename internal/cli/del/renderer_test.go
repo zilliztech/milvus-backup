@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/vbauerster/mpb/v8/decor"
 
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/tasktree"
 )
 
 func newDiscardProgress(t *testing.T) *mpb.Progress {
@@ -22,6 +24,29 @@ func newDiscardProgress(t *testing.T) *mpb.Progress {
 	p := mpb.New(mpb.WithOutput(io.Discard))
 	t.Cleanup(p.Shutdown)
 	return p
+}
+
+type controllableDeleteTask struct {
+	done  atomic.Int64
+	total atomic.Int64
+	exact atomic.Bool
+	runFn func(ctx context.Context) error
+}
+
+func (c *controllableDeleteTask) Execute(ctx context.Context) error {
+	if c.runFn != nil {
+		return c.runFn(ctx)
+	}
+	return nil
+}
+
+func (c *controllableDeleteTask) Meter() tasktree.Meter {
+	return tasktree.Meter{
+		Unit:       tasktree.UnitObjects,
+		Done:       c.done.Load(),
+		Total:      c.total.Load(),
+		TotalExact: c.exact.Load(),
+	}
 }
 
 func TestCommas(t *testing.T) {
@@ -43,14 +68,16 @@ func TestDeleteFiller(t *testing.T) {
 	stat := decor.Statistics{Total: 100, Current: 50, AvailableWidth: 60, RequestedWidth: 60}
 	for _, tc := range []struct {
 		name        string
-		listingDone bool
+		totalExact  bool
 		wantGraphic bool
 	}{
 		{"NoGraphicWhileListing", false, false},
 		{"GraphicOnceListingDone", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			filler := deleteFiller(func() jobstate.DeleteStatus { return jobstate.DeleteStatus{ListingDone: tc.listingDone} })
+			filler := deleteFiller(func() jobstate.DeleteStatus {
+				return jobstate.DeleteStatus{Meter: tasktree.Meter{TotalExact: tc.totalExact}}
+			})
 			var buf strings.Builder
 			require.NoError(t, filler.Fill(&buf, stat))
 			if tc.wantGraphic {
@@ -64,19 +91,19 @@ func TestDeleteFiller(t *testing.T) {
 
 func TestDeleteCounters(t *testing.T) {
 	cases := []struct {
-		name   string
-		status jobstate.DeleteStatus
-		want   string
+		name  string
+		meter tasktree.Meter
+		want  string
 	}{
-		{"ListingMarksTotalApproximate", jobstate.DeleteStatus{Discovered: 8902, Deleted: 4231}, "~8,902 found · 4,231 deleted"},
-		{"ListingDoneLocksDenominator", jobstate.DeleteStatus{ListingDone: true, Discovered: 9344, Deleted: 8120}, "8,120 / 9,344"},
-		{"DeletedBeyondDiscoveredIsClamped", jobstate.DeleteStatus{ListingDone: true, Discovered: 100, Deleted: 101}, "100 / 100"},
+		{"ListingMarksTotalApproximate", tasktree.Meter{Total: 8902, Done: 4231}, "~8,902 found · 4,231 deleted"},
+		{"ListingDoneLocksDenominator", tasktree.Meter{TotalExact: true, Total: 9344, Done: 8120}, "8,120 / 9,344"},
+		{"DeletedBeyondDiscoveredIsClamped", tasktree.Meter{TotalExact: true, Total: 100, Done: 101}, "100 / 100"},
 		// Deleter runs its own listing and can be briefly ahead; progress line keeps deleted <= found.
-		{"DeletedBeyondDiscoveredIsClampedWhileListing", jobstate.DeleteStatus{Discovered: 8, Deleted: 19}, "~8 found · 8 deleted"},
+		{"DeletedBeyondDiscoveredIsClampedWhileListing", tasktree.Meter{Total: 8, Done: 19}, "~8 found · 8 deleted"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, deleteCounters(tc.status))
+			assert.Equal(t, tc.want, deleteCounters(jobstate.DeleteStatus{Meter: tc.meter}))
 		})
 	}
 }
@@ -94,7 +121,10 @@ func TestDeleteSpeed(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				s := jobstate.DeleteStatus{StartTime: time.Now().Add(-tc.elapsed), Deleted: tc.deleted}
+				s := jobstate.DeleteStatus{
+					StartTime: time.Now().Add(-tc.elapsed),
+					Meter:     tasktree.Meter{Done: tc.deleted},
+				}
 				assert.Equal(t, tc.want, deleteSpeed(s))
 			})
 		})
@@ -104,7 +134,7 @@ func TestDeleteSpeed(t *testing.T) {
 func TestDeleteETA(t *testing.T) {
 	cases := []struct {
 		name                string
-		listingDone         bool
+		totalExact          bool
 		discovered, deleted int64
 		want                string
 	}{
@@ -116,10 +146,12 @@ func TestDeleteETA(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := jobstate.DeleteStatus{
-					ListingDone: tc.listingDone,
-					StartTime:   time.Now().Add(-10 * time.Second),
-					Discovered:  tc.discovered,
-					Deleted:     tc.deleted,
+					StartTime: time.Now().Add(-10 * time.Second),
+					Meter: tasktree.Meter{
+						TotalExact: tc.totalExact,
+						Total:      tc.discovered,
+						Done:       tc.deleted,
+					},
 				}
 				assert.Equal(t, tc.want, deleteETA(s))
 			})
@@ -140,7 +172,12 @@ func TestDeleteSummaryLine(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := jobstate.DeleteStatus{Name: "my_backup", Deleted: tc.deleted, StartTime: start, EndTime: start.Add(tc.cost)}
+			s := jobstate.DeleteStatus{
+				Name:      "my_backup",
+				StartTime: start,
+				EndTime:   start.Add(tc.cost),
+				Meter:     tasktree.Meter{Done: tc.deleted},
+			}
 			assert.Equal(t, tc.want, deleteSummaryLine(s))
 		})
 	}
@@ -155,10 +192,19 @@ func TestRenderDelete(t *testing.T) {
 	t.Run("SuccessSettlesFromSnapshots", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := jobstate.NewStore()
-			tracker, err := store.AddDeleteTask("t1", "b1")
+			gate := make(chan struct{})
+			task := &controllableDeleteTask{
+				runFn: func(context.Context) error {
+					<-gate
+					return nil
+				},
+			}
+			task.total.Store(100)
+
+			tree, err := tasktree.New(tasktree.Leaf("delete", task))
 			require.NoError(t, err)
-			tracker.SetRunning()
-			tracker.AddDiscovered(100)
+			require.NoError(t, store.AddDeleteTask("t1", "b1", tree))
+			go func() { _ = tree.Run(context.Background()) }()
 
 			p := newDiscardProgress(t)
 			done := make(chan outcome, 1)
@@ -168,16 +214,14 @@ func TestRenderDelete(t *testing.T) {
 			}()
 			synctest.Wait()
 
-			tracker.SetListingDone()
-			for range 100 {
-				tracker.AddDeleted(1)
-			}
-			tracker.SetSuccess()
+			task.exact.Store(true)
+			task.done.Store(100)
+			close(gate)
 
 			got := <-done
 			require.NoError(t, got.err)
 			assert.Equal(t, jobstate.DeleteStateSuccess, got.status.State)
-			assert.Equal(t, int64(100), got.status.Deleted)
+			assert.Equal(t, int64(100), got.status.Meter.Done)
 			assert.Equal(t, "b1", got.status.Name)
 		})
 	})
@@ -185,9 +229,14 @@ func TestRenderDelete(t *testing.T) {
 	t.Run("FailureCarriesMessage", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := jobstate.NewStore()
-			tracker, err := store.AddDeleteTask("t2", "b2")
+			gate := make(chan struct{})
+			tree, err := tasktree.New(tasktree.LeafFunc("delete", func(context.Context) error {
+				<-gate
+				return errors.New("boom")
+			}))
 			require.NoError(t, err)
-			tracker.SetRunning()
+			require.NoError(t, store.AddDeleteTask("t2", "b2", tree))
+			go func() { _ = tree.Run(context.Background()) }()
 
 			p := newDiscardProgress(t)
 			done := make(chan outcome, 1)
@@ -197,16 +246,19 @@ func TestRenderDelete(t *testing.T) {
 			}()
 			synctest.Wait()
 
-			tracker.SetFail(errors.New("boom"))
+			close(gate)
 			got := <-done
 			require.NoError(t, got.err)
 			assert.Equal(t, jobstate.DeleteStateFail, got.status.State)
 			assert.Equal(t, "boom", got.status.ErrorMessage)
 
 			// Already-failed task settles on the first poll without creating a bar.
-			early, err := store.AddDeleteTask("t3", "b3")
+			earlyTree, err := tasktree.New(tasktree.LeafFunc("delete", func(context.Context) error {
+				return errors.New("early boom")
+			}))
 			require.NoError(t, err)
-			early.SetFail(errors.New("early boom"))
+			require.NoError(t, store.AddDeleteTask("t3", "b3", earlyTree))
+			_ = earlyTree.Run(context.Background())
 
 			status, err := renderDelete(context.Background(), p, store, "t3", time.Millisecond)
 			require.NoError(t, err)
@@ -217,8 +269,9 @@ func TestRenderDelete(t *testing.T) {
 
 	t.Run("ContextCancelAborts", func(t *testing.T) {
 		store := jobstate.NewStore()
-		_, err := store.AddDeleteTask("t3", "b3")
+		tree, err := tasktree.New(tasktree.LeafFunc("delete", func(context.Context) error { return nil }))
 		require.NoError(t, err)
+		require.NoError(t, store.AddDeleteTask("t3", "b3", tree))
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()

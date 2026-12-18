@@ -184,13 +184,13 @@ type Client interface {
 }
 
 // errBatchDeleteUnsupported marks a DeleteObjects rejection that retrying
-// cannot fix — the backend answered NotImplemented — so DeleteWithCallback
+// cannot fix — the backend answered NotImplemented — so prefix deletion
 // degrades to per-key deletion instead of failing the run.
 var errBatchDeleteUnsupported = errors.New("storage: batch delete unsupported by the backend")
 
 // batchDeleter is an optional Client capability: a multi-object delete that
 // removes a batch of keys in one request, like S3 DeleteObjects.
-// DeleteWithCallback probes for it with a type assertion; clients without it
+// DeletePrefixTask probes for it with a type assertion; clients without it
 // take the per-key fan-out path. Clients embedding the Client interface (the
 // GCP wrapper) do not promote these methods, which is exactly what keeps the
 // probe from selecting a batch API the backend does not have.

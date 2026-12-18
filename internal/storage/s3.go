@@ -628,7 +628,7 @@ func (c *S3Client) DeleteObjects(ctx context.Context, keys []string) error {
 	err := c.deleteObjects(ctx, keys)
 	if isBatchDeleteUnsupported(err) {
 		// A gateway without multi-object delete will never learn it, so tell
-		// DeleteWithCallback to degrade to per-key deletion for the rest of
+		// prefix deletion to degrade to per-key deletion for the rest of
 		// the run.
 		return fmt.Errorf("%w: %w", errBatchDeleteUnsupported, err)
 	}
