@@ -2,6 +2,7 @@ package tasktree
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,16 +14,43 @@ import (
 
 type ptrTask struct{}
 
-func (*ptrTask) Execute(context.Context) {}
+func (*ptrTask) Execute(context.Context) error { return nil }
 
 type valTask struct {
 	called *atomic.Bool
 }
 
-func (v valTask) Execute(context.Context) { v.called.Store(true) }
+func (v valTask) Execute(context.Context) error {
+	v.called.Store(true)
+	return nil
+}
+
+type fakeMeteredTask struct {
+	unit  WorkUnit
+	done  atomic.Int64
+	total atomic.Int64
+	exact atomic.Bool
+	fn    func(ctx context.Context) error
+}
+
+func (f *fakeMeteredTask) Execute(ctx context.Context) error {
+	if f.fn != nil {
+		return f.fn(ctx)
+	}
+	return nil
+}
+
+func (f *fakeMeteredTask) Meter() Meter {
+	return Meter{
+		Unit:       f.unit,
+		Done:       f.done.Load(),
+		Total:      f.total.Load(),
+		TotalExact: f.exact.Load(),
+	}
+}
 
 func noopLeaf(name string) *LeafNode {
-	return LeafFunc(name, func(context.Context) {})
+	return LeafFunc(name, func(context.Context) error { return nil })
 }
 
 func TestNew(t *testing.T) {
@@ -30,7 +58,10 @@ func TestNew(t *testing.T) {
 		var count atomic.Int64
 		var valRan atomic.Bool
 		countLeaf := func(name string) *LeafNode {
-			return LeafFunc(name, func(context.Context) { count.Add(1) })
+			return LeafFunc(name, func(context.Context) error {
+				count.Add(1)
+				return nil
+			})
 		}
 
 		tree, err := New(Serial("restore",
@@ -48,7 +79,7 @@ func TestNew(t *testing.T) {
 		))
 		require.NoError(t, err)
 
-		tree.Run(context.Background())
+		require.NoError(t, tree.Run(context.Background()))
 		assert.True(t, valRan.Load())
 		assert.EqualValues(t, 4, count.Load())
 	})
@@ -56,7 +87,10 @@ func TestNew(t *testing.T) {
 	t.Run("IsolatesVariadicInputSlicesAgainstCallerMutation", func(t *testing.T) {
 		var ran atomic.Bool
 		children := []Node{
-			LeafFunc("original", func(context.Context) { ran.Store(true) }),
+			LeafFunc("original", func(context.Context) error {
+				ran.Store(true)
+				return nil
+			}),
 		}
 		spec := Serial("root", Parallel("parts", children...))
 
@@ -65,7 +99,7 @@ func TestNew(t *testing.T) {
 		tree, err := New(spec)
 		require.NoError(t, err)
 
-		tree.Run(context.Background())
+		require.NoError(t, tree.Run(context.Background()))
 		assert.True(t, ran.Load())
 	})
 
@@ -75,6 +109,7 @@ func TestNew(t *testing.T) {
 		var typedNilLeaf *LeafNode
 		var typedNilTask *ptrTask
 		shared := noopLeaf("step")
+		badUnitTask := &fakeMeteredTask{unit: 0}
 
 		cases := []struct {
 			name    string
@@ -100,6 +135,7 @@ func TestNew(t *testing.T) {
 			{name: "TypedNilLeafTask", root: Leaf("root", typedNilTask), wantErr: `nil task at "root"`},
 			{name: "NilLeafFunc", root: LeafFunc("root", nil), wantErr: `nil task at "root"`},
 			{name: "SharedNodeInSameTree", root: Parallel("root", Serial("b1", shared), Serial("b2", shared)), wantErr: `already attached at "root/b1/step"`},
+			{name: "InvalidZeroMeterUnit", root: Serial("root", Leaf("m", badUnitTask)), wantErr: `invalid meter unit 0 at "root/m"`},
 		}
 
 		for _, tc := range cases {
@@ -114,30 +150,50 @@ func TestNew(t *testing.T) {
 
 	t.Run("NilTreeReceiverIsNoop", func(t *testing.T) {
 		var nilTree *Tree
-		assert.NotPanics(t, func() { nilTree.Run(context.Background()) })
+		assert.NoError(t, nilTree.Run(context.Background()))
+		assert.Equal(t, NodeSnapshot{}, nilTree.Snapshot())
 	})
 }
 
 func TestRun(t *testing.T) {
-	t.Run("SerialRunsChildrenInOrder", func(t *testing.T) {
+	t.Run("SerialRunsChildrenInOrderAndStopsOnFailure", func(t *testing.T) {
 		var order []string
+		boom := errors.New("step-2 boom")
 
 		tree, err := New(Serial("job",
-			LeafFunc("step-1", func(context.Context) { order = append(order, "step-1") }),
-			LeafFunc("step-2", func(context.Context) { order = append(order, "step-2") }),
-			LeafFunc("step-3", func(context.Context) { order = append(order, "step-3") }),
+			LeafFunc("step-1", func(context.Context) error {
+				order = append(order, "step-1")
+				return nil
+			}),
+			LeafFunc("step-2", func(context.Context) error {
+				order = append(order, "step-2")
+				return boom
+			}),
+			LeafFunc("step-3", func(context.Context) error {
+				order = append(order, "step-3")
+				return nil
+			}),
 		))
 		require.NoError(t, err)
 
-		tree.Run(context.Background())
-		assert.Equal(t, []string{"step-1", "step-2", "step-3"}, order)
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, boom)
+		assert.Equal(t, []string{"step-1", "step-2"}, order)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateFailed, snap.State)
+		assert.ErrorIs(t, snap.Error, boom)
+		require.Len(t, snap.Children, 3)
+		assert.Equal(t, StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, StateFailed, snap.Children[1].State)
+		assert.Equal(t, StatePending, snap.Children[2].State)
 	})
 
 	t.Run("ParallelRunsChildrenConcurrentlyAndJoins", func(t *testing.T) {
 		var inFlight, peak atomic.Int64
 
 		makeBranch := func(name string) Node {
-			return LeafFunc(name, func(context.Context) {
+			return LeafFunc(name, func(context.Context) error {
 				cur := inFlight.Add(1)
 				for {
 					old := peak.Load()
@@ -147,6 +203,7 @@ func TestRun(t *testing.T) {
 				}
 				time.Sleep(time.Hour)
 				inFlight.Add(-1)
+				return nil
 			})
 		}
 
@@ -158,11 +215,66 @@ func TestRun(t *testing.T) {
 		require.NoError(t, err)
 
 		synctest.Test(t, func(t *testing.T) {
-			tree.Run(context.Background())
+			require.NoError(t, tree.Run(context.Background()))
 		})
 
 		assert.EqualValues(t, 3, peak.Load())
 		assert.Zero(t, inFlight.Load())
+		assert.Equal(t, StateSucceeded, tree.Snapshot().State)
+	})
+
+	t.Run("ParallelFailureCancelsSiblingsAndDistinguishesFailedFromCanceled", func(t *testing.T) {
+		rootBoom := errors.New("disk full")
+		siblingStarted := make(chan struct{})
+
+		tree, err := New(Parallel("fanout",
+			LeafFunc("victim", func(ctx context.Context) error {
+				close(siblingStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			}),
+			LeafFunc("culprit", func(context.Context) error {
+				<-siblingStarted
+				return rootBoom
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, rootBoom)
+		assert.NotErrorIs(t, err, context.Canceled)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateFailed, snap.State)
+		assert.Equal(t, rootBoom, snap.Error)
+		assert.Equal(t, StateCanceled, snap.Children[0].State)
+		assert.Equal(t, StateFailed, snap.Children[1].State)
+	})
+
+	t.Run("ParallelJoinsMultipleGenuineFailuresInDeclarationOrder", func(t *testing.T) {
+		errA := errors.New("err-a")
+		errB := errors.New("err-b")
+		aEntered := make(chan struct{})
+		bReady := make(chan struct{})
+
+		tree, err := New(Parallel("fanout",
+			LeafFunc("a", func(context.Context) error {
+				close(aEntered)
+				<-bReady
+				return errA
+			}),
+			LeafFunc("b", func(context.Context) error {
+				<-aEntered
+				close(bReady)
+				return errB
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, errA)
+		require.ErrorIs(t, err, errB)
+		assert.Equal(t, "err-a\nerr-b", err.Error())
 	})
 
 	t.Run("BulkFlushBarrierAllowsConcurrentDDLWhileGatingDML", func(t *testing.T) {
@@ -174,26 +286,29 @@ func TestRun(t *testing.T) {
 
 		tree, err := New(Parallel("collection-phase",
 			Parallel("all-ddls",
-				LeafFunc("coll-a-ddl", func(context.Context) {
+				LeafFunc("coll-a-ddl", func(context.Context) error {
 					ddlRanDuringFlush.Store(!flushDone.Load())
 					close(ddlCheck)
+					return nil
 				}),
 			),
 			Serial("data-branch",
-				LeafFunc("flush-all", func(context.Context) {
+				LeafFunc("flush-all", func(context.Context) error {
 					<-ddlCheck
 					flushDone.Store(true)
+					return nil
 				}),
 				Parallel("all-dmls",
-					LeafFunc("coll-a-dml", func(context.Context) {
+					LeafFunc("coll-a-dml", func(context.Context) error {
 						dmlSawFlushDone.Store(flushDone.Load())
+						return nil
 					}),
 				),
 			),
 		))
 		require.NoError(t, err)
 
-		tree.Run(context.Background())
+		require.NoError(t, tree.Run(context.Background()))
 		assert.True(t, ddlRanDuringFlush.Load())
 		assert.True(t, dmlSawFlushDone.Load())
 	})
@@ -204,32 +319,129 @@ func TestRun(t *testing.T) {
 			Parallel("empty-parallel"),
 		))
 		require.NoError(t, err)
-		empty.Run(context.Background())
+		require.NoError(t, empty.Run(context.Background()))
+		assert.Equal(t, StateSucceeded, empty.Snapshot().State)
 
 		// Pre-canceled context short-circuits at the root before running any leaf.
 		preCanceled, preCancel := context.WithCancel(context.Background())
 		preCancel()
 		var preCalled atomic.Bool
-		single, err := New(LeafFunc("never", func(context.Context) { preCalled.Store(true) }))
+		single, err := New(LeafFunc("never", func(context.Context) error {
+			preCalled.Store(true)
+			return nil
+		}))
 		require.NoError(t, err)
-		single.Run(preCanceled)
+		assert.ErrorIs(t, single.Run(preCanceled), context.Canceled)
 		assert.False(t, preCalled.Load())
+		assert.Equal(t, StateCanceled, single.Snapshot().State)
 
-		// Mid-serial cancellation stops before launching downstream siblings.
+		// Mid-serial cancellation marks downstream queued siblings Canceled.
 		ctx, cancel := context.WithCancel(context.Background())
 		var ran []string
 		tree, err := New(Serial("job",
-			LeafFunc("first", func(context.Context) {
+			LeafFunc("first", func(context.Context) error {
 				ran = append(ran, "first")
 				cancel()
+				return nil
 			}),
-			LeafFunc("second", func(context.Context) {
+			LeafFunc("second", func(context.Context) error {
 				ran = append(ran, "second")
+				return nil
 			}),
 		))
 		require.NoError(t, err)
 
-		tree.Run(ctx)
+		assert.ErrorIs(t, tree.Run(ctx), context.Canceled)
 		assert.Equal(t, []string{"first"}, ran)
+		snap := tree.Snapshot()
+		assert.Equal(t, StateCanceled, snap.State)
+		assert.True(t, snap.State.Terminal())
+		assert.Equal(t, StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, StateCanceled, snap.Children[1].State)
+	})
+}
+
+func TestSnapshotMeterAndFastSlowRollup(t *testing.T) {
+	t.Run("PullsLiveMeterIgnoresFastSiblingsAndNormalizesOnSuccess", func(t *testing.T) {
+		gate := make(chan struct{})
+		entered := make(chan struct{})
+
+		delTask := &fakeMeteredTask{
+			unit: UnitObjects,
+			fn: func(context.Context) error {
+				close(entered)
+				<-gate
+				return nil
+			},
+		}
+		delTask.total.Store(100)
+		delTask.done.Store(40)
+
+		tree, err := New(Serial("delete",
+			Parallel("empty-pre"),
+			Leaf("delete-objects", delTask),
+			LeafFunc("remove-empty-dirs", func(context.Context) error { return nil }),
+		))
+		require.NoError(t, err)
+
+		// Before Run, empty interior sibling must not skew Pending to Running,
+		// and pending Metered leaf already contributes its reading.
+		before := tree.Snapshot()
+		assert.Equal(t, StatePending, before.State)
+		require.NotNil(t, before.Meter)
+		assert.Equal(t, Meter{Unit: UnitObjects, Done: 40, Total: 100, TotalExact: false}, *before.Meter)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- tree.Run(context.Background())
+		}()
+
+		<-entered
+		mid := tree.Snapshot()
+		assert.Equal(t, StateRunning, mid.State)
+		assert.False(t, mid.StartTime.IsZero())
+		assert.True(t, mid.EndTime.IsZero())
+		require.NotNil(t, mid.Meter)
+		assert.EqualValues(t, 40, mid.Meter.Done)
+		assert.False(t, mid.Meter.TotalExact)
+
+		delTask.exact.Store(true)
+		midExact := tree.Snapshot()
+		require.NotNil(t, midExact.Meter)
+		assert.True(t, midExact.Meter.TotalExact)
+
+		close(gate)
+		require.NoError(t, <-done)
+
+		after := tree.Snapshot()
+		assert.Equal(t, StateSucceeded, after.State)
+		assert.False(t, after.EndTime.IsZero())
+		require.NotNil(t, after.Meter)
+		// Succeeded leaf normalizes Done and Total to max(Done, Total) and TotalExact = true.
+		assert.Equal(t, Meter{Unit: UnitObjects, Done: 100, Total: 100, TotalExact: true}, *after.Meter)
+
+		// When Done exceeds an approximate/racy Total, Succeeded preserves Done rather than shrinking it.
+		delTask.done.Store(105)
+		over := tree.Snapshot()
+		require.NotNil(t, over.Meter)
+		assert.Equal(t, Meter{Unit: UnitObjects, Done: 105, Total: 105, TotalExact: true}, *over.Meter)
+	})
+
+	t.Run("HeterogeneousUnits", func(t *testing.T) {
+		bTask := &fakeMeteredTask{unit: UnitBytes}
+		bTask.total.Store(1024)
+		oTask := &fakeMeteredTask{unit: UnitObjects}
+		oTask.total.Store(10)
+
+		tree, err := New(Parallel("mixed",
+			Leaf("bytes", bTask),
+			Leaf("objs", oTask),
+		))
+		require.NoError(t, err)
+		// Children retain their individual meters, while mixed parent drops incompatible sum.
+		snap := tree.Snapshot()
+		assert.Nil(t, snap.Meter)
+		require.NotNil(t, snap.Children[0].Meter)
+		require.NotNil(t, snap.Children[1].Meter)
 	})
 }

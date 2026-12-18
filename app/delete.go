@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
@@ -14,6 +13,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/tasktree"
 )
 
 // DeleteBackupRequest describes one delete job. TaskID is the id the job
@@ -30,9 +30,10 @@ type DeleteBackupRequest struct {
 // caller's immediate answer instead of wiping whatever prefix happens to sit
 // under the path.
 type DeleteJob struct {
-	cli       storage.Client
+	store     *jobstate.Store
+	taskID    string
 	backupDir string
-	tracker   *jobstate.DeleteTracker
+	tree      *tasktree.Tree
 
 	// done closes when the run settles. Wait selects on it, so the caller
 	// learns the outcome without polling the job store.
@@ -59,12 +60,25 @@ func newDeleteJob(ctx context.Context, store *jobstate.Store, cli storage.Client
 		return nil, fmt.Errorf("app: read backup info: %w", err)
 	}
 
-	tracker, err := store.AddDeleteTask(req.TaskID, req.BackupName)
+	tree, err := tasktree.New(storage.DeletePrefixPlan("delete", storage.DeletePrefixOpt{
+		Cli:    cli,
+		Prefix: backupDir,
+	}))
 	if err != nil {
+		return nil, fmt.Errorf("app: build delete task tree: %w", err)
+	}
+
+	if err := store.AddDeleteTask(req.TaskID, req.BackupName, tree); err != nil {
 		return nil, fmt.Errorf("app: register delete task: %w", err)
 	}
 
-	return &DeleteJob{cli: cli, backupDir: backupDir, tracker: tracker, done: make(chan struct{})}, nil
+	return &DeleteJob{
+		store:     store,
+		taskID:    req.TaskID,
+		backupDir: backupDir,
+		tree:      tree,
+		done:      make(chan struct{}),
+	}, nil
 }
 
 // Run releases the job into the background and answers nothing: once the job
@@ -72,46 +86,20 @@ func newDeleteJob(ctx context.Context, store *jobstate.Store, cli storage.Client
 // the outcome lives only in the job store, where Wait and the future async
 // API read it.
 func (j *DeleteJob) Run(ctx context.Context) {
-	j.tracker.SetRunning()
-
 	go j.run(ctx)
 }
 
-// run is the job's whole body. It deletes the backup directory with two
-// goroutines: a lister that only counts the objects under the prefix, and
-// the delete itself. The lister runs at listing speed, unthrottled by delete
-// backpressure, so the progress total locks in early instead of trailing one
-// buffer-length ahead of the deletion. A lister failure fails the whole job:
-// a store that cannot be listed cannot be deleted either, and limping on
-// would silently lose the total the split exists to provide.
 func (j *DeleteJob) run(ctx context.Context) {
 	defer close(j.done)
 
 	log.Info("start delete backup", zap.String("backup_dir", j.backupDir))
 	start := time.Now()
 
-	g, ctx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		defer j.tracker.SetListingDone()
-		for _, err := range j.cli.NewObjectIter(ctx, j.backupDir, true) {
-			if err != nil {
-				return fmt.Errorf("app: count backup objects: %w", err)
-			}
-			j.tracker.AddDiscovered(1)
-		}
-		return nil
-	})
-	g.Go(func() error {
-		return storage.DeleteWithCallback(ctx, j.cli, j.backupDir, j.tracker.AddDeleted)
-	})
-
-	if err := g.Wait(); err != nil {
-		j.tracker.SetFail(err)
+	if err := j.tree.Run(ctx); err != nil {
 		log.Error("delete backup fail", zap.String("backup_dir", j.backupDir), zap.Error(err))
 		return
 	}
 
-	j.tracker.SetSuccess()
 	log.Info("delete backup done", zap.String("backup_dir", j.backupDir), zap.Duration("cost", time.Since(start)))
 }
 
@@ -123,6 +111,6 @@ func (j *DeleteJob) Wait(ctx context.Context) (jobstate.DeleteStatus, error) {
 	case <-ctx.Done():
 		return jobstate.DeleteStatus{}, ctx.Err()
 	case <-j.done:
-		return j.tracker.Snapshot(), nil
+		return j.store.GetDeleteTask(j.taskID)
 	}
 }

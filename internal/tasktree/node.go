@@ -3,16 +3,44 @@ package tasktree
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 )
 
 // LeafTask is the atomic unit of work executed by a LeafNode.
 type LeafTask interface {
-	Execute(ctx context.Context)
+	Execute(ctx context.Context) error
 }
 
-type leafFunc func(ctx context.Context)
+type leafFunc func(ctx context.Context) error
 
-func (f leafFunc) Execute(ctx context.Context) { f(ctx) }
+func (f leafFunc) Execute(ctx context.Context) error { return f(ctx) }
+
+// WorkUnit names a physical dimension of quantifiable work.
+// The zero value is invalid and rejected by New at build time.
+type WorkUnit uint8
+
+const (
+	UnitBytes WorkUnit = iota + 1
+	UnitObjects
+)
+
+func (u WorkUnit) valid() bool {
+	return u == UnitBytes || u == UnitObjects
+}
+
+// Meter is an immutable point-in-time reading of a task's quantifiable work.
+type Meter struct {
+	Unit       WorkUnit
+	Done       int64
+	Total      int64
+	TotalExact bool
+}
+
+// Metered is an optional read-only capability implemented by tasks with
+// quantifiable progress.
+type Metered interface {
+	Meter() Meter
+}
 
 // Node is the closed sum-type interface implemented by *SerialNode,
 // *ParallelNode, and *LeafNode.
@@ -60,21 +88,29 @@ func Parallel(name string, children ...Node) *ParallelNode {
 // LeafNode wraps one atomic business operation.
 type LeafNode struct {
 	nodeMeta
-	task LeafTask
+	task    LeafTask
+	metered Metered
+	record  atomic.Pointer[leafRecord]
 }
 
 // Leaf constructs a LeafNode with the given local segment name and task.
 // Topology validation runs in New so nested construction never panics.
 func Leaf(name string, task LeafTask) *LeafNode {
-	return &LeafNode{
+	n := &LeafNode{
 		nodeMeta: nodeMeta{name: name},
 		task:     task,
 	}
+	if !isNilTask(task) {
+		if m, ok := task.(Metered); ok {
+			n.metered = m
+		}
+	}
+	return n
 }
 
 // LeafFunc constructs a LeafNode backed by fn.
 // Topology validation runs in New so nested construction never panics.
-func LeafFunc(name string, fn func(ctx context.Context)) *LeafNode {
+func LeafFunc(name string, fn func(ctx context.Context) error) *LeafNode {
 	var task LeafTask
 	if fn != nil {
 		task = leafFunc(fn)

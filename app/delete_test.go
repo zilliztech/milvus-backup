@@ -16,6 +16,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/tasktree"
 )
 
 func TestDeleteJobRun(t *testing.T) {
@@ -50,9 +51,10 @@ func TestDeleteJobRun(t *testing.T) {
 		status, err := job.Wait(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, jobstate.DeleteStateSuccess, status.State)
-		assert.Equal(t, int64(len(objs)), status.Discovered)
-		assert.Equal(t, int64(len(objs)), status.Deleted)
-		assert.True(t, status.ListingDone)
+		assert.Equal(t, tasktree.UnitObjects, status.Meter.Unit)
+		assert.Equal(t, int64(len(objs)), status.Meter.Total)
+		assert.Equal(t, int64(len(objs)), status.Meter.Done)
+		assert.True(t, status.Meter.TotalExact)
 		assert.True(t, status.Terminal())
 	})
 
@@ -113,7 +115,7 @@ func TestDeleteJobRun(t *testing.T) {
 		status, err := job.Wait(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, jobstate.DeleteStateSuccess, status.State)
-		assert.Equal(t, expectedFiles, status.Deleted)
+		assert.Equal(t, expectedFiles, status.Meter.Done)
 		assert.NoDirExists(t, filepath.Join(root, "backup_old"))
 		assert.DirExists(t, filepath.Join(root, "backup_keep"))
 
@@ -164,8 +166,11 @@ func TestNewDeleteJob(t *testing.T) {
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
 		store := jobstate.NewStore()
-		_, err := store.AddDeleteTask("task-0", "backup1")
+		existingTree, err := tasktree.New(tasktree.LeafFunc("delete", func(context.Context) error {
+			return nil
+		}))
 		require.NoError(t, err)
+		require.NoError(t, store.AddDeleteTask("task-0", "backup1", existingTree))
 
 		// The name already has a delete in flight, so registration refuses
 		// the job before anything is deleted.
