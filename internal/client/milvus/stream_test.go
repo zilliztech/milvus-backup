@@ -29,6 +29,8 @@ import (
 // failRecv, and also observes the per-stream ctx (mirroring real gRPC where a
 // canceled client context unblocks Recv).
 type fakeReplicateStream struct {
+	targetClusterID string
+
 	grpc.ClientStream // zero value — any method except the ones below will nil-panic
 
 	ctx      context.Context
@@ -95,6 +97,16 @@ func (f *fakeReplicateStream) sentMsgs() []*commonpb.ImmutableMessage {
 	return out
 }
 
+func (f *fakeReplicateStream) sentSourceClusterIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := make([]string, 0, len(f.sent))
+	for _, req := range f.sent {
+		ids = append(ids, req.GetReplicateMessage().GetSourceClusterId())
+	}
+	return ids
+}
+
 func (f *fakeReplicateStream) pushConfirm(tt uint64) {
 	f.recvCh <- &milvuspb.ReplicateResponse{
 		Response: &milvuspb.ReplicateResponse_ReplicateConfirmedMessageInfo{
@@ -125,13 +137,14 @@ func newFakeGrpc(streams ...*fakeReplicateStream) *fakeGrpc {
 	return &fakeGrpc{streams: streams}
 }
 
-func (g *fakeGrpc) CreateReplicateStream(ctx context.Context, _ string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
+func (g *fakeGrpc) CreateReplicateStream(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
 	i := g.idx.Add(1) - 1
 	if i >= int64(len(g.streams)) {
 		return nil, errors.New("no more streams")
 	}
 	s := g.streams[i]
 	s.ctx = ctx
+	s.targetClusterID = targetClusterID
 	return s, nil
 }
 
@@ -262,7 +275,7 @@ func waitConfirm(t *testing.T, cli *StreamClient) error {
 func TestStreamClient_SendAndConfirm(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 		defer cli.Close()
 
 		synctest.Wait() // runOneConnection establishes
@@ -303,7 +316,7 @@ func TestStreamClient_SendAndConfirm(t *testing.T) {
 func TestStreamClient_BroadcastCollidingPchGetsDistinctTT(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -333,7 +346,7 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		first := newFakeReplicateStream()
 		second := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -344,6 +357,8 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 
 		synctest.Wait()
 		assert.Len(t, first.sentMsgs(), 2, "both msgs ship on the first stream")
+		assert.Equal(t, "dst", first.targetClusterID)
+		assert.Equal(t, []string{"src", "src"}, first.sentSourceClusterIDs())
 
 		// Break the first stream before any confirm and without advancing the
 		// bubble clock. The attempt is not established, so runForever parks on
@@ -357,6 +372,8 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 
 		secondSent := second.sentMsgs()
 		require.Len(t, secondSent, 2, "both msgs replayed on the replacement stream")
+		assert.Equal(t, "dst", second.targetClusterID)
+		assert.Equal(t, []string{"src", "src"}, second.sentSourceClusterIDs())
 		tt0, err := GetTT(secondSent[0])
 		require.NoError(t, err)
 		tt1, err := GetTT(secondSent[1])
@@ -376,7 +393,7 @@ func TestStreamClient_ReplayOnReconnect(t *testing.T) {
 func TestStreamClient_ConfirmDropsPrefix(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -413,7 +430,7 @@ func TestStreamClient_RoutesByPch(t *testing.T) {
 		// CreateReplicateStream independently. The fakeGrpc hands streams out
 		// in call order — we verify routing by total-count per stream, which
 		// holds regardless of which pch got which stream.
-		cli := NewStreamClient("src", "task", []string{testPch, testPch2}, message.WALNameKafka, newFakeGrpc(fsA, fsB))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch, testPch2}, message.WALNameKafka, newFakeGrpc(fsA, fsB))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -434,7 +451,7 @@ func TestStreamClient_RoutesByPch(t *testing.T) {
 func TestStreamClient_UnknownPchRejected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -457,7 +474,7 @@ func TestStreamClient_ImmediateEOFBacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := useObservedLogger(t)
 		g := &eofGrpc{}
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, g)
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, g)
 		defer cli.Close()
 
 		imm := buildImportMsg(t, 77, testDataVch)
@@ -489,7 +506,7 @@ func TestStreamClient_ConfirmedDisconnectReconnectsImmediately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		first := newFakeReplicateStream()
 		second := newFakeReplicateStream()
-		cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
+		cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
 		defer cli.Close()
 
 		synctest.Wait()
@@ -522,7 +539,7 @@ func TestStreamClient_LifetimeWithoutConfirmCountsAsEstablished(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			first := newFakeReplicateStream()
 			second := newFakeReplicateStream()
-			cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
+			cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
 			defer cli.Close()
 
 			synctest.Wait()
@@ -546,7 +563,7 @@ func TestStreamClient_LifetimeWithoutConfirmCountsAsEstablished(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			first := newFakeReplicateStream()
 			second := newFakeReplicateStream()
-			cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
+			cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(first, second))
 			defer cli.Close()
 
 			synctest.Wait()
@@ -578,7 +595,7 @@ func TestStreamClient_WaitConfirmNoProgress(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			logs := useObservedLogger(t)
 			fs := newFakeReplicateStream()
-			cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+			cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 			defer cli.Close()
 
 			synctest.Wait()
@@ -612,7 +629,7 @@ func TestStreamClient_WaitConfirmNoProgress(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			logs := useObservedLogger(t)
 			fs := newFakeReplicateStream()
-			cli := NewStreamClient("src", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
+			cli := NewStreamClient("src", "dst", "task", []string{testPch}, message.WALNameKafka, newFakeGrpc(fs))
 
 			synctest.Wait()
 			require.NoError(t, cli.Forward(context.Background(), "", buildImportMsg(t, 42, testDataVch)))
@@ -635,7 +652,7 @@ func TestResumeStreamAfterPartialBroadcast(t *testing.T) {
 		channels := []string{testPch, testPch2}
 		streamCheckpoint := NewStreamCheckpoint(map[string]uint64{testPch: 80, testPch2: 90})
 		first, second := newFakeReplicateStream(), newFakeReplicateStream()
-		stream := NewResumedStreamClient("source", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), streamCheckpoint)
+		stream := NewResumedStreamClient("source", "target", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), streamCheckpoint)
 		build := func(uint64) []message.MutableMessage { return buildBroadcastDDL(testDataVch, testDataVch2) }
 		require.NoError(t, stream.Send(ctx, "create", build))
 		synctest.Wait()
@@ -659,7 +676,7 @@ func TestResumeStreamAfterPartialBroadcast(t *testing.T) {
 		assert.Error(t, streamCheckpoint.ValidatePosition(testPch2, 99))
 
 		first, second = newFakeReplicateStream(), newFakeReplicateStream()
-		stream = NewResumedStreamClient("source", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), streamCheckpoint)
+		stream = NewResumedStreamClient("source", "target", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), streamCheckpoint)
 		defer stream.Close()
 		require.NoError(t, stream.Send(ctx, "create", func(uint64) []message.MutableMessage {
 			assert.Fail(t, "registered broadcast was rebuilt")
@@ -672,6 +689,10 @@ func TestResumeStreamAfterPartialBroadcast(t *testing.T) {
 		}
 		require.Len(t, first.sentMsgs(), 1)
 		require.Len(t, second.sentMsgs(), 2)
+		assert.Equal(t, "target", first.targetClusterID)
+		assert.Equal(t, "target", second.targetClusterID)
+		assert.Equal(t, []string{"source"}, first.sentSourceClusterIDs())
+		assert.Equal(t, []string{"source", "source"}, second.sentSourceClusterIDs())
 		assert.True(t, proto.Equal(original, second.sentMsgs()[0]))
 		for _, ch := range []*fakeReplicateStream{first, second} {
 			sent := ch.sentMsgs()
@@ -713,7 +734,7 @@ func TestResumeStreamAfterRegistrationBeforeEnqueue(t *testing.T) {
 		require.Len(t, pending[testPch2], 1)
 
 		first, second := newFakeReplicateStream(), newFakeReplicateStream()
-		stream = NewResumedStreamClient("source", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), checkpoint)
+		stream = NewResumedStreamClient("source", "target", "job", channels, message.WALNameKafka, newFakeGrpc(first, second), checkpoint)
 		defer stream.Close()
 		require.NoError(t, stream.Send(t.Context(), "import/42", func(uint64) []message.MutableMessage {
 			assert.Fail(t, "registered import must be replayed without rebuilding")

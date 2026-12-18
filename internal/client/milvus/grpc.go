@@ -182,7 +182,7 @@ type Grpc interface {
 	BackupRBAC(ctx context.Context) (*milvuspb.BackupRBACMetaResponse, error)
 	RestoreRBAC(ctx context.Context, rbacMeta *milvuspb.RBACMeta) error
 	ReplicateMessage(ctx context.Context, channelName string) (string, error)
-	CreateReplicateStream(ctx context.Context, sourceClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)
+	CreateReplicateStream(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)
 	CreateSnapshot(ctx context.Context, db, collName, snapshotName string, compactionProtection time.Duration) error
 	DropSnapshot(ctx context.Context, db, collName, snapshotName string) error
 	DescribeSnapshot(ctx context.Context, db, collName, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error)
@@ -1286,9 +1286,9 @@ func (g *GrpcClient) ReplicateMessage(ctx context.Context, channelName string) (
 	return resp.GetPosition(), nil
 }
 
-func (g *GrpcClient) CreateReplicateStream(ctx context.Context, sourceClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
+func (g *GrpcClient) CreateReplicateStream(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
 	md := g.newAuthMD(ctx)
-	md.Set(_clusterIDHeader, sourceClusterID)
+	md.Set(_clusterIDHeader, targetClusterID)
 
 	stream, err := g.srv.CreateReplicateStream(metadata.NewOutgoingContext(ctx, md))
 	if err != nil {
