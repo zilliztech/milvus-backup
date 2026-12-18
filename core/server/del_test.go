@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,29 +15,26 @@ import (
 	"github.com/zilliztech/milvus-backup/core/apiv1"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// stubDeleteJob stands in for app.DeleteJob: Run does nothing and Wait
-// serves the canned status, because the handler answers from what Wait
-// returns, not from Run.
-type stubDeleteJob struct {
-	status jobstate.DeleteStatus
-}
-
-func (s *stubDeleteJob) Run(context.Context) {}
-
-func (s *stubDeleteJob) Wait(context.Context) (jobstate.DeleteStatus, error) {
-	return s.status, nil
-}
-
-// withDeleteJob wires the delete seam: newErr simulates a registration
-// failure (unreadable meta, duplicate name), status is what the job settles
-// on and the handler should answer with.
-func withDeleteJob(newErr error, status jobstate.DeleteStatus) Option {
+// withStartDelete wires the delete seam over an isolated in-memory task.Manager:
+// startErr simulates an admission failure (unreadable meta, duplicate name),
+// runErr is what the background task settles on.
+func withStartDelete(startErr, runErr error) Option {
 	return func(c *config) {
-		c.newDeleteJob = func(context.Context, *cfg.Config, app.DeleteBackupRequest) (deleteJob, error) {
-			return &stubDeleteJob{status: status}, newErr
+		c.taskMgr = task.NewManager()
+		c.startDelete = func(_ context.Context, _ *cfg.Config, mgr *task.Manager, req app.DeleteBackupRequest) error {
+			if startErr != nil {
+				return startErr
+			}
+			tree, err := task.NewTree(task.LeafFunc(req.BackupName, func(context.Context) error {
+				return runErr
+			}))
+			if err != nil {
+				return err
+			}
+			return mgr.Submit(req.TaskID, tree, task.WithExclusiveKey("backup:"+req.BackupName))
 		}
 	}
 }
@@ -55,16 +53,21 @@ func delBackup(t *testing.T, s *Server, query string) apiv1.DeleteBackupResponse
 }
 
 func TestHandleDeleteBackup(t *testing.T) {
-	t.Run("AnswersWithTheFailedStatusTheJobSettledOn", func(t *testing.T) {
-		failStatus := jobstate.DeleteStatus{
-			State:        jobstate.DeleteStateFail,
-			ErrorMessage: "connection closed",
-		}
-		s := newTestServer(t, withDeleteJob(nil, failStatus))
+	t.Run("AnswersWithTheFailedStatusTheTaskSettledOn", func(t *testing.T) {
+		s := newTestServer(t, withStartDelete(nil, errors.New("connection closed")))
 
 		resp := delBackup(t, s, "?backup_name=backup1")
 
 		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
 		assert.Contains(t, resp.GetMsg(), "connection closed")
+	})
+
+	t.Run("AnswersFailWhenAdmissionRefuses", func(t *testing.T) {
+		s := newTestServer(t, withStartDelete(errors.New("stat denied"), nil))
+
+		resp := delBackup(t, s, "?backup_name=backup1")
+
+		assert.Equal(t, backuppb.ResponseCode_Fail, resp.GetCode())
+		assert.Contains(t, resp.GetMsg(), "stat denied")
 	})
 }

@@ -7,19 +7,21 @@ import (
 	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // Config for setting params used by server.
 type config struct {
-	port string
+	port    string
+	taskMgr *task.Manager
 
 	// newListBackups builds the usecase a list request runs through. The
 	// default wires the real one; tests replace it with a stub so handler
 	// tests never touch storage.
 	newListBackups func(ctx context.Context, params *cfg.Config) (listBackupsUC, error)
 
-	// newDeleteJob is the delete counterpart of newBackupJob.
-	newDeleteJob deleteJobFactory
+	// startDelete validates and submits a delete task into taskMgr.
+	startDelete startDeleteFunc
 
 	// newGetRestore is the get-restore counterpart of newListBackups. It
 	// takes no config: restore state is process-local, so there is no client
@@ -56,15 +58,14 @@ type config struct {
 
 func newDefaultConfig() *config {
 	return &config{
-		port: ":8080",
+		port:    ":8080",
+		taskMgr: task.DefaultManager(),
 		// Go function types do not convert covariantly, so the concrete
 		// *app.ListBackups needs this thin wrapper to become the interface.
 		newListBackups: func(ctx context.Context, params *cfg.Config) (listBackupsUC, error) {
 			return app.NewListBackups(ctx, params)
 		},
-		newDeleteJob: func(ctx context.Context, params *cfg.Config, req app.DeleteBackupRequest) (deleteJob, error) {
-			return app.NewDeleteJob(ctx, params, jobstate.Default(), req)
-		},
+		startDelete: app.StartDelete,
 		newGetRestore: func() (getRestoreUC, error) {
 			return app.NewGetRestore(jobstate.Default()), nil
 		},

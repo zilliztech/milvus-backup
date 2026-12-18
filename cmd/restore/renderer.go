@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/samber/lo"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
 
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
@@ -28,8 +28,9 @@ import (
 // maxCollBars bounds how many collection bars are on screen at once; the
 // caller passes the configured collection concurrency, which is what bounds
 // the number of collections actually in flight.
-func renderRestore(ctx context.Context, p *mpb.Progress, store *jobstate.Store, taskID string, interval time.Duration, maxCollBars int) (jobstate.RestoreStatus, error) {
+func renderRestore(ctx context.Context, sess *ui.Session, store *jobstate.Store, taskID string, interval time.Duration, maxCollBars int) (jobstate.RestoreStatus, error) {
 	var latest atomic.Value // jobstate.RestoreStatus, read by the decorators
+	p := sess.Progress()
 
 	var total *mpb.Bar
 	collBars := make(map[collref.Name]*mpb.Bar)
@@ -59,11 +60,16 @@ func renderRestore(ctx context.Context, p *mpb.Progress, store *jobstate.Store, 
 		if total == nil {
 			total = newRestoreTotalBar(p, &latest)
 		}
-		reconcileRestoreCollBars(p, &latest, collBars, status, maxCollBars)
+		removed := reconcileRestoreCollBars(p, &latest, collBars, status, maxCollBars)
 		reconcileRestoreTotalBar(total, status)
 		if status.Terminal() {
 			settleRestoreBars(total, collBars, status)
 			return status, nil
+		}
+
+		sess.Refresh()
+		if removed {
+			sess.Refresh()
 		}
 
 		select {
@@ -148,7 +154,8 @@ func newRestoreTotalBar(p *mpb.Progress, latest *atomic.Value) *mpb.Bar {
 		return latest.Load().(jobstate.RestoreStatus)
 	}
 
-	return lo.Must(p.Add(0,
+	return p.AddBar(0,
+		mpb.BarWidth(ui.DefaultBarWidth),
 		restoreTotalFiller(snapshot),
 		mpb.PrependDecorators(
 			decor.Any(func(decor.Statistics) string { return restoreStage(snapshot()) }),
@@ -157,21 +164,21 @@ func newRestoreTotalBar(p *mpb.Progress, latest *atomic.Value) *mpb.Bar {
 			decor.Any(func(decor.Statistics) string { return restoreTotalCounters(snapshot()) }, decor.WC{C: decor.DextraSpace}),
 		),
 		mpb.BarRemoveOnComplete(),
-	))
+	)
 }
 
 // restoreTotalFiller draws no bar graphic before the plan registers its
 // collections: there is no denominator during the prepare phase, so the stage
 // label is plain text until collections register, git-gc style.
-func restoreTotalFiller(latest func() jobstate.RestoreStatus) mpb.BarFiller {
-	bar := mpb.BarStyle().Build()
+func restoreTotalFiller(latest func() jobstate.RestoreStatus) mpb.BarOption {
+	return mpb.BarFillerMiddleware(func(base mpb.BarFiller) mpb.BarFiller {
+		return mpb.BarFillerFunc(func(w io.Writer, stat decor.Statistics) error {
+			if len(latest().Colls) == 0 {
+				return nil
+			}
 
-	return mpb.BarFillerFunc(func(w io.Writer, stat decor.Statistics) error {
-		if len(latest().Colls) == 0 {
-			return nil
-		}
-
-		return bar.Fill(w, stat)
+			return base.Fill(w, stat)
+		})
 	})
 }
 
@@ -193,7 +200,7 @@ func reconcileRestoreTotalBar(bar *mpb.Bar, status jobstate.RestoreStatus) {
 // bars exist exactly for the active collections, capped at maxBars, in sorted
 // name order so the shown set is stable across ticks. A bar whose collection
 // went dormant completes away; a failed one aborts.
-func reconcileRestoreCollBars(p *mpb.Progress, latest *atomic.Value, bars map[collref.Name]*mpb.Bar, status jobstate.RestoreStatus, maxBars int) {
+func reconcileRestoreCollBars(p *mpb.Progress, latest *atomic.Value, bars map[collref.Name]*mpb.Bar, status jobstate.RestoreStatus, maxBars int) (removed bool) {
 	active := make([]collref.Name, 0, len(status.Colls))
 	for name, coll := range status.Colls {
 		if restoreCollActive(restoreCollStageOf(coll)) {
@@ -226,9 +233,11 @@ func reconcileRestoreCollBars(p *mpb.Progress, latest *atomic.Value, bars map[co
 		case !ok:
 			bar.Abort(true)
 			delete(bars, name)
+			removed = true
 		case restoreCollStageOf(coll) == collStageFailed:
 			bar.Abort(true)
 			delete(bars, name)
+			removed = true
 		default:
 			if _, isShown := shown[name]; isShown {
 				continue
@@ -237,8 +246,10 @@ func reconcileRestoreCollBars(p *mpb.Progress, latest *atomic.Value, bars map[co
 			// BarRemoveOnComplete take it off the screen.
 			bar.SetTotal(-1, true)
 			delete(bars, name)
+			removed = true
 		}
 	}
+	return removed
 }
 
 // settleRestoreBars lands every bar on the outcome: success completes the
@@ -268,7 +279,8 @@ func newRestoreCollBar(p *mpb.Progress, name collref.Name, latest *atomic.Value)
 		return latest.Load().(jobstate.RestoreStatus)
 	}
 
-	return lo.Must(p.Add(0,
+	return p.AddBar(0,
+		mpb.BarWidth(ui.DefaultBarWidth),
 		restoreCollFiller(name, snapshot),
 		mpb.PrependDecorators(
 			decor.Name(fitName(name.String(), 20)),
@@ -282,21 +294,21 @@ func newRestoreCollBar(p *mpb.Progress, name collref.Name, latest *atomic.Value)
 			}, decor.WC{C: decor.DextraSpace}),
 		),
 		mpb.BarRemoveOnComplete(),
-	))
+	)
 }
 
 // restoreCollFiller draws no bar graphic until the collection's data phase
 // opens: before that there is no denominator, same rule as the aggregate bar.
-func restoreCollFiller(name collref.Name, latest func() jobstate.RestoreStatus) mpb.BarFiller {
-	bar := mpb.BarStyle().Build()
+func restoreCollFiller(name collref.Name, latest func() jobstate.RestoreStatus) mpb.BarOption {
+	return mpb.BarFillerMiddleware(func(base mpb.BarFiller) mpb.BarFiller {
+		return mpb.BarFillerFunc(func(w io.Writer, stat decor.Statistics) error {
+			coll := restoreCollOf(latest(), name)
+			if restoreCollStageOf(coll) != collStageData || coll.TotalSize <= 0 {
+				return nil
+			}
 
-	return mpb.BarFillerFunc(func(w io.Writer, stat decor.Statistics) error {
-		coll := restoreCollOf(latest(), name)
-		if restoreCollStageOf(coll) != collStageData || coll.TotalSize <= 0 {
-			return nil
-		}
-
-		return bar.Fill(w, stat)
+			return base.Fill(w, stat)
+		})
 	})
 }
 

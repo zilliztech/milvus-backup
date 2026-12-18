@@ -3,6 +3,7 @@ package root
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"strings"
 
@@ -12,12 +13,12 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg/loader"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
-	"github.com/zilliztech/milvus-backup/internal/progressbar"
 )
 
 type Options struct {
 	Config        string
 	YamlOverrides []string
+	ConsoleWriter io.Writer
 }
 
 // InitGlobalVars loads the configuration, whichever schema version the file is
@@ -33,7 +34,7 @@ func (o *Options) InitGlobalVars() *cfg.Config {
 		panic(err)
 	}
 
-	log.InitLogger(logConfig(&params.Log))
+	log.InitLogger(logConfig(&params.Log, o.ConsoleWriter))
 	jobstate.Default().InitializePersistence(context.Background(), params.Restore.Persistence)
 
 	return params
@@ -41,11 +42,11 @@ func (o *Options) InitGlobalVars() *cfg.Config {
 
 // logConfig maps the log section onto the logger's own configuration, so the
 // log package does not have to know about a configuration schema.
-func logConfig(c *cfg.LogConfig) *log.Config {
+func logConfig(c *cfg.LogConfig, consoleWriter io.Writer) *log.Config {
 	return &log.Config{
 		Level:         c.Level.Val,
 		Console:       c.Console.Val,
-		ConsoleWriter: progressbar.Stdout,
+		ConsoleWriter: consoleWriter,
 		File: log.FileLogConfig{
 			Filename:   c.File.Path.Val,
 			MaxSize:    c.File.MaxSizeMiB.Val,

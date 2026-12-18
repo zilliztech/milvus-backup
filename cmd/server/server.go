@@ -69,7 +69,11 @@ func NewCmd(opt *root.Options) *cobra.Command {
 		Short: "start the milvus-backup REST API server",
 
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params := opt.InitGlobalVars()
+			// The HTTP server runs headless and logs directly to os.Stdout for
+			// container log collectors, bypassing the CLI progress proxy.
+			srvOpt := *opt
+			srvOpt.ConsoleWriter = nil
+			params := srvOpt.InitGlobalVars()
 
 			if err := o.complete(); err != nil {
 				return err

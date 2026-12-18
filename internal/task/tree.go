@@ -1,4 +1,4 @@
-package tasktree
+package task
 
 import (
 	"context"
@@ -16,11 +16,11 @@ type Tree struct {
 	root Node
 }
 
-// New validates the topology rooted at root via pre-order DFS and returns an
-// executable Tree without panicking on invalid input.
-func New(root Node) (*Tree, error) {
+// NewTree validates the topology rooted at root via pre-order DFS and returns
+// an executable Tree without panicking on invalid input.
+func NewTree(root Node) (*Tree, error) {
 	if isNilNode(root) {
-		return nil, errors.New("tasktree: nil root node")
+		return nil, errors.New("task: nil root node")
 	}
 	name := root.nodeName()
 	if err := validateName(name, ""); err != nil {
@@ -61,7 +61,7 @@ func (t *Tree) Run(ctx context.Context) error {
 
 func validateNode(node Node, path string, visited map[Node]string) error {
 	if prevPath, dup := visited[node]; dup {
-		return fmt.Errorf("tasktree: node %q already attached at %q", path, prevPath)
+		return fmt.Errorf("task: node %q already attached at %q", path, prevPath)
 	}
 	visited[node] = path
 
@@ -71,12 +71,12 @@ func validateNode(node Node, path string, visited map[Node]string) error {
 	case *ParallelNode:
 		return validateChildren(path, n.children, visited)
 	case *LeafNode:
-		if isNilTask(n.task) {
-			return fmt.Errorf("tasktree: nil task at %q", path)
+		if isNilExecutor(n.exec) {
+			return fmt.Errorf("task: nil task at %q", path)
 		}
 		if n.metered != nil {
 			if unit := n.metered.Meter().Unit; !unit.valid() {
-				return fmt.Errorf("tasktree: invalid meter unit %d at %q", unit, path)
+				return fmt.Errorf("task: invalid meter unit %d at %q", unit, path)
 			}
 		}
 	}
@@ -87,14 +87,14 @@ func validateChildren(parentPath string, children []Node, visited map[Node]strin
 	seen := make(map[string]struct{}, len(children))
 	for i, child := range children {
 		if isNilNode(child) {
-			return fmt.Errorf("tasktree: nil child at index %d under %q", i, parentPath)
+			return fmt.Errorf("task: nil child at index %d under %q", i, parentPath)
 		}
 		cname := child.nodeName()
 		if err := validateName(cname, parentPath); err != nil {
 			return err
 		}
 		if _, dup := seen[cname]; dup {
-			return fmt.Errorf("tasktree: duplicate child name %q under %q", cname, parentPath)
+			return fmt.Errorf("task: duplicate child name %q under %q", cname, parentPath)
 		}
 		seen[cname] = struct{}{}
 
@@ -108,12 +108,12 @@ func validateChildren(parentPath string, children []Node, visited map[Node]strin
 func validateName(name, parentPath string) error {
 	if name == "" {
 		if parentPath == "" {
-			return errors.New("tasktree: empty root node name")
+			return errors.New("task: empty root node name")
 		}
-		return fmt.Errorf("tasktree: empty child node name under %q", parentPath)
+		return fmt.Errorf("task: empty child node name under %q", parentPath)
 	}
 	if strings.ContainsRune(name, '/') {
-		return fmt.Errorf("tasktree: node name %q must not contain '/'", name)
+		return fmt.Errorf("task: node name %q must not contain '/'", name)
 	}
 	return nil
 }
@@ -122,11 +122,11 @@ func isNilNode(node Node) bool {
 	return node == nil || reflect.ValueOf(node).IsNil()
 }
 
-func isNilTask(task LeafTask) bool {
-	if task == nil {
+func isNilExecutor(exec Executor) bool {
+	if exec == nil {
 		return true
 	}
-	rv := reflect.ValueOf(task)
+	rv := reflect.ValueOf(exec)
 	switch rv.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return rv.IsNil()
@@ -186,7 +186,7 @@ func runNode(ctx context.Context, node Node) bool {
 			startTime: start,
 		})
 
-		err := n.task.Execute(ctx)
+		err := n.exec.Execute(ctx)
 		end := time.Now()
 		if err == nil {
 			n.record.Store(&leafRecord{
