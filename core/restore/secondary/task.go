@@ -182,7 +182,7 @@ func (t *Task) run(ctx context.Context) error {
 	if err := t.validatePreparedProgress(); err != nil {
 		return err
 	}
-	t.streamCli = milvus.NewResumedStreamClient(t.args.SourceClusterID, t.args.TaskID, t.args.Backup.GetPhysicalChannelNames(), t.plan.SourceWAL, t.grpc, t.progress.StreamCheckpoint)
+	t.streamCli = milvus.NewResumedStreamClient(t.args.SourceClusterID, t.args.TargetClusterID, t.args.TaskID, t.args.Backup.GetPhysicalChannelNames(), t.plan.SourceWAL, t.grpc, t.progress.StreamCheckpoint)
 	if err := t.runDBTasks(ctx); err != nil {
 		return fmt.Errorf("secondary: run database tasks: %w", err)
 	}
