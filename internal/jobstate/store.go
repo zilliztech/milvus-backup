@@ -16,8 +16,6 @@ func NewStore() *Store {
 		migrateTask:        make(map[string]*migrateTask),
 		backupTask:         make(map[string]*backupTask),
 		backupNameBackupID: make(map[string]string),
-		deleteTask:         make(map[string]*deleteTask),
-		deleteNameDeleteID: make(map[string]string),
 	}
 }
 
@@ -36,11 +34,6 @@ type Store struct {
 	backupTask map[string]*backupTask
 	// backupName -> backupID
 	backupNameBackupID map[string]string
-
-	// deleteID -> deleteTask
-	deleteTask map[string]*deleteTask
-	// backupName -> deleteID
-	deleteNameDeleteID map[string]string
 }
 
 // AddRestoreTask registers a new task in memory without accessing persistence.

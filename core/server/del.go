@@ -11,24 +11,12 @@ import (
 	"github.com/zilliztech/milvus-backup/core/apiv1"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// deleteJob is the slice of app.DeleteJob the handler needs. The consumer
-// defines it: app returns concrete types, and this narrow interface is what
-// handler tests stub out.
-type deleteJob interface {
-	// Run releases the job into the background.
-	Run(ctx context.Context)
-	// Wait answers with the outcome the job records when it settles; it is
-	// what the handler blocks on, since v1 exposes no async form.
-	Wait(ctx context.Context) (jobstate.DeleteStatus, error)
-}
-
-// deleteJobFactory builds and registers the job for one delete request: a
-// delete job is per-request, so building it and registering it are one step.
-type deleteJobFactory func(ctx context.Context, params *cfg.Config, req app.DeleteBackupRequest) (deleteJob, error)
+// startDeleteFunc validates and submits one delete task into mgr.
+type startDeleteFunc func(ctx context.Context, params *cfg.Config, mgr *task.Manager, req app.DeleteBackupRequest) error
 
 // DeleteBackup Delete backup interface
 // @Summary Delete backup interface
@@ -53,12 +41,12 @@ func (s *Server) handleDeleteBackup(c *echo.Context) error {
 		return writeResponse(c, resp)
 	}
 
-	job, err := s.config.newDeleteJob(c.Request().Context(), s.params,
-		app.DeleteBackupRequest{TaskID: requestID, BackupName: backupName})
-	if err != nil {
-		// Admission refused the request before any job existed, so this log
-		// is the failure's only settlement — a registered job that fails
-		// later logs at its own settlement instead.
+	reqCtx := c.Request().Context()
+	if err := s.config.startDelete(reqCtx, s.params, s.config.taskMgr,
+		app.DeleteBackupRequest{TaskID: requestID, BackupName: backupName}); err != nil {
+		// Admission refused the request before any task ran, so this log is
+		// the failure's only settlement — a started task that fails later logs
+		// at its own settlement instead.
 		log.Error("delete backup fail",
 			zap.String("request_id", requestID),
 			zap.String("backup_name", backupName),
@@ -68,20 +56,18 @@ func (s *Server) handleDeleteBackup(c *echo.Context) error {
 		return writeResponse(c, resp)
 	}
 
-	// v1 exposes no async form: the job runs detached from the request — a
-	// client disconnect must not kill a half-done delete — and the handler
-	// answers with the outcome it settles on.
-	job.Run(context.Background())
-
-	status, err := job.Wait(c.Request().Context())
+	// v1 exposes no async form: the task runs detached in taskMgr — a client
+	// disconnect must not kill a half-done delete — and the handler waits on
+	// the request context for its settled outcome.
+	snap, err := s.config.taskMgr.Wait(reqCtx, requestID)
 	if err != nil {
-		// The request context died while waiting; the delete itself keeps
-		// running to completion in the background.
 		return err
 	}
-	if status.State == jobstate.DeleteStateFail {
+	if snap.State != task.StateSucceeded {
 		resp.Code = backuppb.ResponseCode_Fail
-		resp.Msg = status.ErrorMessage
+		if snap.Error != nil {
+			resp.Msg = snap.Error.Error()
+		}
 		return writeResponse(c, resp)
 	}
 

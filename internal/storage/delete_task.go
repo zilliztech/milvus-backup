@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
-	"github.com/zilliztech/milvus-backup/internal/tasktree"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // DeletePrefixOpt configures a prefix deletion task and plan.
@@ -27,13 +27,13 @@ type DeletePrefixOpt struct {
 }
 
 var (
-	_ tasktree.LeafTask = (*DeletePrefixTask)(nil)
-	_ tasktree.Metered  = (*DeletePrefixTask)(nil)
-	_ tasktree.LeafTask = (*cleanEmptyDirsTask)(nil)
+	_ task.Executor = (*DeletePrefixTask)(nil)
+	_ task.Metered  = (*DeletePrefixTask)(nil)
+	_ task.Executor = (*cleanEmptyDirsTask)(nil)
 )
 
 // DeletePrefixTask discovers and deletes all objects under a storage prefix
-// while exposing live object counts through tasktree.Metered.
+// while exposing live object counts through task.Metered.
 type DeletePrefixTask struct {
 	cli    Client
 	prefix string
@@ -60,19 +60,19 @@ func NewDeletePrefixTask(opt DeletePrefixOpt) *DeletePrefixTask {
 	}
 }
 
-// DeletePrefixPlan returns a tasktree Node rooted at name that removes every
+// DeletePrefixPlan returns a task Node rooted at name that removes every
 // object under opt.Prefix. Flat object stores produce a single Metered leaf;
 // LocalClient chains a fast empty-directory cleanup leaf behind the object
 // deletion barrier.
-func DeletePrefixPlan(name string, opt DeletePrefixOpt) tasktree.Node {
+func DeletePrefixPlan(name string, opt DeletePrefixOpt) task.Node {
 	delTask := NewDeletePrefixTask(opt)
 	if lc, ok := opt.Cli.(*LocalClient); ok && lc != nil {
-		return tasktree.Serial(name,
-			tasktree.Leaf("delete-objects", delTask),
-			tasktree.Leaf("clean-empty-dirs", newCleanEmptyDirsTask(lc, opt.Prefix)),
+		return task.Serial(name,
+			task.Leaf("delete-objects", delTask),
+			task.Leaf("clean-empty-dirs", newCleanEmptyDirsTask(lc, opt.Prefix)),
 		)
 	}
-	return tasktree.Leaf(name, delTask)
+	return task.Leaf(name, delTask)
 }
 
 type cleanEmptyDirsTask struct {
@@ -100,13 +100,21 @@ func (t *cleanEmptyDirsTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-// Meter reports live object discovery and deletion counts.
-func (t *DeletePrefixTask) Meter() tasktree.Meter {
-	return tasktree.Meter{
-		Unit:       tasktree.UnitObjects,
-		Done:       t.deleted.Load(),
-		Total:      t.discovered.Load(),
-		TotalExact: t.listingDone.Load(),
+// Meter reports live object discovery, deletion counts, and current sub-stage.
+func (t *DeletePrefixTask) Meter() task.Meter {
+	done := t.deleted.Load()
+	exact := t.listingDone.Load()
+	total := max(t.discovered.Load(), done)
+	phase := "listing objects"
+	if exact {
+		phase = "deleting objects"
+	}
+	return task.Meter{
+		Unit:       task.UnitObjects,
+		Done:       done,
+		Total:      total,
+		TotalExact: exact,
+		Phase:      phase,
 	}
 }
 

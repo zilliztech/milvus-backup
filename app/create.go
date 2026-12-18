@@ -23,8 +23,8 @@ var ErrStorageNotReady = errors.New("storage not ready")
 
 const createStoragePreflightTimeout = 10 * time.Second
 
-// BackupJob is one registered create-backup run — the create counterpart of
-// DeleteJob. A job is what a create call makes: the backup artifact is what a
+// BackupJob is one registered create-backup run. A job is what a create call
+// makes: the backup artifact is what a
 // successful job leaves behind in storage, a different resource with its own
 // usecase (GetBackup) — the split the v2 API draws between jobs/backup/create,
 // which returns the job, and backups/describe, which reads the artifact.

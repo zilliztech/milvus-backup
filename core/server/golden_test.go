@@ -204,14 +204,13 @@ func TestGoldenV1(t *testing.T) {
 	})
 
 	t.Run("DeleteSuccess", func(t *testing.T) {
-		status := jobstate.DeleteStatus{ID: "rid-1", Name: "backup1", State: jobstate.DeleteStateSuccess}
-		s := newTestServer(t, withDeleteJob(nil, status))
+		s := newTestServer(t, withStartDelete(nil, nil))
 		body := call(t, s, http.MethodDelete, "/api/v1/delete?backup_name=backup1", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("DeleteParamError", func(t *testing.T) {
-		s := newTestServer(t, withDeleteJob(errors.New("must not be built"), jobstate.DeleteStatus{}))
+		s := newTestServer(t, withStartDelete(errors.New("must not be started"), nil))
 		body := call(t, s, http.MethodDelete, "/api/v1/delete", "", "rid-1")
 		assertGolden(t, t.Name(), body)
 	})

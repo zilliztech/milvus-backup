@@ -15,17 +15,20 @@ import (
 	"github.com/zilliztech/milvus-backup/cmd/root"
 	"github.com/zilliztech/milvus-backup/cmd/server"
 	"github.com/zilliztech/milvus-backup/internal/cli/del"
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 )
 
 func Execute() {
-	var opt root.Options
+	opt := root.Options{
+		ConsoleWriter: ui.Console,
+	}
 
 	cmd := root.NewCmd(&opt)
 
 	cmd.AddCommand(check.NewCmd(&opt))
 	cmd.AddCommand(config.NewCmd(&opt))
 	cmd.AddCommand(create.NewCmd(&opt))
-	cmd.AddCommand(del.NewCmd(&opt))
+	cmd.AddCommand(del.NewCmd(opt.InitGlobalVars))
 	cmd.AddCommand(get.NewCmd(&opt))
 	cmd.AddCommand(l0compact.NewCmd(&opt))
 	cmd.AddCommand(list.NewCmd(&opt))

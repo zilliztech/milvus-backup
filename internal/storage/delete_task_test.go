@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/zilliztech/milvus-backup/internal/tasktree"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 type mockBatchClient struct {
@@ -56,16 +56,29 @@ func (m *mockBatchClient) recordedBatches() [][]string {
 func TestDeletePrefixTaskValidation(t *testing.T) {
 	var typedNilLocal *LocalClient
 
-	nilCliTree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Prefix: "a/b/"}))
+	nilCliTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Prefix: "a/b/"}))
 	require.NoError(t, err)
 	assert.ErrorContains(t, nilCliTree.Run(context.Background()), "nil client")
 
-	typedNilTree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: typedNilLocal, Prefix: "a/b/"}))
+	typedNilTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: typedNilLocal, Prefix: "a/b/"}))
 	require.NoError(t, err)
 	assert.Empty(t, typedNilTree.Snapshot().Children)
 
+	dt := NewDeletePrefixTask(DeletePrefixOpt{Prefix: "a/b/"})
+	dt.deleted.Store(10)
+	dt.discovered.Store(4)
+	assert.Equal(t, task.Meter{
+		Unit:       task.UnitObjects,
+		Done:       10,
+		Total:      10,
+		TotalExact: false,
+		Phase:      "listing objects",
+	}, dt.Meter())
+	dt.listingDone.Store(true)
+	assert.Equal(t, "deleting objects", dt.Meter().Phase)
+
 	cli := NewMockClient(t)
-	emptyPrefixTree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli}))
+	emptyPrefixTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli}))
 	require.NoError(t, err)
 	assert.ErrorContains(t, emptyPrefixTree.Run(context.Background()), "prefix is empty")
 }
@@ -102,7 +115,7 @@ func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
 			})
 	}
 
-	tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{
+	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{
 		Cli:    cli,
 		Prefix: "a/b/",
 		Sem:    semaphore.NewWeighted(2),
@@ -116,10 +129,10 @@ func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
 	assert.LessOrEqual(t, peak.Load(), int64(2))
 
 	snap := tree.Snapshot()
-	assert.Equal(t, tasktree.StateSucceeded, snap.State)
+	assert.Equal(t, task.StateSucceeded, snap.State)
 	require.NotNil(t, snap.Meter)
-	assert.Equal(t, tasktree.Meter{
-		Unit:       tasktree.UnitObjects,
+	assert.Equal(t, task.Meter{
+		Unit:       task.UnitObjects,
 		Done:       4,
 		Total:      4,
 		TotalExact: true,
@@ -140,7 +153,7 @@ func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
 			Return(NewMockObjectIterator(objs)).
 			Times(2)
 
-		tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		require.NoError(t, tree.Run(context.Background()))
 
@@ -165,7 +178,7 @@ func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
 			cli.EXPECT().DeleteObject(mock.Anything, obj.Key).Return(nil).Once()
 		}
 
-		tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		require.NoError(t, tree.Run(context.Background()))
 
@@ -185,7 +198,7 @@ func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
 			Return(NewMockObjectIterator(objs)).
 			Times(2)
 
-		tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		assert.ErrorIs(t, tree.Run(context.Background()), boom)
 	})
@@ -207,7 +220,7 @@ func TestDeletePrefixPlanLocalStorageAppendsCleanNode(t *testing.T) {
 		require.NoError(t, os.WriteFile(key, []byte("payload"), 0o644))
 	}
 
-	tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{
+	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{
 		Cli:    cli,
 		Prefix: targetDir + string(os.PathSeparator),
 	}))
@@ -224,7 +237,7 @@ func TestDeletePrefixPlanLocalStorageAppendsCleanNode(t *testing.T) {
 	assert.DirExists(t, siblingDir)
 
 	after := tree.Snapshot()
-	assert.Equal(t, tasktree.StateSucceeded, after.State)
+	assert.Equal(t, task.StateSucceeded, after.State)
 	require.NotNil(t, after.Meter)
 	assert.EqualValues(t, 2, after.Meter.Done)
 	assert.EqualValues(t, 2, after.Meter.Total)
@@ -258,7 +271,7 @@ func TestDeletePrefixTaskStopsInFlightDeletesOnListingError(t *testing.T) {
 		Return(seq).
 		Times(2)
 
-	tree, err := tasktree.New(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
+	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 	require.NoError(t, err)
 	assert.ErrorContains(t, tree.Run(context.Background()), "connection reset")
 

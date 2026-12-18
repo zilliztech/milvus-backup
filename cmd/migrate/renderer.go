@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/samber/lo"
 	"github.com/vbauerster/mpb/v8"
 	"github.com/vbauerster/mpb/v8/decor"
 
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
 
@@ -20,8 +20,9 @@ import (
 // an absolute value from one snapshot, so a dropped or doubled tick cannot
 // skew it. A job that settles before the copy starts gets no bar at all, and
 // renderMigrate answers immediately.
-func renderMigrate(ctx context.Context, p *mpb.Progress, store *jobstate.Store, taskID string, interval time.Duration) (jobstate.MigrateStatus, error) {
+func renderMigrate(ctx context.Context, sess *ui.Session, store *jobstate.Store, taskID string, interval time.Duration) (jobstate.MigrateStatus, error) {
 	var latest atomic.Value // jobstate.MigrateStatus, read by the decorators
+	p := sess.Progress()
 
 	var bar *mpb.Bar
 	ticker := time.NewTicker(interval)
@@ -45,12 +46,12 @@ func renderMigrate(ctx context.Context, p *mpb.Progress, store *jobstate.Store, 
 		}
 		if status.Terminal() {
 			settleMigrateBar(bar, status)
-			bar.Wait()
 			return status, nil
 		}
 
 		if bar != nil {
 			reconcileMigrateBar(bar, status)
+			sess.Refresh()
 		}
 
 		select {
@@ -71,8 +72,9 @@ func newMigrateBar(p *mpb.Progress, latest *atomic.Value) *mpb.Bar {
 		return latest.Load().(jobstate.MigrateStatus)
 	}
 
-	return lo.Must(p.Add(0,
-		mpb.BarStyle().Rbound("|").Build(),
+	return p.New(0,
+		mpb.BarStyle().Rbound("|"),
+		mpb.BarWidth(ui.DefaultBarWidth),
 		mpb.PrependDecorators(
 			decor.Name("Uploading  "),
 		),
@@ -80,7 +82,7 @@ func newMigrateBar(p *mpb.Progress, latest *atomic.Value) *mpb.Bar {
 			decor.Any(func(decor.Statistics) string { return migrateStatsLine(snapshot()) }, decor.WC{C: decor.DextraSpace}),
 		),
 		mpb.BarRemoveOnComplete(),
-	))
+	)
 }
 
 // migrateStatsLine renders the right side of the bar as one decorator:
