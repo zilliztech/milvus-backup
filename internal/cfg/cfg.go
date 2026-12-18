@@ -23,6 +23,9 @@ package cfg
 
 import (
 	"io"
+	"net"
+	"strconv"
+	"strings"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg/param"
 )
@@ -205,8 +208,20 @@ type MilvusGrpcConfig struct {
 // during backup and for import create/describe during restore. When empty it
 // is derived from the gRPC connection, which covers deployments where one
 // proxy serves both protocols.
+//
+// The scheme of the endpoint decides whether TLS is used, so there is no
+// tlsMode here: an https endpoint verifies the server certificate, and setting
+// the client key pair presents a client certificate. Unset TLS fields default
+// to the gRPC ones when the REST endpoint is https and gRPC uses TLS, and
+// setting one explicitly, even to an empty string, overrides that default.
 type MilvusRestConfig struct {
 	Endpoint param.Value[string]
+
+	CACertPath param.Value[string]
+	ServerName param.Value[string]
+
+	MTLSCertPath param.Value[string]
+	MTLSKeyPath  param.Value[string]
 }
 
 // MilvusManagementConfig is the Milvus internal management HTTP endpoint. It
@@ -262,6 +277,12 @@ func newMilvusConfig() MilvusConfig {
 
 		Rest: MilvusRestConfig{
 			Endpoint: param.Value[string]{Default: "", Keys: []string{"milvus.rest.endpoint"}},
+
+			CACertPath: param.Value[string]{Default: "", Keys: []string{"milvus.rest.caCertPath"}},
+			ServerName: param.Value[string]{Default: "", Keys: []string{"milvus.rest.serverName"}},
+
+			MTLSCertPath: param.Value[string]{Default: "", Keys: []string{"milvus.rest.mtlsCertPath"}},
+			MTLSKeyPath:  param.Value[string]{Default: "", Keys: []string{"milvus.rest.mtlsKeyPath"}},
 		},
 
 		Management: MilvusManagementConfig{
@@ -281,13 +302,61 @@ func newMilvusConfig() MilvusConfig {
 	}
 }
 
+// RestEndpoint is the REST endpoint in effect: the configured one, or one
+// derived from the gRPC connection when none is set.
+func (c *MilvusConfig) RestEndpoint() string {
+	if endpoint := c.Rest.Endpoint.Val; endpoint != "" {
+		return endpoint
+	}
+
+	host := net.JoinHostPort(c.Grpc.Address.Val, strconv.Itoa(c.Grpc.Port.Val))
+	if c.Grpc.TLSMode.Val == TLSDisabled {
+		return "http://" + host
+	}
+
+	return "https://" + host
+}
+
+func (c *MilvusConfig) restHasScheme(scheme string) bool {
+	return strings.HasPrefix(strings.ToLower(c.RestEndpoint()), scheme)
+}
+
+// inheritRestTLS makes the gRPC TLS settings the defaults of the REST ones, so
+// a config that only names what differs still describes a complete endpoint.
+// It only applies when REST is https and gRPC uses TLS: a plaintext endpoint
+// has no use for them, and the client key pair is only inherited from mutual
+// TLS, where gRPC itself presents one.
+func (c *MilvusConfig) inheritRestTLS() {
+	if !c.restHasScheme("https://") || (c.Grpc.TLSMode.Val != TLSServer && c.Grpc.TLSMode.Val != TLSMutual) {
+		return
+	}
+
+	c.Rest.CACertPath.Default = c.Grpc.CACertPath.Val
+	c.Rest.ServerName.Default = c.Grpc.ServerName.Val
+	if c.Grpc.TLSMode.Val == TLSMutual {
+		c.Rest.MTLSCertPath.Default = c.Grpc.MTLSCertPath.Val
+		c.Rest.MTLSKeyPath.Default = c.Grpc.MTLSKeyPath.Val
+	}
+}
+
 func (c *MilvusConfig) Resolve(s *param.Source) error {
-	return param.Resolve(s,
+	if err := param.Resolve(s,
 		&c.User, &c.Password,
 		&c.Grpc.Address, &c.Grpc.Port,
 		&c.Grpc.TLSMode, &c.Grpc.CACertPath, &c.Grpc.ServerName,
 		&c.Grpc.MTLSCertPath, &c.Grpc.MTLSKeyPath,
 		&c.Rest.Endpoint,
+	); err != nil {
+		return err
+	}
+
+	// The REST TLS defaults depend on the resolved gRPC and REST endpoint
+	// settings, so they are resolved after both.
+	c.inheritRestTLS()
+
+	return param.Resolve(s,
+		&c.Rest.CACertPath, &c.Rest.ServerName,
+		&c.Rest.MTLSCertPath, &c.Rest.MTLSKeyPath,
 		&c.Management.Endpoint,
 		&c.Replicate.RPCChannelName,
 		&c.Etcd.Endpoints, &c.Etcd.RootPath,
