@@ -59,7 +59,7 @@ func TestGCPNativeUploadReturnsCommitFailure(t *testing.T) {
 	client, err := gcs.NewClient(t.Context(), option.WithEndpoint(server.URL), option.WithoutAuthentication())
 	require.NoError(t, err)
 	defer client.Close()
-	store := GCPNativeClient{client: client, cfg: Config{Bucket: "state"}}
+	store := gcpNativeClient{client: client, cfg: Config{Bucket: "state"}}
 	err = store.UploadObject(t.Context(), UploadObjectInput{Key: "task", Body: strings.NewReader("stain"), Size: 5})
 	require.ErrorContains(t, err, "403")
 }

@@ -16,6 +16,9 @@ packages:
       Manage:
 
   github.com/zilliztech/milvus-backup/internal/storage:
+    config:
+      dir: internal/storage/storagetest
+      pkgname: storagetest
     interfaces:
       Client:
 

@@ -49,6 +49,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/snapshotbundle"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func taskWithBackup(cli milvus.Grpc, colls ...*backuppb.CollectionBackupInfo) *Task {
@@ -562,9 +563,9 @@ func TestCheckFormatSupport(t *testing.T) {
 	t.Run("SnapshotResolvesTheSource", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
-		milvusStorage := storage.NewMockClient(t)
+		milvusStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().Config().Return(minioCfg("milvus-bucket"))
-		backupStorage := storage.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
 		backupStorage.EXPECT().Config().Return(minioCfg("backup-bucket"))
 
 		task := taskWithBackup(cli)
@@ -583,9 +584,9 @@ func TestCheckFormatSupport(t *testing.T) {
 	t.Run("SnapshotCrossServiceSendsSpec", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
-		milvusStorage := storage.NewMockClient(t)
+		milvusStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().Config().Return(minioCfg("milvus-bucket"))
-		backupStorage := storage.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
 		backupStorage.EXPECT().Config().Return(storage.Config{
 			Provider: cfg.ProviderS3, Region: "us-west-2", Bucket: "backup-bucket",
 			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},

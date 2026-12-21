@@ -23,9 +23,9 @@ var _ Client = (*gcpClient)(nil)
 var _ s3Backed = (*gcpClient)(nil)
 
 // gcpClient wraps the minio-backed GCS client to lock its method set to
-// exactly Client: embedding the interface (not *MinioClient) promotes only
+// exactly Client: embedding the interface (not *minioClient) promotes only
 // Client's methods, so DeleteObjects never surfaces and the batchDeleter
-// probe in DeletePrefixTask never selects the multi-object delete path for
+// probe in deletePrefixTask never selects the multi-object delete path for
 // GCS, whose XML API has no such request. minio-go's own GCS detection keys
 // off the endpoint host, which a custom endpoint defeats, so the guarantee
 // has to come from the type.

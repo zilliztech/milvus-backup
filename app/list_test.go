@@ -14,18 +14,19 @@ import (
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 // expectFullMeta teaches the mock client to serve the full meta of one backup:
 // the exist check lists the key, then the read fetches it.
-func expectFullMeta(t *testing.T, cli *storage.MockClient, backupDir string, info *backuppb.BackupInfo) {
+func expectFullMeta(t *testing.T, cli *storagetest.MockClient, backupDir string, info *backuppb.BackupInfo) {
 	t.Helper()
 
 	byts, err := json.Marshal(info)
 	require.NoError(t, err)
 
 	key := backupDir + "/meta/full_meta.json"
-	iter := storage.NewMockObjectIterator([]storage.ObjectAttr{
+	iter := storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: key, Length: int64(len(byts))},
 	})
 	cli.EXPECT().NewObjectIter(mock.Anything, key, false).Return(iter)
@@ -35,9 +36,9 @@ func expectFullMeta(t *testing.T, cli *storage.MockClient, backupDir string, inf
 
 func TestListBackupsExecute(t *testing.T) {
 	t.Run("ListsOneSummaryPerBackup", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
-		backupRootIter := storage.NewMockObjectIterator([]storage.ObjectAttr{
+		backupRootIter := storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 			{Key: "root/backup1"},
 			{Key: "root/backup2"},
 		})
@@ -60,9 +61,9 @@ func TestListBackupsExecute(t *testing.T) {
 	})
 
 	t.Run("SkipsBackupWithUnreadableMeta", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
-		backupRootIter := storage.NewMockObjectIterator([]storage.ObjectAttr{
+		backupRootIter := storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 			{Key: "root/backup1"},
 			{Key: "root/backup2"},
 		})
@@ -88,7 +89,7 @@ func TestListBackupsExecute(t *testing.T) {
 	})
 
 	t.Run("FailsWhenRootListingFails", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
 		cli.EXPECT().
 			NewObjectIter(mock.Anything, "root/", false).

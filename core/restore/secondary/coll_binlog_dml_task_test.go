@@ -27,7 +27,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
-	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 // recordingStream records all messages sent in order. Send runs the caller's
@@ -174,10 +174,10 @@ func newTestCollBackup(vchannels []string, partitions []*backuppb.PartitionBacku
 func newTestBinlogDMLTask(t *testing.T, collBackup *backuppb.CollectionBackupInfo, stream *recordingStream) *collBinlogDMLTask {
 	vchannels := collBackup.GetVirtualChannelNames()
 
-	storageMock := storage.NewMockClient(t)
+	storageMock := storagetest.NewMockClient(t)
 	storageMock.EXPECT().
 		NewObjectIter(mock.Anything, mock.Anything, false).
-		Return(storage.NewMockObjectIterator(nil)).
+		Return(storagetest.NewMockObjectIterator(nil)).
 		Maybe()
 
 	return &collBinlogDMLTask{

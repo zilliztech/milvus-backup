@@ -15,7 +15,7 @@ import (
 
 func TestLocalClient_CRUD(t *testing.T) {
 	dir := t.TempDir()
-	cli := &LocalClient{}
+	cli := &localClient{}
 	ctx := context.Background()
 
 	key := filepath.Join(dir, "src", "test.txt")
@@ -79,7 +79,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 	}
 
 	t.Run("PrefixIsFile", func(t *testing.T) {
-		cli := &LocalClient{}
+		cli := &localClient{}
 		file := filepath.Join(dir, "backup", "meta", "test.txt")
 
 		for _, recursive := range []bool{false, true} {
@@ -93,7 +93,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 	})
 
 	t.Run("Empty", func(t *testing.T) {
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		for _, recursive := range []bool{false, true} {
 			var count int
@@ -108,7 +108,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 	t.Run("StatErrorSurfacesThroughFirstIteration", func(t *testing.T) {
 		// The sequence is lazy: a prefix whose path crosses a regular file
 		// (ENOTDIR) must surface the stat error on the first iteration.
-		cli := &LocalClient{}
+		cli := &localClient{}
 		for _, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup", "meta", "test.txt", "nested"), true) {
 			assert.Error(t, err)
 			return
@@ -117,7 +117,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 	})
 
 	t.Run("Recursive", func(t *testing.T) {
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		var entries []ObjectAttr
 		for entry, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup"), true) {
@@ -131,7 +131,7 @@ func TestLocalClient_NewObjectIter(t *testing.T) {
 	})
 
 	t.Run("NonRecursive", func(t *testing.T) {
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		var entries []ObjectAttr
 		for entry, err := range cli.NewObjectIter(context.Background(), filepath.Join(dir, "backup"), false) {
@@ -150,7 +150,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("RemovesNestedEmptyDirectoriesAndPrefix", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		targetDir := filepath.Join(root, "backup_20261202")
 		siblingDir := filepath.Join(root, "backup_20261203")
@@ -187,7 +187,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("RemovesAlreadyEmptyDirectoryTree", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		targetDir := filepath.Join(root, "backup_empty")
 		require.NoError(t, os.MkdirAll(filepath.Join(targetDir, "meta"), 0o755))
@@ -200,7 +200,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("PrefixIsFileDoesNotRemoveParentDir", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		parent := filepath.Join(root, "nested")
 		file := filepath.Join(parent, "only.txt")
@@ -214,14 +214,14 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("MissingPrefixIsNoOp", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		assert.NoError(t, DeletePrefix(ctx, cli, filepath.Join(root, "absent")))
 	})
 
 	t.Run("PreservesNonEmptyDirectory", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		targetDir := filepath.Join(root, "backup_partial")
 		emptySub := filepath.Join(targetDir, "empty_sub")
@@ -239,7 +239,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("DoesNotTraverseSymlink", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		realDir := filepath.Join(root, "real")
 		require.NoError(t, os.MkdirAll(filepath.Join(realDir, "sub"), 0o755))
@@ -252,7 +252,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("HonorsCanceledContext", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		targetDir := filepath.Join(root, "canceled")
 		require.NoError(t, os.MkdirAll(filepath.Join(targetDir, "sub"), 0o755))
@@ -265,7 +265,7 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 	t.Run("StatErrorSurfacesFromCleanEmptyPrefix", func(t *testing.T) {
 		root := t.TempDir()
-		cli := &LocalClient{}
+		cli := &localClient{}
 
 		file := filepath.Join(root, "file.txt")
 		require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))

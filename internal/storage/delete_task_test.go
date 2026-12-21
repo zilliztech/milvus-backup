@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,15 +13,56 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-type mockBatchClient struct {
-	*MockClient
+type stubDeleteClient struct {
+	Client
+
+	objs     []ObjectAttr
+	iterFn   func(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error]
+	deleteFn func(ctx context.Context, key string) error
+
+	iterCalls   atomic.Int64
+	mu          sync.Mutex
+	deletedKeys []string
+}
+
+func (s *stubDeleteClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+	s.iterCalls.Add(1)
+	if s.iterFn != nil {
+		return s.iterFn(ctx, prefix, recursive)
+	}
+	return func(yield func(ObjectAttr, error) bool) {
+		for _, obj := range s.objs {
+			if !yield(obj, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (s *stubDeleteClient) DeleteObject(ctx context.Context, key string) error {
+	s.mu.Lock()
+	s.deletedKeys = append(s.deletedKeys, key)
+	s.mu.Unlock()
+	if s.deleteFn != nil {
+		return s.deleteFn(ctx, key)
+	}
+	return nil
+}
+
+func (s *stubDeleteClient) recordedDeletedKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.deletedKeys...)
+}
+
+type stubBatchClient struct {
+	*stubDeleteClient
 
 	batchSize       int
 	deleteObjectsFn func(ctx context.Context, keys []string) error
@@ -29,13 +71,16 @@ type mockBatchClient struct {
 	batches [][]string
 }
 
-var _ batchDeleter = (*mockBatchClient)(nil)
+var _ batchDeleter = (*stubBatchClient)(nil)
 
-func newMockBatchClient(t *testing.T, batchSize int) *mockBatchClient {
-	return &mockBatchClient{MockClient: NewMockClient(t), batchSize: batchSize}
+func newStubBatchClient(objs []ObjectAttr, batchSize int) *stubBatchClient {
+	return &stubBatchClient{
+		stubDeleteClient: &stubDeleteClient{objs: objs},
+		batchSize:        batchSize,
+	}
 }
 
-func (m *mockBatchClient) DeleteObjects(ctx context.Context, keys []string) error {
+func (m *stubBatchClient) DeleteObjects(ctx context.Context, keys []string) error {
 	m.mu.Lock()
 	m.batches = append(m.batches, append([]string(nil), keys...))
 	m.mu.Unlock()
@@ -45,16 +90,16 @@ func (m *mockBatchClient) DeleteObjects(ctx context.Context, keys []string) erro
 	return nil
 }
 
-func (m *mockBatchClient) DeleteObjectsBatchSize() int { return m.batchSize }
+func (m *stubBatchClient) DeleteObjectsBatchSize() int { return m.batchSize }
 
-func (m *mockBatchClient) recordedBatches() [][]string {
+func (m *stubBatchClient) recordedBatches() [][]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([][]string(nil), m.batches...)
 }
 
 func TestDeletePrefixTaskValidation(t *testing.T) {
-	var typedNilLocal *LocalClient
+	var typedNilLocal *localClient
 
 	nilCliTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Prefix: "a/b/"}))
 	require.NoError(t, err)
@@ -64,7 +109,7 @@ func TestDeletePrefixTaskValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, typedNilTree.Snapshot().Children)
 
-	dt := NewDeletePrefixTask(DeletePrefixOpt{Prefix: "a/b/"})
+	dt := newDeletePrefixTask(DeletePrefixOpt{Prefix: "a/b/"})
 	dt.deleted.Store(10)
 	dt.discovered.Store(4)
 	assert.Equal(t, task.Meter{
@@ -77,14 +122,13 @@ func TestDeletePrefixTaskValidation(t *testing.T) {
 	dt.listingDone.Store(true)
 	assert.Equal(t, "deleting objects", dt.Meter().Phase)
 
-	cli := NewMockClient(t)
+	cli := &stubDeleteClient{}
 	emptyPrefixTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli}))
 	require.NoError(t, err)
 	assert.ErrorContains(t, emptyPrefixTree.Run(context.Background()), "prefix is empty")
 }
 
 func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
-	cli := NewMockClient(t)
 	objs := []ObjectAttr{
 		{Key: "a/b/1", Length: 1},
 		{Key: "a/b/2", Length: 1},
@@ -92,27 +136,21 @@ func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
 		{Key: "a/b/4", Length: 1},
 	}
 
-	cli.EXPECT().
-		NewObjectIter(mock.Anything, "a/b/", true).
-		Return(NewMockObjectIterator(objs)).
-		Times(2)
-
 	var inFlight, peak atomic.Int64
-	for _, obj := range objs {
-		cli.EXPECT().
-			DeleteObject(mock.Anything, obj.Key).
-			RunAndReturn(func(context.Context, string) error {
-				cur := inFlight.Add(1)
-				for {
-					old := peak.Load()
-					if cur <= old || peak.CompareAndSwap(old, cur) {
-						break
-					}
+	cli := &stubDeleteClient{
+		objs: objs,
+		deleteFn: func(context.Context, string) error {
+			cur := inFlight.Add(1)
+			for {
+				old := peak.Load()
+				if cur <= old || peak.CompareAndSwap(old, cur) {
+					break
 				}
-				time.Sleep(5 * time.Millisecond)
-				inFlight.Add(-1)
-				return nil
-			})
+			}
+			time.Sleep(5 * time.Millisecond)
+			inFlight.Add(-1)
+			return nil
+		},
 	}
 
 	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{
@@ -126,6 +164,8 @@ func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
 	assert.Empty(t, tree.Snapshot().Children)
 
 	require.NoError(t, tree.Run(context.Background()))
+	assert.EqualValues(t, 2, cli.iterCalls.Load())
+	assert.ElementsMatch(t, []string{"a/b/1", "a/b/2", "a/b/3", "a/b/4"}, cli.recordedDeletedKeys())
 	assert.LessOrEqual(t, peak.Load(), int64(2))
 
 	snap := tree.Snapshot()
@@ -147,16 +187,14 @@ func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
 	}
 
 	t.Run("BatchPathDeletesWithoutPerKeyCalls", func(t *testing.T) {
-		cli := newMockBatchClient(t, 2)
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b/", true).
-			Return(NewMockObjectIterator(objs)).
-			Times(2)
+		cli := newStubBatchClient(objs, 2)
 
 		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		require.NoError(t, tree.Run(context.Background()))
 
+		assert.EqualValues(t, 2, cli.iterCalls.Load())
+		assert.Empty(t, cli.recordedDeletedKeys())
 		assert.ElementsMatch(t, [][]string{{"a/b/c", "a/b/d"}, {"a/b/e"}}, cli.recordedBatches())
 		snap := tree.Snapshot()
 		require.NotNil(t, snap.Meter)
@@ -166,48 +204,41 @@ func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
 	})
 
 	t.Run("NotImplementedDegradesToPerKey", func(t *testing.T) {
-		cli := newMockBatchClient(t, 1000)
+		cli := newStubBatchClient(objs, 1000)
 		cli.deleteObjectsFn = func(context.Context, []string) error {
 			return fmt.Errorf("%w: %w", errBatchDeleteUnsupported, assert.AnError)
-		}
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b/", true).
-			Return(NewMockObjectIterator(objs)).
-			Times(3)
-		for _, obj := range objs {
-			cli.EXPECT().DeleteObject(mock.Anything, obj.Key).Return(nil).Once()
 		}
 
 		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		require.NoError(t, tree.Run(context.Background()))
 
+		assert.EqualValues(t, 3, cli.iterCalls.Load())
+		assert.ElementsMatch(t, []string{"a/b/c", "a/b/d", "a/b/e"}, cli.recordedDeletedKeys())
 		snap := tree.Snapshot()
 		require.NotNil(t, snap.Meter)
 		assert.EqualValues(t, 3, snap.Meter.Done)
 	})
 
 	t.Run("BatchFailureDoesNotDegrade", func(t *testing.T) {
-		cli := newMockBatchClient(t, 1000)
+		cli := newStubBatchClient(objs, 1000)
 		boom := errors.New("access denied")
 		cli.deleteObjectsFn = func(context.Context, []string) error {
 			return boom
 		}
-		cli.EXPECT().
-			NewObjectIter(mock.Anything, "a/b/", true).
-			Return(NewMockObjectIterator(objs)).
-			Times(2)
 
 		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 		require.NoError(t, err)
 		assert.ErrorIs(t, tree.Run(context.Background()), boom)
+		assert.EqualValues(t, 2, cli.iterCalls.Load())
+		assert.Empty(t, cli.recordedDeletedKeys())
 	})
 }
 
 func TestDeletePrefixPlanLocalStorageAppendsCleanNode(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	cli := &LocalClient{}
+	cli := &localClient{}
 
 	targetDir := filepath.Join(root, "backup_local")
 	siblingDir := filepath.Join(root, "backup_keep")
@@ -245,19 +276,8 @@ func TestDeletePrefixPlanLocalStorageAppendsCleanNode(t *testing.T) {
 }
 
 func TestDeletePrefixTaskStopsInFlightDeletesOnListingError(t *testing.T) {
-	cli := NewMockClient(t)
-
 	deleteStarted := make(chan struct{})
 	inFlightCanceled := make(chan struct{})
-	cli.EXPECT().
-		DeleteObject(mock.Anything, "a/b/first").
-		RunAndReturn(func(ctx context.Context, _ string) error {
-			close(deleteStarted)
-			<-ctx.Done()
-			close(inFlightCanceled)
-			return ctx.Err()
-		}).
-		Once()
 
 	seq := func(yield func(ObjectAttr, error) bool) {
 		if !yield(ObjectAttr{Key: "a/b/first", Length: 1}, nil) {
@@ -266,18 +286,66 @@ func TestDeletePrefixTaskStopsInFlightDeletesOnListingError(t *testing.T) {
 		<-deleteStarted
 		yield(ObjectAttr{}, errors.New("connection reset"))
 	}
-	cli.EXPECT().
-		NewObjectIter(mock.Anything, "a/b/", true).
-		Return(seq).
-		Times(2)
+
+	cli := &stubDeleteClient{
+		iterFn: func(context.Context, string, bool) iter.Seq2[ObjectAttr, error] {
+			return seq
+		},
+		deleteFn: func(ctx context.Context, _ string) error {
+			close(deleteStarted)
+			<-ctx.Done()
+			close(inFlightCanceled)
+			return ctx.Err()
+		},
+	}
 
 	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
 	require.NoError(t, err)
 	assert.ErrorContains(t, tree.Run(context.Background()), "connection reset")
+	assert.EqualValues(t, 2, cli.iterCalls.Load())
+	assert.Equal(t, []string{"a/b/first"}, cli.recordedDeletedKeys())
 
 	select {
 	case <-inFlightCanceled:
 	default:
 		assert.Fail(t, "returned without canceling in-flight DeleteObject")
 	}
+}
+
+func TestDeletePrefix(t *testing.T) {
+	t.Run("StopsInflightDeletesOnIterError", func(t *testing.T) {
+		released := make(chan struct{})
+		var once sync.Once
+		cli := &stubDeleteClient{
+			iterFn: func(context.Context, string, bool) iter.Seq2[ObjectAttr, error] {
+				return func(yield func(ObjectAttr, error) bool) {
+					if !yield(ObjectAttr{Key: "a/b/c", Length: 1}, nil) {
+						return
+					}
+					yield(ObjectAttr{}, assert.AnError)
+				}
+			},
+			deleteFn: func(ctx context.Context, key string) error {
+				assert.Equal(t, "a/b/c", key)
+				<-ctx.Done()
+				once.Do(func() { close(released) })
+				return ctx.Err()
+			},
+		}
+
+		err := DeletePrefix(context.Background(), cli, "a/b")
+		assert.Error(t, err)
+
+		select {
+		case <-released:
+		default:
+			assert.Fail(t, "DeletePrefix returned without stopping the in-flight delete")
+		}
+	})
+
+	t.Run("EmptyPrefix", func(t *testing.T) {
+		cli := &stubDeleteClient{}
+		assert.Error(t, DeletePrefix(context.Background(), cli, ""))
+		assert.Error(t, DeletePrefix(context.Background(), nil, "a/b"))
+	})
 }

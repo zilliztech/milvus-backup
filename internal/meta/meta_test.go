@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 )
@@ -58,7 +59,8 @@ func TestLevelToTree(t *testing.T) {
 
 func TestWriteReadRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	cli := &storage.LocalClient{}
+	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
 	backupDir := filepath.Join(t.TempDir(), "mybackup")
 
 	exist, err := Exist(ctx, cli, backupDir)
@@ -148,7 +150,8 @@ func TestWriteReadRoundTrip(t *testing.T) {
 
 func TestWriteSnapshotFormat(t *testing.T) {
 	ctx := context.Background()
-	cli := &storage.LocalClient{}
+	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
 	backupDir := filepath.Join(t.TempDir(), "mybackup")
 
 	info := &backuppb.BackupInfo{

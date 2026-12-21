@@ -76,6 +76,27 @@ func (t *VerifyPrefixTask) Execute(ctx context.Context) error {
 	return nil
 }
 
+// ExpectedDestObjects lists srcPrefix on src and returns the destination keys
+// (mapped by replacing srcPrefix with destPrefix, matching CopyPrefixTask) to
+// their sizes. The result feeds VerifyPrefixTask to verify a prefix copy.
+// Directory markers (empty objects whose key ends with "/") are skipped,
+// consistent with what CopyPrefixTask copies.
+func ExpectedDestObjects(ctx context.Context, src Client, srcPrefix, destPrefix string) (map[string]int64, error) {
+	expected := make(map[string]int64)
+	for attr, err := range src.NewObjectIter(ctx, srcPrefix, true) {
+		if err != nil {
+			return nil, fmt.Errorf("storage: expected dest objects list prefix: %w", err)
+		}
+		if attr.Length == 0 && strings.HasSuffix(attr.Key, "/") {
+			continue
+		}
+		destKey := strings.Replace(attr.Key, srcPrefix, destPrefix, 1)
+		expected[destKey] = attr.Length
+	}
+
+	return expected, nil
+}
+
 // sampleKeys returns up to _missingSampleSize keys joined by ", " for error
 // messages.
 func sampleKeys(keys map[string]int64) string {

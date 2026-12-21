@@ -12,14 +12,14 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
-var _ Client = (*MinioClient)(nil)
+var _ Client = (*minioClient)(nil)
 
-// MinioClient implements Client against the GCS XML API through minio-go, the
+// minioClient implements Client against the GCS XML API through minio-go, the
 // one backend that cannot ride the shared S3 adapter: its static-credential
 // flow is legacy SigV2 and its bearer-token flow rewrites x-amz headers into
 // x-goog ones (see gcp.go), neither of which aws-sdk-go-v2 offers. It is
 // reached only through the gcpClient wrapper in gcp.go.
-type MinioClient struct {
+type minioClient struct {
 	cfg Config
 
 	logger *zap.Logger
@@ -27,7 +27,7 @@ type MinioClient struct {
 	cli *minio.Client
 }
 
-func newInternalMinio(storeCfg Config, opts *minio.Options) (*MinioClient, error) {
+func newInternalMinio(storeCfg Config, opts *minio.Options) (*minioClient, error) {
 	if storeCfg.CACertPath != "" {
 		// minio-go's TLS configuration is reachable only through the
 		// transport, so trusting a private CA means supplying one.
@@ -45,16 +45,16 @@ func newInternalMinio(storeCfg Config, opts *minio.Options) (*MinioClient, error
 
 	logger := log.L().With(zap.String("provider", storeCfg.Provider), zap.String("endpoint", storeCfg.Endpoint))
 
-	return &MinioClient{cfg: storeCfg, cli: cli, logger: logger}, nil
+	return &minioClient{cfg: storeCfg, cli: cli, logger: logger}, nil
 }
 
-func (m *MinioClient) Config() Config {
+func (m *minioClient) Config() Config {
 	return m.cfg
 }
 
-func (m *MinioClient) s3Cfg() Config { return m.cfg }
+func (m *minioClient) s3Cfg() Config { return m.cfg }
 
-func (m *MinioClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
+func (m *minioClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	srcCli, ok := i.SrcCli.(s3Backed)
 	if !ok {
 		return fmt.Errorf("storage: minio copy object only supports an s3-compatible source client")
@@ -68,7 +68,7 @@ func (m *MinioClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	return m.copyObject(ctx, srcCfg, i)
 }
 
-func (m *MinioClient) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
+func (m *minioClient) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
 	dst := minio.CopyDestOptions{Bucket: m.cfg.Bucket, Object: i.DestKey}
 	src := minio.CopySrcOptions{Bucket: srcCfg.Bucket, Object: i.SrcAttr.Key}
 	return retry.Do(ctx, func() error {
@@ -82,7 +82,7 @@ func (m *MinioClient) copyObject(ctx context.Context, srcCfg Config, i CopyObjec
 	})
 }
 
-func (m *MinioClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
+func (m *minioClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	attr, err := m.cli.StatObject(ctx, m.cfg.Bucket, key, minio.StatObjectOptions{})
 	if err != nil {
 		return ObjectAttr{}, fmt.Errorf("storage: %s head object: %w", m.cfg.Provider, err)
@@ -91,7 +91,7 @@ func (m *MinioClient) HeadObject(ctx context.Context, key string) (ObjectAttr, e
 	return ObjectAttr{Key: attr.Key, Length: attr.Size}, nil
 }
 
-func (m *MinioClient) GetObject(ctx context.Context, key string) (*Object, error) {
+func (m *minioClient) GetObject(ctx context.Context, key string) (*Object, error) {
 	obj, err := m.cli.GetObject(ctx, m.cfg.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("storage: %s get object: %w", m.cfg.Provider, err)
@@ -105,7 +105,7 @@ func (m *MinioClient) GetObject(ctx context.Context, key string) (*Object, error
 	return &Object{Length: attr.Size, Body: obj}, nil
 }
 
-func (m *MinioClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
+func (m *minioClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
 	size := int64(-1)
 	if i.Size > 0 {
 		size = i.Size
@@ -117,7 +117,7 @@ func (m *MinioClient) UploadObject(ctx context.Context, i UploadObjectInput) err
 	return nil
 }
 
-func (m *MinioClient) DeleteObject(ctx context.Context, key string) error {
+func (m *minioClient) DeleteObject(ctx context.Context, key string) error {
 	return retry.Do(ctx, func() error {
 		if err := m.cli.RemoveObject(ctx, m.cfg.Bucket, key, minio.RemoveObjectOptions{}); err != nil {
 			return fmt.Errorf("storage: %s delete object: %w", m.cfg.Provider, err)
@@ -134,7 +134,7 @@ func (m *MinioClient) DeleteObject(ctx context.Context, key string) error {
 // exhausted, cut short by a break or return, or stopped by a listing error —
 // and guarantees the goroutine exits; draining a fully-exhausted channel
 // returns immediately.
-func (m *MinioClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (m *minioClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		opt := minio.ListObjectsOptions{Prefix: prefix, Recursive: recursive}
 		subCtx, cancel := context.WithCancel(ctx)
@@ -162,7 +162,7 @@ func (m *MinioClient) NewObjectIter(ctx context.Context, prefix string, recursiv
 // required S3 permissions. MaxKeys=1 avoids iterating the entire bucket,
 // which can timeout on large buckets, while preserving caller context
 // propagation.
-func (m *MinioClient) BucketExist(ctx context.Context, prefix string) (bool, error) {
+func (m *minioClient) BucketExist(ctx context.Context, prefix string) (bool, error) {
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -186,7 +186,7 @@ func (m *MinioClient) BucketExist(ctx context.Context, prefix string) (bool, err
 	return true, nil
 }
 
-func (m *MinioClient) CreateBucket(ctx context.Context) error {
+func (m *minioClient) CreateBucket(ctx context.Context) error {
 	if err := m.cli.MakeBucket(ctx, m.cfg.Bucket, minio.MakeBucketOptions{}); err != nil {
 		return fmt.Errorf("storage: %s create bucket: %w", m.cfg.Provider, err)
 	}

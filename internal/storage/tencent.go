@@ -14,7 +14,7 @@ import (
 // newTencentClient returns an S3 client which is compatible for tencent COS.
 // COS resolves buckets by virtual host, so the client keeps the DNS-style
 // lookup the minio client used.
-func newTencentClient(ctx context.Context, cfg Config) (*S3Client, error) {
+func newTencentClient(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {
 	case IAM:

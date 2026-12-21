@@ -21,6 +21,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func newTestCollDMLTask() *collDMLTask { return &collDMLTask{logger: zap.NewNop()} }
@@ -40,9 +41,9 @@ func TestCollDMLTask_groupID(t *testing.T) {
 }
 
 func newMockStorage(t *testing.T, prefix string, objs []storage.ObjectAttr) storage.Client {
-	iter := storage.NewMockObjectIterator(objs)
+	iter := storagetest.NewMockObjectIterator(objs)
 
-	st := storage.NewMockClient(t)
+	st := storagetest.NewMockClient(t)
 	st.EXPECT().
 		NewObjectIter(mock.Anything, prefix, true).
 		Return(iter)
@@ -259,14 +260,14 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 	}
 
 	t.Run("SmallSetListsCollectionDirOnce", func(t *testing.T) {
-		st := storage.NewMockClient(t)
+		st := storagetest.NewMockClient(t)
 		st.EXPECT().NewObjectIter(mock.Anything, insertColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 				{Key: insertKey(segA, 10), Length: 5},
 				{Key: insertKey(segB, 11), Length: 5},
 			})).Once()
 		st.EXPECT().NewObjectIter(mock.Anything, deltaColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 				{Key: deltaKey(segA, 20), Length: 7},
 				{Key: deltaKey(segB, 21), Length: 7},
 			})).Once()
@@ -277,25 +278,25 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 
 	t.Run("LargeSetSplitsByPartition", func(t *testing.T) {
 		n := _maxVerifyGroupKeys/2 + 1
-		st := storage.NewMockClient(t)
+		st := storagetest.NewMockClient(t)
 		// the collection dir itself must never be listed for a large set
 		st.EXPECT().NewObjectIter(mock.Anything, insertPart(2), true).
-			Return(storage.NewMockObjectIterator(insertObjs(2, 1000, 10, n))).Once()
+			Return(storagetest.NewMockObjectIterator(insertObjs(2, 1000, 10, n))).Once()
 		st.EXPECT().NewObjectIter(mock.Anything, insertPart(4), true).
-			Return(storage.NewMockObjectIterator(insertObjs(4, 2000, 11, n))).Once()
+			Return(storagetest.NewMockObjectIterator(insertObjs(4, 2000, 11, n))).Once()
 		st.EXPECT().NewObjectIter(mock.Anything, deltaPart(2), true).
-			Return(storage.NewMockObjectIterator(deltaObjs(2, 1000, 20, n))).Once()
+			Return(storagetest.NewMockObjectIterator(deltaObjs(2, 1000, 20, n))).Once()
 		st.EXPECT().NewObjectIter(mock.Anything, deltaPart(4), true).
-			Return(storage.NewMockObjectIterator(deltaObjs(4, 2000, 21, n))).Once()
+			Return(storagetest.NewMockObjectIterator(deltaObjs(4, 2000, 21, n))).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, bigSegs)
 		assert.NoError(t, err)
 	})
 
 	t.Run("InsertMissing", func(t *testing.T) {
-		st := storage.NewMockClient(t)
+		st := storagetest.NewMockClient(t)
 		st.EXPECT().NewObjectIter(mock.Anything, insertColl, true).
-			Return(storage.NewMockObjectIterator(nil)).Once()
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, []*backuppb.SegmentBackupInfo{segA})
 		assert.ErrorContains(t, err, "verify insert logs")
@@ -303,11 +304,11 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 
 	t.Run("MissingInOneSplitGroup", func(t *testing.T) {
 		n := _maxVerifyGroupKeys/2 + 1
-		st := storage.NewMockClient(t)
+		st := storagetest.NewMockClient(t)
 		st.EXPECT().NewObjectIter(mock.Anything, insertPart(2), true).
-			Return(storage.NewMockObjectIterator(insertObjs(2, 1000, 10, n))).Maybe()
+			Return(storagetest.NewMockObjectIterator(insertObjs(2, 1000, 10, n))).Maybe()
 		st.EXPECT().NewObjectIter(mock.Anything, insertPart(4), true).
-			Return(storage.NewMockObjectIterator(nil)).Once()
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, bigSegs)
 		require.Error(t, err)
@@ -316,18 +317,18 @@ func TestCollDMLTask_verifySegmentsData(t *testing.T) {
 	})
 
 	t.Run("DeltaSizeMismatch", func(t *testing.T) {
-		st := storage.NewMockClient(t)
+		st := storagetest.NewMockClient(t)
 		st.EXPECT().NewObjectIter(mock.Anything, insertColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: insertKey(segA, 10), Length: 5}})).Once()
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: insertKey(segA, 10), Length: 5}})).Once()
 		st.EXPECT().NewObjectIter(mock.Anything, deltaColl, true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: deltaKey(segA, 20), Length: 1}})).Once()
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: deltaKey(segA, 20), Length: 1}})).Once()
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, []*backuppb.SegmentBackupInfo{segA})
 		assert.ErrorContains(t, err, "verify delta logs")
 	})
 
 	t.Run("NoSegments", func(t *testing.T) {
-		st := storage.NewMockClient(t) // no list expected
+		st := storagetest.NewMockClient(t) // no list expected
 
 		err := newTask(st).verifySegmentsData(context.Background(), collID, nil)
 		assert.NoError(t, err)
@@ -428,7 +429,7 @@ func TestCollDMLTask_Execute(t *testing.T) {
 
 		// No segments means nothing to copy, and the verify step short-circuits
 		// on an empty expectation set without listing.
-		args, tracker := newArgs(t, cli, storage.NewMockClient(t))
+		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
 		require.NoError(t, newCollDMLTask(collRef, args).Execute(context.Background()))
 
 		dml := tracker.Snapshot().Colls[collRef].DML
@@ -442,7 +443,7 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").Return(nil, errors.New("boom"))
 
-		args, tracker := newArgs(t, cli, storage.NewMockClient(t))
+		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
 		err := newCollDMLTask(collRef, args).Execute(context.Background())
 		assert.ErrorContains(t, err, "boom")
 

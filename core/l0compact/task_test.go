@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/l0compact"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
@@ -16,7 +17,8 @@ import (
 
 func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	ctx := context.Background()
-	cli := &storage.LocalClient{}
+	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "src")
 	dstDir := filepath.Join(tmp, "dst")
@@ -71,7 +73,8 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 
 func TestExecuteForceClearsDestination(t *testing.T) {
 	ctx := context.Background()
-	cli := &storage.LocalClient{}
+	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "src")
 	dstDir := filepath.Join(tmp, "dst")

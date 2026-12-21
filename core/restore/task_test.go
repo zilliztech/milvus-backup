@@ -25,6 +25,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func newTestTask(t *testing.T, enableResume bool) *Task {
@@ -99,11 +100,11 @@ func TestNewTask_RefusesUnknownFormat(t *testing.T) {
 // A snapshot format backup resolves its bundles against the backup storage it is being read
 // from, so that a backup moved to another bucket or prefix stays restorable.
 func TestNewTask_SnapshotSource(t *testing.T) {
-	milvusStorage := storage.NewMockClient(t)
+	milvusStorage := storagetest.NewMockClient(t)
 	milvusStorage.EXPECT().Config().Return(storage.Config{
 		Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
 	})
-	backupStorage := storage.NewMockClient(t)
+	backupStorage := storagetest.NewMockClient(t)
 	backupStorage.EXPECT().Config().Return(storage.Config{
 		Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "backup-bucket",
 	})
@@ -135,11 +136,11 @@ func TestNewTask_SnapshotSource(t *testing.T) {
 // import_snap, which reads the source itself and is the only way across.
 func TestNewTask_SnapshotCrossService(t *testing.T) {
 	newArgs := func(strategy Strategy) TaskArgs {
-		milvusStorage := storage.NewMockClient(t)
+		milvusStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().Config().Return(storage.Config{
 			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
 		})
-		backupStorage := storage.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
 		backupStorage.EXPECT().Config().Return(storage.Config{
 			Provider: cfg.ProviderS3, Region: "us-west-2", Bucket: "backup-bucket",
 			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},
@@ -676,7 +677,7 @@ func TestTask_checkFieldIDsReproducible(t *testing.T) {
 }
 
 func TestNewTaskChecksEffectiveTargetsBeforeRegistration(t *testing.T) {
-	cli := storage.NewMockClient(t)
+	cli := storagetest.NewMockClient(t)
 	cli.EXPECT().Config().Return(storage.Config{})
 	store := jobstate.NewStore()
 	x := collref.New("db", "x")

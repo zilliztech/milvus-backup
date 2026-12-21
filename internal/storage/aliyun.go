@@ -17,7 +17,7 @@ import (
 // newAliyunClient returns an S3 client which is compatible for aliyun OSS.
 // OSS resolves buckets by virtual host — new buckets accept nothing else — so
 // the client keeps the DNS-style lookup the minio client used.
-func newAliyunClient(ctx context.Context, cfg Config) (*S3Client, error) {
+func newAliyunClient(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {
 	case IAM:

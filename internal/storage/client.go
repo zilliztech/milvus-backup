@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 
@@ -190,7 +192,7 @@ var errBatchDeleteUnsupported = errors.New("storage: batch delete unsupported by
 
 // batchDeleter is an optional Client capability: a multi-object delete that
 // removes a batch of keys in one request, like S3 DeleteObjects.
-// DeletePrefixTask probes for it with a type assertion; clients without it
+// deletePrefixTask probes for it with a type assertion; clients without it
 // take the per-key fan-out path. Clients embedding the Client interface (the
 // GCP wrapper) do not promote these methods, which is exactly what keeps the
 // probe from selecting a batch API the backend does not have.
@@ -205,4 +207,52 @@ type batchDeleter interface {
 	// call accepts: 1000 for S3 DeleteObjects. Backends with a different
 	// ceiling (Azure Blob Batch allows 256) report their own.
 	DeleteObjectsBatchSize() int
+}
+
+func Size(ctx context.Context, cli Client, prefix string) (int64, error) {
+	var total int64
+	for attr, err := range cli.NewObjectIter(ctx, prefix, true) {
+		if err != nil {
+			return 0, fmt.Errorf("storage: size list prefix: %w", err)
+		}
+		total += attr.Length
+	}
+
+	return total, nil
+}
+
+func Exist(ctx context.Context, cli Client, prefix string) (bool, error) {
+	for _, err := range cli.NewObjectIter(ctx, prefix, false) {
+		if err != nil {
+			return false, fmt.Errorf("storage: exist list prefix: %w", err)
+		}
+		// One yielded object is enough to prove existence; returning here
+		// stops the listing through the sequence itself.
+		return true, nil
+	}
+	return false, nil
+}
+
+func Read(ctx context.Context, cli Client, key string) ([]byte, error) {
+	obj, err := cli.GetObject(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("storage: read to byte slice get object: %w", err)
+	}
+	defer obj.Body.Close()
+
+	byts, err := io.ReadAll(obj.Body)
+	if err != nil {
+		return nil, fmt.Errorf("storage: read to byte slice read all: %w", err)
+	}
+
+	return byts, nil
+}
+
+func Write(ctx context.Context, cli Client, key string, body []byte) error {
+	i := UploadObjectInput{Key: key, Body: bytes.NewReader(body), Size: int64(len(body))}
+	if err := cli.UploadObject(ctx, i); err != nil {
+		return fmt.Errorf("storage: write from byte slice upload object: %w", err)
+	}
+
+	return nil
 }

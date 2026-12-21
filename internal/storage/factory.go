@@ -122,11 +122,28 @@ func NewBackupStorage(ctx context.Context, c *cfg.Config) (Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage: create backup storage client: %w", err)
 	}
-	if err := CreateBucketIfNotExist(ctx, cli, ""); err != nil {
+	if err := createBucketIfNotExist(ctx, cli, ""); err != nil {
 		return nil, fmt.Errorf("storage: create backup storage client: %w", err)
 	}
 
 	return cli, nil
+}
+
+func createBucketIfNotExist(ctx context.Context, cli Client, prefix string) error {
+	exist, err := cli.BucketExist(ctx, prefix)
+	if err != nil {
+		return fmt.Errorf("storage: create bucket if not exist: %w", err)
+	}
+
+	if exist {
+		return nil
+	}
+
+	if err := cli.CreateBucket(ctx); err != nil {
+		return fmt.Errorf("storage: create bucket if not exist: %w", err)
+	}
+
+	return nil
 }
 
 // UseStreaming reports whether objects have to be streamed through
@@ -181,7 +198,7 @@ func newClient(ctx context.Context, conf Config) (Client, error) {
 	case cfg.ProviderGCPNative:
 		return newGCPNativeClient(ctx, conf)
 	case cfg.ProviderHwc:
-		return NewHwcClient(ctx, conf)
+		return newHwcClient(ctx, conf)
 	case cfg.ProviderLocal:
 		return newLocalClient(conf), nil
 	default:

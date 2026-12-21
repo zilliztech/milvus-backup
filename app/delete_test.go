@@ -15,12 +15,13 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 func TestStartDelete(t *testing.T) {
 	t.Run("DeletesEveryObjectUnderTheBackupDir", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
@@ -32,7 +33,7 @@ func TestStartDelete(t *testing.T) {
 		}
 		cli.EXPECT().
 			NewObjectIter(mock.Anything, "root/backup1/", true).
-			Return(storage.NewMockObjectIterator(objs)).
+			Return(storagetest.NewMockObjectIterator(objs)).
 			Times(2)
 		for _, obj := range objs {
 			cli.EXPECT().DeleteObject(mock.Anything, obj.Key).Return(nil)
@@ -53,7 +54,7 @@ func TestStartDelete(t *testing.T) {
 	})
 
 	t.Run("FailsWhenListingFails", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
@@ -116,7 +117,7 @@ func TestStartDelete(t *testing.T) {
 	})
 
 	t.Run("RefusesWhenMetaUnreadable", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
 		cli.EXPECT().
 			NewObjectIter(mock.Anything, "root/backup1/meta/full_meta.json", false).
@@ -132,7 +133,7 @@ func TestStartDelete(t *testing.T) {
 	})
 
 	t.Run("RefusesDuplicateNameInFlight", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
