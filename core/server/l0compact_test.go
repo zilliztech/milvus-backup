@@ -30,7 +30,8 @@ func TestHasL0HTTP(t *testing.T) {
 	require.NoError(t, err)
 	silenceEngine(s)
 
-	cli := &storage.LocalClient{}
+	cli, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
 	backupName := "res_job-020c06e1ea1e7dfzh5b2fb"
 	backupDir := mpath.BackupDir(root, backupName)
 	info := &backuppb.BackupInfo{Name: "src", CollectionBackups: []*backuppb.CollectionBackupInfo{{

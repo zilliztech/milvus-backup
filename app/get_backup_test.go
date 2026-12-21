@@ -12,29 +12,30 @@ import (
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 // expectMetaExist teaches the mock client whether the backup dir has a meta
 // at all: the exist check lists the backup_meta.json key.
-func expectMetaExist(t *testing.T, cli *storage.MockClient, backupDir string, exist bool) {
+func expectMetaExist(t *testing.T, cli *storagetest.MockClient, backupDir string, exist bool) {
 	t.Helper()
 
 	var iter iter.Seq2[storage.ObjectAttr, error]
 	if exist {
-		iter = storage.NewMockObjectIterator([]storage.ObjectAttr{
+		iter = storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 			{Key: backupDir + "/meta/backup_meta.json"},
 		})
 	} else {
-		iter = storage.NewMockObjectIterator(nil)
+		iter = storagetest.NewMockObjectIterator(nil)
 	}
 	cli.EXPECT().NewObjectIter(mock.Anything, backupDir+"/meta/backup_meta.json", false).Return(iter)
 }
 
 // expectMetaSize teaches the mock client to answer the meta dir size probe.
-func expectMetaSize(t *testing.T, cli *storage.MockClient, backupDir string, size int64) {
+func expectMetaSize(t *testing.T, cli *storagetest.MockClient, backupDir string, size int64) {
 	t.Helper()
 
-	iter := storage.NewMockObjectIterator([]storage.ObjectAttr{
+	iter := storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: backupDir + "/meta/full_meta.json", Length: size},
 	})
 	cli.EXPECT().NewObjectIter(mock.Anything, backupDir+"/meta/", true).Return(iter)
@@ -42,7 +43,7 @@ func expectMetaSize(t *testing.T, cli *storage.MockClient, backupDir string, siz
 
 // expectReadableBackup teaches the mock client the whole read of one backup:
 // meta exists, meta is readable, meta dir has a size.
-func expectReadableBackup(t *testing.T, cli *storage.MockClient, rootPath, name string, size int64) {
+func expectReadableBackup(t *testing.T, cli *storagetest.MockClient, rootPath, name string, size int64) {
 	t.Helper()
 
 	backupDir := rootPath + "/" + name
@@ -53,7 +54,7 @@ func expectReadableBackup(t *testing.T, cli *storage.MockClient, rootPath, name 
 
 func TestGetBackupExecute(t *testing.T) {
 	t.Run("ReadsMeta", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		expectReadableBackup(t, cli, "root", "backup1", 100)
 
 		uc := &GetBackup{cli: cli, rootPath: "root"}
@@ -66,7 +67,7 @@ func TestGetBackupExecute(t *testing.T) {
 	})
 
 	t.Run("NameWithNothingBehindItIsNotFound", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		expectMetaExist(t, cli, "root/backup1", false)
 
 		uc := &GetBackup{cli: cli, rootPath: "root"}
@@ -79,7 +80,7 @@ func TestGetBackupExecute(t *testing.T) {
 	})
 
 	t.Run("RejectsEmptyName", func(t *testing.T) {
-		uc := &GetBackup{cli: storage.NewMockClient(t), rootPath: "root"}
+		uc := &GetBackup{cli: storagetest.NewMockClient(t), rootPath: "root"}
 		info, _, err := uc.Execute(context.Background(), "")
 
 		assert.Nil(t, info)
@@ -87,7 +88,7 @@ func TestGetBackupExecute(t *testing.T) {
 	})
 
 	t.Run("FailsWhenExistCheckFails", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		cli.EXPECT().
 			NewObjectIter(mock.Anything, "root/backup1/meta/backup_meta.json", false).
 			Return(errorSeq(errors.New("connection closed")))
@@ -100,7 +101,7 @@ func TestGetBackupExecute(t *testing.T) {
 	})
 
 	t.Run("FailsWhenSizeProbeFails", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		backupDir := "root/backup1"
 		expectMetaExist(t, cli, backupDir, true)
 		expectFullMeta(t, cli, backupDir, &backuppb.BackupInfo{Name: "backup1"})

@@ -17,26 +17,27 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 // expectClientConfigs teaches both mock clients everything a clean admission
 // runs: the config probe NewTask does to resolve the transfer mode, the source
 // list preflight, and the artifact dir preflight finding the dir free.
-func expectClientConfigs(t *testing.T, milvusStorage, backupStorage *storage.MockClient, backupDir string) {
+func expectClientConfigs(t *testing.T, milvusStorage, backupStorage *storagetest.MockClient, backupDir string) {
 	t.Helper()
 
 	milvusStorage.EXPECT().Config().Return(storage.Config{})
-	milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storage.NewMockObjectIterator(nil)).Once()
+	milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 	backupStorage.EXPECT().Config().Return(storage.Config{})
-	backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storage.NewMockObjectIterator(nil)).Once()
+	backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
 }
 
 func TestNewBackupJob(t *testing.T) {
 	t.Run("RegistersJobInTheTaskManager", func(t *testing.T) {
 		params := cfg.New()
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
-		milvusStorage := storage.NewMockClient(t)
-		backupStorage := storage.NewMockClient(t)
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
 		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
 		store := jobstate.NewStore()
 
@@ -54,8 +55,8 @@ func TestNewBackupJob(t *testing.T) {
 	t.Run("RefusesSecondLiveJobWithSameName", func(t *testing.T) {
 		params := cfg.New()
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
-		milvusStorage := storage.NewMockClient(t)
-		backupStorage := storage.NewMockClient(t)
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
 		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
 		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
 		store := jobstate.NewStore()
@@ -74,11 +75,11 @@ func TestNewBackupJob(t *testing.T) {
 	t.Run("RefusesExistingBackupDir", func(t *testing.T) {
 		params := cfg.New()
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
-		milvusStorage := storage.NewMockClient(t)
-		backupStorage := storage.NewMockClient(t)
-		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storage.NewMockObjectIterator(nil)).Once()
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: backupDir + "meta"}})).Once()
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: backupDir + "meta"}})).Once()
 
 		store := jobstate.NewStore()
 		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
@@ -98,9 +99,9 @@ func TestNewBackupJob(t *testing.T) {
 	t.Run("BackupDirListFailureIsStorageNotReady", func(t *testing.T) {
 		params := cfg.New()
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
-		milvusStorage := storage.NewMockClient(t)
-		backupStorage := storage.NewMockClient(t)
-		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storage.NewMockObjectIterator(nil)).Once()
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 		denied := errors.New("list denied")
 		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(errorSeq(denied)).Once()
 		backupStorage.EXPECT().Config().Return(storage.Config{Bucket: "dest-bucket"})
@@ -122,8 +123,8 @@ func TestNewBackupJob(t *testing.T) {
 
 func TestNewBackupJobPreflight(t *testing.T) {
 	t.Run("FailureLeavesNoJobAndSameRequestCanRetry", func(t *testing.T) {
-		source := storage.NewMockClient(t)
-		dest := storage.NewMockClient(t)
+		source := storagetest.NewMockClient(t)
+		dest := storagetest.NewMockClient(t)
 		params := cfg.New()
 		params.Milvus.Storage.RootPath.Val = "instance/"
 		store := jobstate.NewStore()
@@ -145,9 +146,9 @@ func TestNewBackupJobPreflight(t *testing.T) {
 
 		// Reuse the same client and request after access becomes available.
 		source.EXPECT().NewObjectIter(mock.Anything, "instance/insert_log/", true).
-			Return(storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: "first"}})).Once()
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: "first"}})).Once()
 		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(params.Backup.Storage.RootPath.Val, "retry_backup"), false).
-			Return(storage.NewMockObjectIterator(nil)).Once()
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
 		dest.EXPECT().Config().Return(storage.Config{})
 		job, err = newBackupJob(context.Background(), params, store, source, dest, req)
 		require.NoError(t, err)
@@ -158,12 +159,12 @@ func TestNewBackupJobPreflight(t *testing.T) {
 	})
 
 	t.Run("MetaOnlyDoesNotListSource", func(t *testing.T) {
-		source := storage.NewMockClient(t)
-		dest := storage.NewMockClient(t)
+		source := storagetest.NewMockClient(t)
+		dest := storagetest.NewMockClient(t)
 		source.EXPECT().Config().Return(storage.Config{})
 		dest.EXPECT().Config().Return(storage.Config{})
 		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(cfg.New().Backup.Storage.RootPath.Val, "meta_backup"), false).
-			Return(storage.NewMockObjectIterator(nil)).Once()
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
 		job, err := newBackupJob(context.Background(), cfg.New(), jobstate.NewStore(), source, dest,
 			CreateBackupRequest{TaskID: "meta", Option: backup.Option{BackupName: "meta_backup", Strategy: backup.StrategyMetaOnly}})
 		assert.NoError(t, err)
@@ -171,8 +172,8 @@ func TestNewBackupJobPreflight(t *testing.T) {
 	})
 
 	t.Run("BoundsListDeadlineAndPreservesCancellation", func(t *testing.T) {
-		source := storage.NewMockClient(t)
-		dest := storage.NewMockClient(t)
+		source := storagetest.NewMockClient(t)
+		dest := storagetest.NewMockClient(t)
 		store := jobstate.NewStore()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

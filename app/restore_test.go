@@ -17,12 +17,13 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func TestNewRestoreJob(t *testing.T) {
 	t.Run("AssemblesAndRegistersTheJob", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
-		milvusCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
 		store := jobstate.NewStore()
 
 		expectMetaExist(t, backupCli, "backup1", true)
@@ -51,11 +52,11 @@ func TestNewRestoreJob(t *testing.T) {
 	})
 
 	t.Run("FailsWhenBackupNotFound", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 
 		expectMetaExist(t, backupCli, "backup1", false)
 
-		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storage.NewMockClient(t),
+		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storagetest.NewMockClient(t),
 			RestoreRequest{TaskID: "restore_1", BackupName: "backup1"})
 
 		assert.ErrorIs(t, err, ErrBackupNotFound)
@@ -63,20 +64,20 @@ func TestNewRestoreJob(t *testing.T) {
 	})
 
 	t.Run("FailsWhenExistCheckFails", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 
 		backupCli.EXPECT().
 			NewObjectIter(mock.Anything, "backup1/meta/backup_meta.json", false).
 			Return(errorSeq(errors.New("stat denied")))
 
-		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storage.NewMockClient(t),
+		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storagetest.NewMockClient(t),
 			RestoreRequest{TaskID: "restore_1", BackupName: "backup1"})
 
 		assert.ErrorContains(t, err, "stat denied")
 	})
 
 	t.Run("FailsWhenMetaUnreadable", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 
 		expectMetaExist(t, backupCli, "backup1", true)
 		// The full meta cannot even be checked for existence, so the read
@@ -85,20 +86,20 @@ func TestNewRestoreJob(t *testing.T) {
 			NewObjectIter(mock.Anything, "backup1/meta/full_meta.json", false).
 			Return(errorSeq(errors.New("read denied")))
 
-		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storage.NewMockClient(t),
+		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storagetest.NewMockClient(t),
 			RestoreRequest{TaskID: "restore_1", BackupName: "backup1"})
 
 		assert.ErrorContains(t, err, "read denied")
 	})
 
 	t.Run("FailsWhenTaskRefusesTheFormat", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 
 		expectMetaExist(t, backupCli, "backup1", true)
 		expectFullMeta(t, backupCli, "backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1", Format: "parquet"})
 
-		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storage.NewMockClient(t),
+		_, err := newRestoreJob(context.Background(), cfg.New(), jobstate.NewStore(), backupCli, storagetest.NewMockClient(t),
 			RestoreRequest{TaskID: "restore_1", BackupName: "backup1"})
 
 		assert.ErrorContains(t, err, "new restore task")
@@ -107,8 +108,8 @@ func TestNewRestoreJob(t *testing.T) {
 
 func TestNewRestoreSecondaryJob(t *testing.T) {
 	t.Run("AssemblesAndRegistersTheJob", func(t *testing.T) {
-		backupCli := storage.NewMockClient(t)
-		milvusCli := storage.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
 		store := jobstate.NewStore()
 
 		expectMetaExist(t, backupCli, "backup1", true)

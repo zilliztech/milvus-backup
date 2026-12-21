@@ -11,22 +11,22 @@ import (
 	"slices"
 )
 
-var _ Client = (*LocalClient)(nil)
+var _ Client = (*localClient)(nil)
 
-type LocalClient struct {
+type localClient struct {
 	config Config
 }
 
-func newLocalClient(config Config) *LocalClient {
-	return &LocalClient{config: config}
+func newLocalClient(config Config) *localClient {
+	return &localClient{config: config}
 }
 
-func (l *LocalClient) Config() Config {
+func (l *localClient) Config() Config {
 	return l.config
 }
 
-func (l *LocalClient) CopyObject(_ context.Context, i CopyObjectInput) error {
-	_, ok := i.SrcCli.(*LocalClient)
+func (l *localClient) CopyObject(_ context.Context, i CopyObjectInput) error {
+	_, ok := i.SrcCli.(*localClient)
 	if !ok {
 		return fmt.Errorf("storage: local copy object only supports a local source client")
 	}
@@ -69,7 +69,7 @@ func (l *LocalClient) CopyObject(_ context.Context, i CopyObjectInput) error {
 	return nil
 }
 
-func (l *LocalClient) HeadObject(_ context.Context, key string) (ObjectAttr, error) {
+func (l *localClient) HeadObject(_ context.Context, key string) (ObjectAttr, error) {
 	info, err := os.Stat(key)
 	if err != nil {
 		return ObjectAttr{}, fmt.Errorf("storage: local head object: %w", err)
@@ -78,7 +78,7 @@ func (l *LocalClient) HeadObject(_ context.Context, key string) (ObjectAttr, err
 	return ObjectAttr{Key: key, Length: info.Size()}, nil
 }
 
-func (l *LocalClient) GetObject(_ context.Context, key string) (*Object, error) {
+func (l *localClient) GetObject(_ context.Context, key string) (*Object, error) {
 	info, err := os.Stat(key)
 	if err != nil {
 		return nil, fmt.Errorf("storage: local get object: %w", err)
@@ -92,7 +92,7 @@ func (l *LocalClient) GetObject(_ context.Context, key string) (*Object, error) 
 	return &Object{Length: info.Size(), Body: f}, nil
 }
 
-func (l *LocalClient) UploadObject(_ context.Context, i UploadObjectInput) error {
+func (l *localClient) UploadObject(_ context.Context, i UploadObjectInput) error {
 	dir := filepath.Dir(i.Key)
 	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
 		return fmt.Errorf("storage: local upload object: %w", err)
@@ -115,7 +115,7 @@ func (l *LocalClient) UploadObject(_ context.Context, i UploadObjectInput) error
 // range, so no request is made until the first iteration and a stat or walk
 // error surfaces through the sequence like a provider-backed iterator's
 // error does.
-func (l *LocalClient) NewObjectIter(_ context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (l *localClient) NewObjectIter(_ context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		entries, err := listLocalPrefix(prefix, recursive)
 		if err != nil {
@@ -199,7 +199,7 @@ func listNonRecursive(prefix string) ([]ObjectAttr, error) {
 	return entries, nil
 }
 
-func (l *LocalClient) DeleteObject(_ context.Context, key string) error {
+func (l *localClient) DeleteObject(_ context.Context, key string) error {
 	if err := os.Remove(key); err != nil {
 		return fmt.Errorf("storage: local delete object: %w", err)
 	}
@@ -209,7 +209,7 @@ func (l *LocalClient) DeleteObject(_ context.Context, key string) error {
 // cleanEmptyPrefix removes empty directories under prefix bottom-up, including
 // prefix itself when it is an empty directory. Non-empty directories are left
 // intact, symlinks are not traversed, and a missing prefix is a no-op.
-func (l *LocalClient) cleanEmptyPrefix(ctx context.Context, prefix string) error {
+func (l *localClient) cleanEmptyPrefix(ctx context.Context, prefix string) error {
 	root := filepath.Clean(prefix)
 	info, err := os.Lstat(root)
 	if os.IsNotExist(err) {
@@ -262,10 +262,10 @@ func (l *LocalClient) cleanEmptyPrefix(ctx context.Context, prefix string) error
 	return nil
 }
 
-func (l *LocalClient) BucketExist(_ context.Context, _ string) (bool, error) {
+func (l *localClient) BucketExist(_ context.Context, _ string) (bool, error) {
 	return true, nil
 }
 
-func (l *LocalClient) CreateBucket(_ context.Context) error {
+func (l *localClient) CreateBucket(_ context.Context) error {
 	return nil
 }

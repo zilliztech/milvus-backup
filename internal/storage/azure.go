@@ -30,10 +30,10 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
-var _ Client = (*AzureClient)(nil)
-var _ batchDeleter = (*AzureClient)(nil)
+var _ Client = (*azureClient)(nil)
+var _ batchDeleter = (*azureClient)(nil)
 
-func newAzureClient(cfg Config) (*AzureClient, error) {
+func newAzureClient(cfg Config) (*azureClient, error) {
 	// backwards compatible, don't know why we kept the "blob" in the code instead of letting it be input externally.
 	// Remove standard HTTPS port :443 from endpoint if present
 	endpoint := strings.TrimSuffix(cfg.Endpoint, ":443")
@@ -70,7 +70,7 @@ func newAzureClient(cfg Config) (*AzureClient, error) {
 			return nil, fmt.Errorf("storage: new azure service client: %w", err)
 		}
 
-		return &AzureClient{cfg: cfg, cli: cli, sasCli: sasCli, logger: logger}, nil
+		return &azureClient{cfg: cfg, cli: cli, sasCli: sasCli, logger: logger}, nil
 	case Static:
 		cred, err := azblob.NewSharedKeyCredential(cfg.Credential.AK, cfg.Credential.SK)
 		if err != nil {
@@ -84,13 +84,13 @@ func newAzureClient(cfg Config) (*AzureClient, error) {
 		if err != nil {
 			return nil, fmt.Errorf("storage: new azure service client: %w", err)
 		}
-		return &AzureClient{cfg: cfg, cli: cli, sasCli: sasCli, logger: logger}, nil
+		return &azureClient{cfg: cfg, cli: cli, sasCli: sasCli, logger: logger}, nil
 	default:
 		return nil, fmt.Errorf("storage: azure unsupported credential type: %s", cfg.Credential.Type.String())
 	}
 }
 
-type AzureClient struct {
+type azureClient struct {
 	cfg Config
 
 	cli *azblob.Client
@@ -103,18 +103,18 @@ type AzureClient struct {
 	logger *zap.Logger
 }
 
-func (a *AzureClient) getSAS(ctx context.Context, srcCli *AzureClient) (*sas.QueryParameters, error) {
+func (a *azureClient) getSAS(ctx context.Context, srcCli *azureClient) (*sas.QueryParameters, error) {
 	if srcCli.cfg.Credential.Type == IAM {
 		return a.getSASByUserDelegation(ctx, srcCli)
 	}
 	return a.getSASBySharedKeyCredential(srcCli)
 }
 
-func (a *AzureClient) getSASBySharedKeyCredential(srcCli *AzureClient) (*sas.QueryParameters, error) {
+func (a *azureClient) getSASBySharedKeyCredential(srcCli *azureClient) (*sas.QueryParameters, error) {
 	return a.signAccountSAS(srcCli, time.Now())
 }
 
-func (a *AzureClient) signAccountSAS(srcCli *AzureClient, now time.Time) (*sas.QueryParameters, error) {
+func (a *azureClient) signAccountSAS(srcCli *azureClient, now time.Time) (*sas.QueryParameters, error) {
 	credential, err := azblob.NewSharedKeyCredential(srcCli.cfg.Credential.AK, srcCli.cfg.Credential.SK)
 	if err != nil {
 		return nil, fmt.Errorf("storage: azure create shared key credential: %w", err)
@@ -136,11 +136,11 @@ func (a *AzureClient) signAccountSAS(srcCli *AzureClient, now time.Time) (*sas.Q
 	return &sasQueryParams, nil
 }
 
-func (a *AzureClient) getSASByUserDelegation(ctx context.Context, srcCli *AzureClient) (*sas.QueryParameters, error) {
+func (a *azureClient) getSASByUserDelegation(ctx context.Context, srcCli *azureClient) (*sas.QueryParameters, error) {
 	return a.signUserDelegationSAS(ctx, srcCli, time.Now())
 }
 
-func (a *AzureClient) signUserDelegationSAS(ctx context.Context, srcCli *AzureClient, now time.Time) (*sas.QueryParameters, error) {
+func (a *azureClient) signUserDelegationSAS(ctx context.Context, srcCli *azureClient, now time.Time) (*sas.QueryParameters, error) {
 	// Anchor in UTC: azblob/sas formats timestamps with a literal "Z" layout
 	// without converting local times, which would shift st/skt into the future
 	// on positive-offset hosts.
@@ -168,10 +168,10 @@ func (a *AzureClient) signUserDelegationSAS(ctx context.Context, srcCli *AzureCl
 	return &sasQueryParams, nil
 }
 
-func (a *AzureClient) Config() Config { return a.cfg }
+func (a *azureClient) Config() Config { return a.cfg }
 
-func (a *AzureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(*AzureClient)
+func (a *azureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
+	srcCli, ok := i.SrcCli.(*azureClient)
 	if !ok {
 		return fmt.Errorf("storage: azure copy object src client is not azure")
 	}
@@ -188,7 +188,7 @@ func (a *AzureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
 
 const _azureMaxSyncCopySize int64 = 256 * _MiB
 
-func (a *AzureClient) multipartCopyThreshold() int64 {
+func (a *azureClient) multipartCopyThreshold() int64 {
 	if a.cfg.MultipartCopyThresholdMiB > 0 {
 		threshold := a.cfg.MultipartCopyThresholdMiB * _MiB
 		// Azure CopyFromURL (synchronous copy) has a 256 MB limit,
@@ -201,7 +201,7 @@ func (a *AzureClient) multipartCopyThreshold() int64 {
 	return _azureMaxSyncCopySize
 }
 
-func (a *AzureClient) copyObject(ctx context.Context, srcCli *AzureClient, i CopyObjectInput) error {
+func (a *azureClient) copyObject(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
 	return retry.Do(ctx, func() error {
 		// Remove standard HTTPS port :443 from endpoint if present
 		endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
@@ -247,7 +247,7 @@ type azureBlockInfo struct {
 	index   int
 }
 
-func (a *AzureClient) multiPartCopy(ctx context.Context, srcCli *AzureClient, i CopyObjectInput) error {
+func (a *azureClient) multiPartCopy(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
 	parts, err := splitIntoParts(i.SrcAttr.Length)
 	if err != nil {
 		return fmt.Errorf("storage: azure split into parts: %w", err)
@@ -325,7 +325,7 @@ func (a *AzureClient) multiPartCopy(ctx context.Context, srcCli *AzureClient, i 
 	return nil
 }
 
-func (a *AzureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
+func (a *azureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	resp, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlobClient(key).
 		GetProperties(ctx, nil)
 	if err != nil {
@@ -335,7 +335,7 @@ func (a *AzureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, e
 	return ObjectAttr{Key: key, Length: *resp.ContentLength}, nil
 }
 
-func (a *AzureClient) GetObject(ctx context.Context, key string) (*Object, error) {
+func (a *azureClient) GetObject(ctx context.Context, key string) (*Object, error) {
 	blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(key)
 	resp, err := blobCli.DownloadStream(ctx, nil)
 	if err != nil {
@@ -350,7 +350,7 @@ func (a *AzureClient) GetObject(ctx context.Context, key string) (*Object, error
 	}, nil
 }
 
-func (a *AzureClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
+func (a *azureClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
 	if _, err := a.cli.UploadStream(ctx, a.cfg.Bucket, i.Key, i.Body, nil); err != nil {
 		return fmt.Errorf("storage: azure upload stream: %w", err)
 	}
@@ -391,7 +391,7 @@ func iteratePager[T any](ctx context.Context, yield func(ObjectAttr, error) bool
 // NewObjectIter constructs the pager lazily inside the sequence, so no
 // request is made until the range starts. The pager fetches pages
 // synchronously and keeps no background goroutine.
-func (a *AzureClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (a *azureClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		if recursive {
 			pager := a.cli.NewListBlobsFlatPager(a.cfg.Bucket, &azblob.ListBlobsFlatOptions{Prefix: new(prefix)})
@@ -421,7 +421,7 @@ func (a *AzureClient) NewObjectIter(ctx context.Context, prefix string, recursiv
 	}
 }
 
-func (a *AzureClient) DeleteObject(ctx context.Context, key string) error {
+func (a *azureClient) DeleteObject(ctx context.Context, key string) error {
 	if _, err := a.cli.DeleteBlob(ctx, a.cfg.Bucket, key, nil); err != nil {
 		return fmt.Errorf("storage: azure delete blob: %w", err)
 	}
@@ -432,13 +432,13 @@ func (a *AzureClient) DeleteObject(ctx context.Context, key string) error {
 // Azure Blob Batch takes at most 256 sub-requests per call.
 const _azureDeleteObjectsBatchSize = 256
 
-func (a *AzureClient) DeleteObjectsBatchSize() int { return _azureDeleteObjectsBatchSize }
+func (a *azureClient) DeleteObjectsBatchSize() int { return _azureDeleteObjectsBatchSize }
 
 // DeleteObjects deletes a batch of keys with one Blob Batch request
 // (POST ?restype=container&comp=batch). A key already gone counts as
 // deleted, so a per-key failure inside the 202 response is retried as the
 // whole batch without the already-deleted keys failing the retry.
-func (a *AzureClient) DeleteObjects(ctx context.Context, keys []string) error {
+func (a *azureClient) DeleteObjects(ctx context.Context, keys []string) error {
 	return retry.Do(ctx, func() error {
 		err := a.deleteObjects(ctx, keys)
 		if isAzureBatchDeleteUnsupported(err) {
@@ -451,7 +451,7 @@ func (a *AzureClient) DeleteObjects(ctx context.Context, keys []string) error {
 	})
 }
 
-func (a *AzureClient) deleteObjects(ctx context.Context, keys []string) error {
+func (a *azureClient) deleteObjects(ctx context.Context, keys []string) error {
 	containerCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket)
 	bb, err := containerCli.NewBatchBuilder()
 	if err != nil {
@@ -470,22 +470,13 @@ func (a *AzureClient) deleteObjects(ctx context.Context, keys []string) error {
 
 	var errs []error
 	for _, item := range resp.Responses {
-		if item.Error == nil || isBlobNotFound(item.Error) {
+		if item.Error == nil || bloberror.HasCode(item.Error, bloberror.BlobNotFound) {
 			continue
 		}
 		errs = append(errs, fmt.Errorf("storage: azure delete object %s: %w", lo.FromPtr(item.BlobName), item.Error))
 	}
 
 	return errors.Join(errs...)
-}
-
-// isBlobNotFound reports whether err is a BlobNotFound rejection, from either
-// a single DeleteBlob or one sub-response of a Blob Batch.
-func isBlobNotFound(err error) bool {
-	if azErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
-		return azErr.ErrorCode == string(bloberror.BlobNotFound)
-	}
-	return false
 }
 
 // isAzureBatchDeleteUnsupported reports whether err is a NotImplemented
@@ -500,7 +491,7 @@ func isAzureBatchDeleteUnsupported(err error) bool {
 	return false
 }
 
-func (a *AzureClient) BucketExist(ctx context.Context, _ string) (bool, error) {
+func (a *azureClient) BucketExist(ctx context.Context, _ string) (bool, error) {
 	_, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).
 		GetProperties(ctx, &container.GetPropertiesOptions{})
 	if err != nil {
@@ -513,7 +504,7 @@ func (a *AzureClient) BucketExist(ctx context.Context, _ string) (bool, error) {
 	return true, nil
 }
 
-func (a *AzureClient) CreateBucket(ctx context.Context) error {
+func (a *azureClient) CreateBucket(ctx context.Context) error {
 	_, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).Create(ctx, &azblob.CreateContainerOptions{})
 	if err != nil {
 		return fmt.Errorf("storage: azure create container: %w", err)

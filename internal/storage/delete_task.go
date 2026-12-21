@@ -15,6 +15,8 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
+const _deleteConcurrent = 10
+
 // DeletePrefixOpt configures a prefix deletion task and plan.
 type DeletePrefixOpt struct {
 	Cli    Client
@@ -27,14 +29,14 @@ type DeletePrefixOpt struct {
 }
 
 var (
-	_ task.Executor = (*DeletePrefixTask)(nil)
-	_ task.Metered  = (*DeletePrefixTask)(nil)
+	_ task.Executor = (*deletePrefixTask)(nil)
+	_ task.Metered  = (*deletePrefixTask)(nil)
 	_ task.Executor = (*cleanEmptyDirsTask)(nil)
 )
 
-// DeletePrefixTask discovers and deletes all objects under a storage prefix
+// deletePrefixTask discovers and deletes all objects under a storage prefix
 // while exposing live object counts through task.Metered.
-type DeletePrefixTask struct {
+type deletePrefixTask struct {
 	cli    Client
 	prefix string
 	sem    *semaphore.Weighted
@@ -46,13 +48,13 @@ type DeletePrefixTask struct {
 	logger *zap.Logger
 }
 
-// NewDeletePrefixTask constructs a DeletePrefixTask from opt.
-func NewDeletePrefixTask(opt DeletePrefixOpt) *DeletePrefixTask {
+// newDeletePrefixTask constructs a deletePrefixTask from opt.
+func newDeletePrefixTask(opt DeletePrefixOpt) *deletePrefixTask {
 	sem := opt.Sem
 	if sem == nil {
 		sem = semaphore.NewWeighted(_deleteConcurrent)
 	}
-	return &DeletePrefixTask{
+	return &deletePrefixTask{
 		cli:    opt.Cli,
 		prefix: opt.Prefix,
 		sem:    sem,
@@ -62,11 +64,11 @@ func NewDeletePrefixTask(opt DeletePrefixOpt) *DeletePrefixTask {
 
 // DeletePrefixPlan returns a task Node rooted at name that removes every
 // object under opt.Prefix. Flat object stores produce a single Metered leaf;
-// LocalClient chains a fast empty-directory cleanup leaf behind the object
+// localClient chains a fast empty-directory cleanup leaf behind the object
 // deletion barrier.
 func DeletePrefixPlan(name string, opt DeletePrefixOpt) task.Node {
-	delTask := NewDeletePrefixTask(opt)
-	if lc, ok := opt.Cli.(*LocalClient); ok && lc != nil {
+	delTask := newDeletePrefixTask(opt)
+	if lc, ok := opt.Cli.(*localClient); ok && lc != nil {
 		return task.Serial(name,
 			task.Leaf("delete-objects", delTask),
 			task.Leaf("clean-empty-dirs", newCleanEmptyDirsTask(lc, opt.Prefix)),
@@ -75,13 +77,37 @@ func DeletePrefixPlan(name string, opt DeletePrefixOpt) task.Node {
 	return task.Leaf(name, delTask)
 }
 
+// DeletePrefix deletes every object under prefix (and prunes empty directories
+// on localClient) in a single listing pass without launching a separate
+// progress-counting listing.
+func DeletePrefix(ctx context.Context, cli Client, prefix string) error {
+	if cli == nil {
+		return errors.New("storage: delete prefix: nil client")
+	}
+	if prefix == "" {
+		return errors.New("storage: delete prefix: prefix is empty")
+	}
+
+	if err := newDeletePrefixTask(DeletePrefixOpt{Cli: cli, Prefix: prefix}).deleteObjects(ctx); err != nil {
+		return err
+	}
+
+	if lc, ok := cli.(*localClient); ok && lc != nil {
+		if err := newCleanEmptyDirsTask(lc, prefix).Execute(ctx); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 type cleanEmptyDirsTask struct {
-	cli    *LocalClient
+	cli    *localClient
 	prefix string
 	logger *zap.Logger
 }
 
-func newCleanEmptyDirsTask(cli *LocalClient, prefix string) *cleanEmptyDirsTask {
+func newCleanEmptyDirsTask(cli *localClient, prefix string) *cleanEmptyDirsTask {
 	return &cleanEmptyDirsTask{
 		cli:    cli,
 		prefix: prefix,
@@ -101,7 +127,7 @@ func (t *cleanEmptyDirsTask) Execute(ctx context.Context) error {
 }
 
 // Meter reports live object discovery, deletion counts, and current sub-stage.
-func (t *DeletePrefixTask) Meter() task.Meter {
+func (t *deletePrefixTask) Meter() task.Meter {
 	done := t.deleted.Load()
 	exact := t.listingDone.Load()
 	total := max(t.discovered.Load(), done)
@@ -120,7 +146,7 @@ func (t *DeletePrefixTask) Meter() task.Meter {
 
 // Execute runs an unthrottled counting listing alongside the deletion stream so
 // the progress denominator locks in early without waiting on delete backpressure.
-func (t *DeletePrefixTask) Execute(ctx context.Context) error {
+func (t *deletePrefixTask) Execute(ctx context.Context) error {
 	if t.cli == nil {
 		return errors.New("storage: delete prefix: nil client")
 	}
@@ -137,13 +163,13 @@ func (t *DeletePrefixTask) Execute(ctx context.Context) error {
 	return g.Wait()
 }
 
-func (t *DeletePrefixTask) reset() {
+func (t *deletePrefixTask) reset() {
 	t.discovered.Store(0)
 	t.deleted.Store(0)
 	t.listingDone.Store(false)
 }
 
-func (t *DeletePrefixTask) countObjects(ctx context.Context) error {
+func (t *deletePrefixTask) countObjects(ctx context.Context) error {
 	for _, err := range t.cli.NewObjectIter(ctx, t.prefix, true) {
 		if err != nil {
 			return fmt.Errorf("storage: count prefix objects: %w", err)
@@ -154,7 +180,7 @@ func (t *DeletePrefixTask) countObjects(ctx context.Context) error {
 	return nil
 }
 
-func (t *DeletePrefixTask) deleteObjects(ctx context.Context) error {
+func (t *deletePrefixTask) deleteObjects(ctx context.Context) error {
 	if bd, ok := t.cli.(batchDeleter); ok {
 		switch err := t.deleteInBatches(ctx, bd); {
 		case err == nil:
@@ -173,7 +199,7 @@ func (t *DeletePrefixTask) deleteObjects(ctx context.Context) error {
 // one batched request deletes up to 1000 keys on S3 (256 on Azure), so keeping
 // one batch per prefix in flight avoids single-prefix rate-limit spikes while
 // still respecting Sem across concurrent tasks.
-func (t *DeletePrefixTask) deleteInBatches(ctx context.Context, bd batchDeleter) error {
+func (t *deletePrefixTask) deleteInBatches(ctx context.Context, bd batchDeleter) error {
 	batchSize := bd.DeleteObjectsBatchSize()
 	batch := make([]string, 0, batchSize)
 	for attr, err := range t.cli.NewObjectIter(ctx, t.prefix, true) {
@@ -199,7 +225,7 @@ func (t *DeletePrefixTask) deleteInBatches(ctx context.Context, bd batchDeleter)
 	return t.deleteBatch(ctx, bd, batch)
 }
 
-func (t *DeletePrefixTask) deleteBatch(ctx context.Context, bd batchDeleter, keys []string) error {
+func (t *deletePrefixTask) deleteBatch(ctx context.Context, bd batchDeleter, keys []string) error {
 	if err := t.sem.Acquire(ctx, 1); err != nil {
 		return fmt.Errorf("storage: delete prefix acquire semaphore: %w", err)
 	}
@@ -214,7 +240,7 @@ func (t *DeletePrefixTask) deleteBatch(ctx context.Context, bd batchDeleter, key
 	return nil
 }
 
-func (t *DeletePrefixTask) deletePerKey(ctx context.Context) error {
+func (t *deletePrefixTask) deletePerKey(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g, subCtx := errgroup.WithContext(ctx)

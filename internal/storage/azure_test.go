@@ -42,7 +42,7 @@ func TestAzureMultipartCopyThreshold(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cli := &AzureClient{cfg: Config{MultipartCopyThresholdMiB: tt.thresholdMiB}}
+			cli := &azureClient{cfg: Config{MultipartCopyThresholdMiB: tt.thresholdMiB}}
 			assert.Equal(t, tt.want, cli.multipartCopyThreshold())
 		})
 	}
@@ -114,8 +114,8 @@ type azureTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f azureTransportFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
 
-// newAzureBatchTestClient builds an AzureClient whose HTTP layer is fn.
-func newAzureBatchTestClient(t *testing.T, fn azureTransportFunc) *AzureClient {
+// newAzureBatchTestClient builds an azureClient whose HTTP layer is fn.
+func newAzureBatchTestClient(t *testing.T, fn azureTransportFunc) *azureClient {
 	t.Helper()
 	cred, err := azblob.NewSharedKeyCredential("account", base64.StdEncoding.EncodeToString([]byte("sk")))
 	require.NoError(t, err)
@@ -123,7 +123,7 @@ func newAzureBatchTestClient(t *testing.T, fn azureTransportFunc) *AzureClient {
 		ClientOptions: policy.ClientOptions{Transport: fn},
 	})
 	require.NoError(t, err)
-	return &AzureClient{cfg: Config{Bucket: "bucket"}, cli: cli}
+	return &azureClient{cfg: Config{Bucket: "bucket"}, cli: cli}
 }
 
 // azureBatchResponse renders a 202 Blob Batch response carrying parts.
@@ -276,7 +276,7 @@ func TestAzureSASUsesUTC(t *testing.T) {
 	nonUTC := time.Date(2026, 11, 25, 16, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 
 	t.Run("SharedKey", func(t *testing.T) {
-		cli := &AzureClient{
+		cli := &azureClient{
 			cfg: Config{
 				Credential: Credential{Type: Static, AK: "account", SK: azureSharedKey(), AzureAccountName: "account"},
 			},
@@ -326,7 +326,7 @@ func TestAzureSASUsesUTC(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		cli := &AzureClient{
+		cli := &azureClient{
 			cfg:    Config{Bucket: "milvus-bucket", Credential: Credential{Type: IAM, AzureAccountName: "account"}},
 			sasCli: svc,
 		}

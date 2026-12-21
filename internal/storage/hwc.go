@@ -14,11 +14,11 @@ import (
 	hwcRegion "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/iam/v3/region"
 )
 
-var _ aws.CredentialsProvider = (*HwcCredentialProvider)(nil)
+var _ aws.CredentialsProvider = (*hwcCredentialProvider)(nil)
 
-// HwcCredentialProvider implements aws.CredentialsProvider on top of an OBS
+// hwcCredentialProvider implements aws.CredentialsProvider on top of an OBS
 // temporary credential minted from the IAM token of the environment.
-type HwcCredentialProvider struct {
+type hwcCredentialProvider struct {
 	// mu guards the cached temporary credential: the AWS SDK resolves
 	// credentials from several goroutines.
 	mu sync.Mutex
@@ -32,7 +32,7 @@ type HwcCredentialProvider struct {
 // expires, then mints a fresh one over the network. The 2-minute lead keeps a
 // credential from dying mid-signature, and the cache keeps the mint rate at
 // one per roughly two hours instead of one per request.
-func (c *HwcCredentialProvider) Retrieve(_ context.Context) (aws.Credentials, error) {
+func (c *hwcCredentialProvider) Retrieve(_ context.Context) (aws.Credentials, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -56,12 +56,12 @@ func (c *HwcCredentialProvider) Retrieve(_ context.Context) (aws.Credentials, er
 	return c.awsValue(), nil
 }
 
-func (c *HwcCredentialProvider) isExpired() bool {
+func (c *hwcCredentialProvider) isExpired() bool {
 	now := time.Now().Add(time.Minute * 2) // prepare 2 minute get the new credential
 	return now.After(c.expireTime)
 }
 
-func (c *HwcCredentialProvider) awsValue() aws.Credentials {
+func (c *hwcCredentialProvider) awsValue() aws.Credentials {
 	return aws.Credentials{
 		AccessKeyID:     c.lastCred.Access,
 		SecretAccessKey: c.lastCred.Secret,
@@ -97,7 +97,7 @@ func newHwcCredProvider(cfg Config) (aws.CredentialsProvider, error) {
 		return nil, fmt.Errorf("storage: hwc parse temporary credential expire time: %w", err)
 	}
 
-	return &HwcCredentialProvider{iamClient: iamClient, expireTime: t, lastCred: cred}, nil
+	return &hwcCredentialProvider{iamClient: iamClient, expireTime: t, lastCred: cred}, nil
 }
 
 func retrieveTempCredential(iamClient *iam.IamClient) (*model.Credential, error) {
@@ -129,7 +129,7 @@ func retrieveTempCredential(iamClient *iam.IamClient) (*model.Credential, error)
 	return resp.Credential, nil
 }
 
-func NewHwcClient(ctx context.Context, cfg Config) (*S3Client, error) {
+func newHwcClient(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {
 	case IAM:

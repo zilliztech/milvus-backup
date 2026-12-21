@@ -18,16 +18,16 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
-var _ Client = (*GCPNativeClient)(nil)
+var _ Client = (*gcpNativeClient)(nil)
 
-type GCPNativeClient struct {
+type gcpNativeClient struct {
 	client *storage.Client
 
 	projectID string
 	cfg       Config
 }
 
-func (gcm *GCPNativeClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
+func (gcm *gcpNativeClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	wc := gcm.client.Bucket(gcm.cfg.Bucket).Object(i.Key).NewWriter(ctx)
@@ -39,8 +39,8 @@ func (gcm *GCPNativeClient) UploadObject(ctx context.Context, i UploadObjectInpu
 	return wc.Close()
 }
 
-func (gcm *GCPNativeClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(*GCPNativeClient)
+func (gcm *gcpNativeClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
+	srcCli, ok := i.SrcCli.(*gcpNativeClient)
 	if !ok {
 		return fmt.Errorf("storage: gcp native copy object only supports a gcp native source client")
 	}
@@ -55,7 +55,7 @@ func (gcm *GCPNativeClient) CopyObject(ctx context.Context, i CopyObjectInput) e
 	return nil
 }
 
-func (gcm *GCPNativeClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
+func (gcm *gcpNativeClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	obj := gcm.client.Bucket(gcm.cfg.Bucket).Object(key)
 	attrs, err := obj.Attrs(ctx)
 	if err != nil {
@@ -65,7 +65,7 @@ func (gcm *GCPNativeClient) HeadObject(ctx context.Context, key string) (ObjectA
 	return ObjectAttr{Key: key, Length: attrs.Size}, nil
 }
 
-func (gcm *GCPNativeClient) GetObject(ctx context.Context, key string) (*Object, error) {
+func (gcm *gcpNativeClient) GetObject(ctx context.Context, key string) (*Object, error) {
 	reader, err := gcm.client.Bucket(gcm.cfg.Bucket).Object(key).NewReader(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("storage: gcp native get object: %w", err)
@@ -74,7 +74,7 @@ func (gcm *GCPNativeClient) GetObject(ctx context.Context, key string) (*Object,
 	return &Object{Length: reader.Attrs.Size, Body: reader}, nil
 }
 
-func (gcm *GCPNativeClient) DeleteObject(ctx context.Context, key string) error {
+func (gcm *gcpNativeClient) DeleteObject(ctx context.Context, key string) error {
 	return retry.Do(ctx, func() error {
 		if err := gcm.client.Bucket(gcm.cfg.Bucket).Object(key).Delete(ctx); err != nil {
 			return fmt.Errorf("storage: gcp native delete object: %w", err)
@@ -86,7 +86,7 @@ func (gcm *GCPNativeClient) DeleteObject(ctx context.Context, key string) error 
 // NewObjectIter constructs the GCS object iterator lazily inside the
 // sequence, so no request is made until the range starts. It fetches pages
 // synchronously and keeps no background goroutine.
-func (gcm *GCPNativeClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (gcm *gcpNativeClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		delimiter := ""
 		if !recursive {
@@ -114,7 +114,7 @@ func (gcm *GCPNativeClient) NewObjectIter(ctx context.Context, prefix string, re
 	}
 }
 
-func (gcm *GCPNativeClient) BucketExist(ctx context.Context, _ string) (bool, error) {
+func (gcm *gcpNativeClient) BucketExist(ctx context.Context, _ string) (bool, error) {
 	bucket := gcm.client.Bucket(gcm.cfg.Bucket)
 	_, err := bucket.Attrs(ctx)
 	if err != nil {
@@ -127,14 +127,14 @@ func (gcm *GCPNativeClient) BucketExist(ctx context.Context, _ string) (bool, er
 	return true, nil
 }
 
-func (gcm *GCPNativeClient) CreateBucket(ctx context.Context) error {
+func (gcm *gcpNativeClient) CreateBucket(ctx context.Context) error {
 	if err := gcm.client.Bucket(gcm.cfg.Bucket).Create(ctx, gcm.projectID, nil); err != nil {
 		return fmt.Errorf("storage: gcp native create bucket: %w", err)
 	}
 	return nil
 }
 
-func (gcm *GCPNativeClient) Config() Config {
+func (gcm *gcpNativeClient) Config() Config {
 	return gcm.cfg
 }
 
@@ -168,7 +168,7 @@ func isStandardGCSEndpoint(endpoint string) bool {
 		host == "googleapis.com"
 }
 
-func newGCPNativeClient(ctx context.Context, cfg Config) (*GCPNativeClient, error) {
+func newGCPNativeClient(ctx context.Context, cfg Config) (*gcpNativeClient, error) {
 	// This client only knows how to read a service account key file. Say so
 	// here: without the check a missing path surfaces as a bare
 	// "storage: gcp native read credentials file: open :" from the read below.
@@ -215,7 +215,7 @@ func newGCPNativeClient(ctx context.Context, cfg Config) (*GCPNativeClient, erro
 		return nil, fmt.Errorf("storage: create gcp native client: %w", err)
 	}
 
-	return &GCPNativeClient{client: client, cfg: cfg, projectID: projectID}, nil
+	return &gcpNativeClient{client: client, cfg: cfg, projectID: projectID}, nil
 }
 
 func getProjectID(byts []byte) (string, error) {

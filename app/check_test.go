@@ -13,6 +13,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 const (
@@ -37,15 +38,15 @@ func newCheckUnderTest(grpc milvus.Grpc, milvusCli, backupCli storage.Client) *C
 // expectStoragesReadable teaches the mocks for the two connectivity checks
 // that run before the write-and-copy step: listing the Milvus root
 // recursively and listing the backup root non-recursively.
-func expectStoragesReadable(t *testing.T, milvusCli, backupCli *storage.MockClient, milvusFiles []storage.ObjectAttr) {
+func expectStoragesReadable(t *testing.T, milvusCli, backupCli *storagetest.MockClient, milvusFiles []storage.ObjectAttr) {
 	t.Helper()
 
 	milvusCli.EXPECT().
 		NewObjectIter(mock.Anything, milvusRoot+"/", true).
-		Return(storage.NewMockObjectIterator(milvusFiles))
+		Return(storagetest.NewMockObjectIterator(milvusFiles))
 	backupCli.EXPECT().
 		NewObjectIter(mock.Anything, backupRoot+"/", false).
-		Return(storage.NewMockObjectIterator(nil))
+		Return(storagetest.NewMockObjectIterator(nil))
 }
 
 // expectWriteAndCopy teaches the mocks for the write-and-copy step: one byte
@@ -56,7 +57,7 @@ func expectStoragesReadable(t *testing.T, milvusCli, backupCli *storage.MockClie
 // so both listings answer with one fixed object. The fixed key passes through
 // ExpectedDestObjects unchanged (it never contains the src prefix), so the
 // verify step finds exactly what it expects.
-func expectWriteAndCopy(t *testing.T, milvusCli, backupCli *storage.MockClient) {
+func expectWriteAndCopy(t *testing.T, milvusCli, backupCli *storagetest.MockClient) {
 	t.Helper()
 
 	milvusCli.EXPECT().UploadObject(mock.Anything, mock.Anything).Return(nil)
@@ -66,7 +67,7 @@ func expectWriteAndCopy(t *testing.T, milvusCli, backupCli *storage.MockClient) 
 	// One expectation per listing: each call gets a fresh sequence, so each
 	// listing sees its own objects regardless of how the mock evolves.
 	oneObject := func() iter.Seq2[storage.ObjectAttr, error] {
-		return storage.NewMockObjectIterator([]storage.ObjectAttr{{Key: "copied-object", Length: 1}})
+		return storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: "copied-object", Length: 1}})
 	}
 	milvusCli.EXPECT().
 		NewObjectIter(mock.Anything, mock.Anything, true).
@@ -92,8 +93,8 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
-		backupCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 		expectStoragesReadable(t, milvusCli, backupCli, []storage.ObjectAttr{
 			{Key: milvusRoot + "/db1/1.parquet", Length: 10},
 		})
@@ -113,8 +114,8 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
-		backupCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 		expectStoragesReadable(t, milvusCli, backupCli, nil)
 		expectWriteAndCopy(t, milvusCli, backupCli)
 
@@ -133,7 +134,7 @@ func TestCheckExecute(t *testing.T) {
 
 		// No storage expectations: an unexpected call would fail the mocks,
 		// so nothing past the first check may run.
-		uc := newCheckUnderTest(grpc, storage.NewMockClient(t), storage.NewMockClient(t))
+		uc := newCheckUnderTest(grpc, storagetest.NewMockClient(t), storagetest.NewMockClient(t))
 		err := uc.Execute(context.Background(), &bytes.Buffer{})
 
 		require.Error(t, err)
@@ -145,12 +146,12 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
 		milvusCli.EXPECT().
 			NewObjectIter(mock.Anything, milvusRoot+"/", true).
 			Return(errorSeq(errors.New("stat denied")))
 
-		uc := newCheckUnderTest(grpc, milvusCli, storage.NewMockClient(t))
+		uc := newCheckUnderTest(grpc, milvusCli, storagetest.NewMockClient(t))
 		err := uc.Execute(context.Background(), &bytes.Buffer{})
 
 		require.Error(t, err)
@@ -162,11 +163,11 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
 		milvusCli.EXPECT().
 			NewObjectIter(mock.Anything, milvusRoot+"/", true).
-			Return(storage.NewMockObjectIterator(nil))
-		backupCli := storage.NewMockClient(t)
+			Return(storagetest.NewMockObjectIterator(nil))
+		backupCli := storagetest.NewMockClient(t)
 		backupCli.EXPECT().
 			NewObjectIter(mock.Anything, backupRoot+"/", false).
 			Return(errorSeq(errors.New("bucket denied"))).
@@ -184,8 +185,8 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
-		backupCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 		expectStoragesReadable(t, milvusCli, backupCli, nil)
 		milvusCli.EXPECT().
 			UploadObject(mock.Anything, mock.Anything).
@@ -203,8 +204,8 @@ func TestCheckExecute(t *testing.T) {
 		grpc := milvus.NewMockGrpc(t)
 		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
 
-		milvusCli := storage.NewMockClient(t)
-		backupCli := storage.NewMockClient(t)
+		milvusCli := storagetest.NewMockClient(t)
+		backupCli := storagetest.NewMockClient(t)
 		expectStoragesReadable(t, milvusCli, backupCli, nil)
 		milvusCli.EXPECT().UploadObject(mock.Anything, mock.Anything).Return(nil)
 		milvusCli.EXPECT().Config().Return(storage.Config{}).Times(2)

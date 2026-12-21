@@ -104,10 +104,10 @@ func staticS3Cfg(bucket string) Config {
 	}
 }
 
-// newTestS3Client builds an S3Client whose requests run through the stub
+// newTestS3Client builds an s3Client whose requests run through the stub
 // round tripper. The config must carry a region so no GetBucketLocation
 // probe goes out; discovery has tests of its own.
-func newTestS3Client(t *testing.T, cfg Config, tr roundTripperFunc) *S3Client {
+func newTestS3Client(t *testing.T, cfg Config, tr roundTripperFunc) *s3Client {
 	t.Helper()
 
 	provider := staticS3CredProvider(cfg.Credential)
@@ -266,7 +266,7 @@ func TestCopyObjectEmbeddedError(t *testing.T) {
 	// The SDK's internal retries on the embedded error back off on a real
 	// clock; run the bubble on a fake one.
 	synctest.Test(t, func(t *testing.T) {
-		src := &S3Client{cfg: Config{Bucket: "src-bucket"}}
+		src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
 		var copyReqCount atomic.Int32
 		cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
@@ -293,7 +293,7 @@ func TestCopyObjectEmbeddedError(t *testing.T) {
 // TestCopyObject pins the happy path: a copy that returns a well-formed
 // CopyObjectResult succeeds, addressed by an escaped x-amz-copy-source.
 func TestCopyObject(t *testing.T) {
-	src := &S3Client{cfg: Config{Bucket: "src-bucket"}}
+	src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
 	var copySourceHeader string
 	cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
@@ -320,7 +320,7 @@ const _multipartUploadID = "upload-id-1"
 // TestMultiPartCopy pins the hand-written multipart copy against the stubbed
 // S3 flow: create, one UploadPartCopy per split part, then a complete request.
 func TestMultiPartCopy(t *testing.T) {
-	src := &S3Client{cfg: Config{Bucket: "src-bucket"}}
+	src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
 	var mu sync.Mutex
 	var ranges []string
@@ -371,7 +371,7 @@ func TestMultiPartCopy(t *testing.T) {
 // part instead of completing the upload with an invalid part.
 func TestCopyPartMissingETagRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := &S3Client{cfg: Config{Bucket: "src-bucket"}}
+		src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
 		var partReqCount atomic.Int32
 		var abortReqCount atomic.Int32

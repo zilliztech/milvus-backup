@@ -77,13 +77,13 @@ const (
 	_maxIdleConnsPerHost = 256
 )
 
-var _ Client = (*S3Client)(nil)
-var _ batchDeleter = (*S3Client)(nil)
+var _ Client = (*s3Client)(nil)
+var _ batchDeleter = (*s3Client)(nil)
 
-// S3Client implements Client against any S3-compatible API — AWS S3, MinIO,
+// s3Client implements Client against any S3-compatible API — AWS S3, MinIO,
 // self-hosted gateways, and the vendor endpoints of aliyun, tencent and hwc —
 // using aws-sdk-go-v2.
-type S3Client struct {
+type s3Client struct {
 	cfg Config
 
 	logger *zap.Logger
@@ -95,7 +95,7 @@ type S3Client struct {
 // newS3Client builds the client for the aws/s3/minio providers. Bucket
 // resolution follows the rule the minio client applied: AWS and GCS endpoints
 // resolve by virtual host, every other endpoint by path.
-func newS3Client(ctx context.Context, cfg Config) (*S3Client, error) {
+func newS3Client(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {
 	case IAM:
@@ -122,7 +122,7 @@ func newS3Client(ctx context.Context, cfg Config) (*S3Client, error) {
 // vendor constructors resolve their own credentials and pin the bucket
 // resolution style; the TLS/endpoint/checksum options and the region probe are
 // shared here. optFns exist for tests to swap the HTTP client.
-func newS3ClientWithCreds(ctx context.Context, cfg Config, provider aws.CredentialsProvider, usePathStyle bool, optFns ...func(*s3.Options)) (*S3Client, error) {
+func newS3ClientWithCreds(ctx context.Context, cfg Config, provider aws.CredentialsProvider, usePathStyle bool, optFns ...func(*s3.Options)) (*s3Client, error) {
 	opts, err := s3Options(cfg, provider, usePathStyle)
 	if err != nil {
 		return nil, err
@@ -153,7 +153,7 @@ func newS3ClientWithCreds(ctx context.Context, cfg Config, provider aws.Credenti
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 
-	return &S3Client{cfg: cfg, logger: logger, cli: cli, tm: tm}, nil
+	return &s3Client{cfg: cfg, logger: logger, cli: cli, tm: tm}, nil
 }
 
 func s3Options(cfg Config, provider aws.CredentialsProvider, usePathStyle bool) (s3.Options, error) {
@@ -343,7 +343,7 @@ func discoverRegion(ctx context.Context, cfg Config, opts s3.Options) (string, e
 
 // s3Backed is the capability CopyObject probes in the copy source: a client
 // served by the shared S3 adapter, exposing the config a server-side copy
-// needs (source bucket, provider). *S3Client satisfies it directly; the GCP
+// needs (source bucket, provider). *s3Client satisfies it directly; the GCP
 // wrapper re-declares it by hand because embedding the Client interface
 // hides every method outside Client's own set.
 type s3Backed interface {
@@ -351,18 +351,18 @@ type s3Backed interface {
 	s3Cfg() Config
 }
 
-func (c *S3Client) s3Cfg() Config { return c.cfg }
+func (c *s3Client) s3Cfg() Config { return c.cfg }
 
-func (c *S3Client) Config() Config { return c.cfg }
+func (c *s3Client) Config() Config { return c.cfg }
 
-func (c *S3Client) multipartCopyThreshold() int64 {
+func (c *s3Client) multipartCopyThreshold() int64 {
 	if c.cfg.MultipartCopyThresholdMiB > 0 {
 		return c.cfg.MultipartCopyThresholdMiB * _MiB
 	}
 	return 500 * _MiB
 }
 
-func (c *S3Client) CopyObject(ctx context.Context, i CopyObjectInput) error {
+func (c *s3Client) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	srcCli, ok := i.SrcCli.(s3Backed)
 	if !ok {
 		return fmt.Errorf("storage: s3 copy object only supports an s3-compatible source client")
@@ -387,7 +387,7 @@ func copySource(bucket, key string) string {
 	return u.EscapedPath()
 }
 
-func (c *S3Client) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
+func (c *s3Client) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
 	// The SDK detects the S3 "200 OK with an embedded <Error>" failure mode
 	// itself for every S3 operation and retries it inside the retryer.
 	_, err := c.cli.CopyObject(ctx, &s3.CopyObjectInput{
@@ -424,7 +424,7 @@ func newCopyPartInput(srcCfg Config, srcKey, destKey, uploadID string, part part
 	}
 }
 
-func (c *S3Client) copyPart(ctx context.Context, i copyPartInput) (types.CompletedPart, error) {
+func (c *s3Client) copyPart(ctx context.Context, i copyPartInput) (types.CompletedPart, error) {
 	var completed types.CompletedPart
 
 	c.logger.Debug("copy part", zap.Any("input", i))
@@ -471,7 +471,7 @@ func (c *S3Client) copyPart(ctx context.Context, i copyPartInput) (types.Complet
 // immediately and leave the already uploaded parts behind, billed until a bucket
 // lifecycle rule reaps them. So detach from the caller's cancellation and give the
 // abort its own deadline instead.
-func (c *S3Client) abortMultipartUpload(ctx context.Context, destKey, uploadID string) {
+func (c *s3Client) abortMultipartUpload(ctx context.Context, destKey, uploadID string) {
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), _abortTimeout)
 	defer cancel()
 
@@ -495,7 +495,7 @@ func (a sortableCompletedParts) Less(i, j int) bool {
 	return aws.ToInt32(a[i].PartNumber) < aws.ToInt32(a[j].PartNumber)
 }
 
-func (c *S3Client) multiPartCopy(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
+func (c *s3Client) multiPartCopy(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
 	parts, err := splitIntoParts(i.SrcAttr.Length)
 	if err != nil {
 		return fmt.Errorf("storage: %s split into parts: %w", c.cfg.Provider, err)
@@ -556,7 +556,7 @@ func (c *S3Client) multiPartCopy(ctx context.Context, srcCfg Config, i CopyObjec
 	return nil
 }
 
-func (c *S3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
+func (c *s3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	out, err := c.cli.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(c.cfg.Bucket),
 		Key:    aws.String(key),
@@ -570,7 +570,7 @@ func (c *S3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, erro
 	return ObjectAttr{Key: key, Length: aws.ToInt64(out.ContentLength)}, nil
 }
 
-func (c *S3Client) GetObject(ctx context.Context, key string) (*Object, error) {
+func (c *s3Client) GetObject(ctx context.Context, key string) (*Object, error) {
 	out, err := c.cli.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(c.cfg.Bucket),
 		Key:    aws.String(key),
@@ -582,7 +582,7 @@ func (c *S3Client) GetObject(ctx context.Context, key string) (*Object, error) {
 	return &Object{Length: aws.ToInt64(out.ContentLength), Body: out.Body}, nil
 }
 
-func (c *S3Client) UploadObject(ctx context.Context, i UploadObjectInput) error {
+func (c *s3Client) UploadObject(ctx context.Context, i UploadObjectInput) error {
 	var contentLength *int64
 	if i.Size > 0 {
 		contentLength = aws.Int64(i.Size)
@@ -605,7 +605,7 @@ func (c *S3Client) UploadObject(ctx context.Context, i UploadObjectInput) error 
 	return nil
 }
 
-func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
+func (c *s3Client) DeleteObject(ctx context.Context, key string) error {
 	// The SDK accepts any 2xx answer and rewrites a 200 OK with an embedded
 	// <Error> body into an error, so no per-backend salvage is needed here.
 	_, err := c.cli.DeleteObject(ctx, &s3.DeleteObjectInput{
@@ -619,12 +619,12 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 	return nil
 }
 
-func (c *S3Client) DeleteObjectsBatchSize() int { return _deleteObjectsBatchSize }
+func (c *s3Client) DeleteObjectsBatchSize() int { return _deleteObjectsBatchSize }
 
 // DeleteObjects deletes a batch of keys with one S3 DeleteObjects request. A
 // request-level failure (the whole batch rejected) and per-key failures inside
 // a 200 response both arrive on the returned error.
-func (c *S3Client) DeleteObjects(ctx context.Context, keys []string) error {
+func (c *s3Client) DeleteObjects(ctx context.Context, keys []string) error {
 	err := c.deleteObjects(ctx, keys)
 	if isBatchDeleteUnsupported(err) {
 		// A gateway without multi-object delete will never learn it, so tell
@@ -635,7 +635,7 @@ func (c *S3Client) DeleteObjects(ctx context.Context, keys []string) error {
 	return err
 }
 
-func (c *S3Client) deleteObjects(ctx context.Context, keys []string) error {
+func (c *s3Client) deleteObjects(ctx context.Context, keys []string) error {
 	ids := make([]types.ObjectIdentifier, len(keys))
 	for idx, key := range keys {
 		ids[idx] = types.ObjectIdentifier{Key: aws.String(key)}
@@ -692,7 +692,7 @@ func isNoSuchBucket(err error) bool {
 // after the objects of each page, like the minio client did: some callers
 // (Exist) only need to know that anything lives under a prefix, directories
 // included.
-func (c *S3Client) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (c *s3Client) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		input := &s3.ListObjectsV2Input{
 			Bucket: aws.String(c.cfg.Bucket),
@@ -729,7 +729,7 @@ func (c *S3Client) NewObjectIter(ctx context.Context, prefix string, recursive b
 // required S3 permissions. MaxKeys=1 avoids iterating the entire bucket,
 // which can timeout on large buckets, while preserving caller context
 // propagation.
-func (c *S3Client) BucketExist(ctx context.Context, prefix string) (bool, error) {
+func (c *s3Client) BucketExist(ctx context.Context, prefix string) (bool, error) {
 	_, err := c.cli.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(c.cfg.Bucket),
 		Prefix:  aws.String(prefix),
@@ -745,7 +745,7 @@ func (c *S3Client) BucketExist(ctx context.Context, prefix string) (bool, error)
 	return true, nil
 }
 
-func (c *S3Client) CreateBucket(ctx context.Context) error {
+func (c *s3Client) CreateBucket(ctx context.Context) error {
 	input := &s3.CreateBucketInput{Bucket: aws.String(c.cfg.Bucket)}
 	// us-east-1 rejects a location constraint; every other region requires one.
 	if region := c.cfg.Region; region != "" && region != "us-east-1" {

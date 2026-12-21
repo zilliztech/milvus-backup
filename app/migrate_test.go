@@ -13,7 +13,7 @@ import (
 	"github.com/zilliztech/milvus-backup/core/tasklet"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
-	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func newStubMigrateJob(store *jobstate.Store, taskID string, task tasklet.Tasklet) *MigrateJob {
@@ -76,7 +76,7 @@ func TestNewMigrateJob(t *testing.T) {
 	}
 
 	t.Run("RefusesWhenMetaUnreadable", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 
 		// The meta exist check fails, so the job is never registered.
 		cli.EXPECT().
@@ -93,7 +93,7 @@ func TestNewMigrateJob(t *testing.T) {
 	})
 
 	t.Run("RegistersWithBackupSize", func(t *testing.T) {
-		cli := storage.NewMockClient(t)
+		cli := storagetest.NewMockClient(t)
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1", Size: 1 << 30})
 

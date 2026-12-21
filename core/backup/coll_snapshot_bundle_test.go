@@ -12,6 +12,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/snapshotbundle"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 func newEnumerateTask(t *testing.T, cli storage.Client) *collSnapshotTask {
@@ -24,7 +25,7 @@ func newEnumerateTask(t *testing.T, cli storage.Client) *collSnapshotTask {
 }
 
 func TestEnumerateBundleFiles_LegacySegment(t *testing.T) {
-	cli := storage.NewMockClient(t)
+	cli := storagetest.NewMockClient(t)
 	cli.EXPECT().HeadObject(mock.Anything, "files/insert_log/1/2/1001/101/1").Return(storage.ObjectAttr{Length: 10}, nil)
 	// The same file stored under a URI form maps by both forms.
 	cli.EXPECT().HeadObject(mock.Anything, "files/stats_log/1/2/1001/101/2").Return(storage.ObjectAttr{Length: 20}, nil)
@@ -72,14 +73,14 @@ func TestEnumerateBundleFiles_LegacySegment(t *testing.T) {
 }
 
 func TestEnumerateBundleFiles_V3Segment(t *testing.T) {
-	cli := storage.NewMockClient(t)
+	cli := storagetest.NewMockClient(t)
 	segmentPrefix := "files/insert_log/1/2/1001/"
 	lobsPrefix := "files/insert_log/1/2/lobs/"
-	cli.EXPECT().NewObjectIter(mock.Anything, segmentPrefix, true).Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+	cli.EXPECT().NewObjectIter(mock.Anything, segmentPrefix, true).Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: "files/insert_log/1/2/1001/manifest", Length: 5},
 		{Key: "files/insert_log/1/2/1001/101/1.parquet", Length: 50},
 	}))
-	cli.EXPECT().NewObjectIter(mock.Anything, lobsPrefix, true).Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+	cli.EXPECT().NewObjectIter(mock.Anything, lobsPrefix, true).Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: "files/insert_log/1/2/lobs/101/_data/1.vx", Length: 500},
 	}))
 
@@ -116,10 +117,10 @@ func TestEnumerateBundleFiles_V3Segment(t *testing.T) {
 		NumOfRows:      10,
 		ManifestPath:   snapshotbundle.MarshalManifestPath("files/insert_log/1/2/1002", 3),
 	})
-	cli.EXPECT().NewObjectIter(mock.Anything, "files/insert_log/1/2/1002/", true).Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+	cli.EXPECT().NewObjectIter(mock.Anything, "files/insert_log/1/2/1002/", true).Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: "files/insert_log/1/2/1002/manifest", Length: 5},
 	}))
-	cli.EXPECT().NewObjectIter(mock.Anything, lobsPrefix, true).Return(storage.NewMockObjectIterator([]storage.ObjectAttr{
+	cli.EXPECT().NewObjectIter(mock.Anything, lobsPrefix, true).Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 		{Key: "files/insert_log/1/2/lobs/101/_data/1.vx", Length: 500},
 	}))
 
@@ -129,8 +130,8 @@ func TestEnumerateBundleFiles_V3Segment(t *testing.T) {
 }
 
 func TestEnumerateBundleFiles_V3WithoutManifestObjects(t *testing.T) {
-	cli := storage.NewMockClient(t)
-	cli.EXPECT().NewObjectIter(mock.Anything, "files/insert_log/1/2/1001/", true).Return(storage.NewMockObjectIterator(nil))
+	cli := storagetest.NewMockClient(t)
+	cli.EXPECT().NewObjectIter(mock.Anything, "files/insert_log/1/2/1001/", true).Return(storagetest.NewMockObjectIterator(nil))
 
 	task := newEnumerateTask(t, cli)
 	snapshot := &snapshotbundle.SnapshotData{
@@ -150,7 +151,7 @@ func TestEnumerateBundleFiles_V3WithoutManifestObjects(t *testing.T) {
 }
 
 func TestEnumerateBundleFiles_V3WithoutManifestPath(t *testing.T) {
-	task := newEnumerateTask(t, storage.NewMockClient(t))
+	task := newEnumerateTask(t, storagetest.NewMockClient(t))
 	snapshot := &snapshotbundle.SnapshotData{
 		Segments: []*datapb.SegmentDescription{{SegmentId: 1001, StorageVersion: 3}},
 	}

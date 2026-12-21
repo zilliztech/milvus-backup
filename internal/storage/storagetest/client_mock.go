@@ -2,13 +2,14 @@
 // github.com/vektra/mockery
 // template: testify
 
-package storage
+package storagetest
 
 import (
 	"context"
 	"iter"
 
 	mock "github.com/stretchr/testify/mock"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 // NewMockClient creates a new instance of MockClient. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -17,10 +18,19 @@ func NewMockClient(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockClient {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockClient{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -105,18 +115,18 @@ func (_c *MockClient_BucketExist_Call) RunAndReturn(run func(ctx context.Context
 }
 
 // Config provides a mock function for the type MockClient
-func (_mock *MockClient) Config() Config {
+func (_mock *MockClient) Config() storage.Config {
 	ret := _mock.Called()
 
 	if len(ret) == 0 {
 		panic("no return value specified for Config")
 	}
 
-	var r0 Config
-	if returnFunc, ok := ret.Get(0).(func() Config); ok {
+	var r0 storage.Config
+	if returnFunc, ok := ret.Get(0).(func() storage.Config); ok {
 		r0 = returnFunc()
 	} else {
-		r0 = ret.Get(0).(Config)
+		r0 = ret.Get(0).(storage.Config)
 	}
 	return r0
 }
@@ -138,18 +148,18 @@ func (_c *MockClient_Config_Call) Run(run func()) *MockClient_Config_Call {
 	return _c
 }
 
-func (_c *MockClient_Config_Call) Return(config Config) *MockClient_Config_Call {
+func (_c *MockClient_Config_Call) Return(config storage.Config) *MockClient_Config_Call {
 	_c.Call.Return(config)
 	return _c
 }
 
-func (_c *MockClient_Config_Call) RunAndReturn(run func() Config) *MockClient_Config_Call {
+func (_c *MockClient_Config_Call) RunAndReturn(run func() storage.Config) *MockClient_Config_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // CopyObject provides a mock function for the type MockClient
-func (_mock *MockClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
+func (_mock *MockClient) CopyObject(ctx context.Context, i storage.CopyObjectInput) error {
 	ret := _mock.Called(ctx, i)
 
 	if len(ret) == 0 {
@@ -157,7 +167,7 @@ func (_mock *MockClient) CopyObject(ctx context.Context, i CopyObjectInput) erro
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, CopyObjectInput) error); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, storage.CopyObjectInput) error); ok {
 		r0 = returnFunc(ctx, i)
 	} else {
 		r0 = ret.Error(0)
@@ -172,20 +182,20 @@ type MockClient_CopyObject_Call struct {
 
 // CopyObject is a helper method to define mock.On call
 //   - ctx context.Context
-//   - i CopyObjectInput
+//   - i storage.CopyObjectInput
 func (_e *MockClient_Expecter) CopyObject(ctx any, i any) *MockClient_CopyObject_Call {
 	return &MockClient_CopyObject_Call{Call: _e.mock.On("CopyObject", ctx, i)}
 }
 
-func (_c *MockClient_CopyObject_Call) Run(run func(ctx context.Context, i CopyObjectInput)) *MockClient_CopyObject_Call {
+func (_c *MockClient_CopyObject_Call) Run(run func(ctx context.Context, i storage.CopyObjectInput)) *MockClient_CopyObject_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 CopyObjectInput
+		var arg1 storage.CopyObjectInput
 		if args[1] != nil {
-			arg1 = args[1].(CopyObjectInput)
+			arg1 = args[1].(storage.CopyObjectInput)
 		}
 		run(
 			arg0,
@@ -200,7 +210,7 @@ func (_c *MockClient_CopyObject_Call) Return(err error) *MockClient_CopyObject_C
 	return _c
 }
 
-func (_c *MockClient_CopyObject_Call) RunAndReturn(run func(ctx context.Context, i CopyObjectInput) error) *MockClient_CopyObject_Call {
+func (_c *MockClient_CopyObject_Call) RunAndReturn(run func(ctx context.Context, i storage.CopyObjectInput) error) *MockClient_CopyObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -314,23 +324,23 @@ func (_c *MockClient_DeleteObject_Call) RunAndReturn(run func(ctx context.Contex
 }
 
 // GetObject provides a mock function for the type MockClient
-func (_mock *MockClient) GetObject(ctx context.Context, key string) (*Object, error) {
+func (_mock *MockClient) GetObject(ctx context.Context, key string) (*storage.Object, error) {
 	ret := _mock.Called(ctx, key)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetObject")
 	}
 
-	var r0 *Object
+	var r0 *storage.Object
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*Object, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*storage.Object, error)); ok {
 		return returnFunc(ctx, key)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *Object); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *storage.Object); ok {
 		r0 = returnFunc(ctx, key)
 	} else {
 		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*Object)
+			r0 = ret.Get(0).(*storage.Object)
 		}
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
@@ -371,33 +381,33 @@ func (_c *MockClient_GetObject_Call) Run(run func(ctx context.Context, key strin
 	return _c
 }
 
-func (_c *MockClient_GetObject_Call) Return(object *Object, err error) *MockClient_GetObject_Call {
+func (_c *MockClient_GetObject_Call) Return(object *storage.Object, err error) *MockClient_GetObject_Call {
 	_c.Call.Return(object, err)
 	return _c
 }
 
-func (_c *MockClient_GetObject_Call) RunAndReturn(run func(ctx context.Context, key string) (*Object, error)) *MockClient_GetObject_Call {
+func (_c *MockClient_GetObject_Call) RunAndReturn(run func(ctx context.Context, key string) (*storage.Object, error)) *MockClient_GetObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // HeadObject provides a mock function for the type MockClient
-func (_mock *MockClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
+func (_mock *MockClient) HeadObject(ctx context.Context, key string) (storage.ObjectAttr, error) {
 	ret := _mock.Called(ctx, key)
 
 	if len(ret) == 0 {
 		panic("no return value specified for HeadObject")
 	}
 
-	var r0 ObjectAttr
+	var r0 storage.ObjectAttr
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (ObjectAttr, error)); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (storage.ObjectAttr, error)); ok {
 		return returnFunc(ctx, key)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ObjectAttr); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) storage.ObjectAttr); ok {
 		r0 = returnFunc(ctx, key)
 	} else {
-		r0 = ret.Get(0).(ObjectAttr)
+		r0 = ret.Get(0).(storage.ObjectAttr)
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
 		r1 = returnFunc(ctx, key)
@@ -437,30 +447,30 @@ func (_c *MockClient_HeadObject_Call) Run(run func(ctx context.Context, key stri
 	return _c
 }
 
-func (_c *MockClient_HeadObject_Call) Return(objectAttr ObjectAttr, err error) *MockClient_HeadObject_Call {
+func (_c *MockClient_HeadObject_Call) Return(objectAttr storage.ObjectAttr, err error) *MockClient_HeadObject_Call {
 	_c.Call.Return(objectAttr, err)
 	return _c
 }
 
-func (_c *MockClient_HeadObject_Call) RunAndReturn(run func(ctx context.Context, key string) (ObjectAttr, error)) *MockClient_HeadObject_Call {
+func (_c *MockClient_HeadObject_Call) RunAndReturn(run func(ctx context.Context, key string) (storage.ObjectAttr, error)) *MockClient_HeadObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // NewObjectIter provides a mock function for the type MockClient
-func (_mock *MockClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
+func (_mock *MockClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[storage.ObjectAttr, error] {
 	ret := _mock.Called(ctx, prefix, recursive)
 
 	if len(ret) == 0 {
 		panic("no return value specified for NewObjectIter")
 	}
 
-	var r0 iter.Seq2[ObjectAttr, error]
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) iter.Seq2[ObjectAttr, error]); ok {
+	var r0 iter.Seq2[storage.ObjectAttr, error]
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) iter.Seq2[storage.ObjectAttr, error]); ok {
 		r0 = returnFunc(ctx, prefix, recursive)
 	} else {
 		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(iter.Seq2[ObjectAttr, error])
+			r0 = ret.Get(0).(iter.Seq2[storage.ObjectAttr, error])
 		}
 	}
 	return r0
@@ -502,18 +512,18 @@ func (_c *MockClient_NewObjectIter_Call) Run(run func(ctx context.Context, prefi
 	return _c
 }
 
-func (_c *MockClient_NewObjectIter_Call) Return(seq2 iter.Seq2[ObjectAttr, error]) *MockClient_NewObjectIter_Call {
+func (_c *MockClient_NewObjectIter_Call) Return(seq2 iter.Seq2[storage.ObjectAttr, error]) *MockClient_NewObjectIter_Call {
 	_c.Call.Return(seq2)
 	return _c
 }
 
-func (_c *MockClient_NewObjectIter_Call) RunAndReturn(run func(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error]) *MockClient_NewObjectIter_Call {
+func (_c *MockClient_NewObjectIter_Call) RunAndReturn(run func(ctx context.Context, prefix string, recursive bool) iter.Seq2[storage.ObjectAttr, error]) *MockClient_NewObjectIter_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // UploadObject provides a mock function for the type MockClient
-func (_mock *MockClient) UploadObject(ctx context.Context, i UploadObjectInput) error {
+func (_mock *MockClient) UploadObject(ctx context.Context, i storage.UploadObjectInput) error {
 	ret := _mock.Called(ctx, i)
 
 	if len(ret) == 0 {
@@ -521,7 +531,7 @@ func (_mock *MockClient) UploadObject(ctx context.Context, i UploadObjectInput) 
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, UploadObjectInput) error); ok {
+	if returnFunc, ok := ret.Get(0).(func(context.Context, storage.UploadObjectInput) error); ok {
 		r0 = returnFunc(ctx, i)
 	} else {
 		r0 = ret.Error(0)
@@ -536,20 +546,20 @@ type MockClient_UploadObject_Call struct {
 
 // UploadObject is a helper method to define mock.On call
 //   - ctx context.Context
-//   - i UploadObjectInput
+//   - i storage.UploadObjectInput
 func (_e *MockClient_Expecter) UploadObject(ctx any, i any) *MockClient_UploadObject_Call {
 	return &MockClient_UploadObject_Call{Call: _e.mock.On("UploadObject", ctx, i)}
 }
 
-func (_c *MockClient_UploadObject_Call) Run(run func(ctx context.Context, i UploadObjectInput)) *MockClient_UploadObject_Call {
+func (_c *MockClient_UploadObject_Call) Run(run func(ctx context.Context, i storage.UploadObjectInput)) *MockClient_UploadObject_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 UploadObjectInput
+		var arg1 storage.UploadObjectInput
 		if args[1] != nil {
-			arg1 = args[1].(UploadObjectInput)
+			arg1 = args[1].(storage.UploadObjectInput)
 		}
 		run(
 			arg0,
@@ -564,7 +574,7 @@ func (_c *MockClient_UploadObject_Call) Return(err error) *MockClient_UploadObje
 	return _c
 }
 
-func (_c *MockClient_UploadObject_Call) RunAndReturn(run func(ctx context.Context, i UploadObjectInput) error) *MockClient_UploadObject_Call {
+func (_c *MockClient_UploadObject_Call) RunAndReturn(run func(ctx context.Context, i storage.UploadObjectInput) error) *MockClient_UploadObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
