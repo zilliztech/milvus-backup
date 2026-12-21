@@ -155,20 +155,20 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	}
 	st.tracker.SetExecuting(files.totalBytes)
 
-	opt := storage.CopyObjectsOpt{
+	cpTask := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{
 		Src:       st.milvusStorage,
 		Dest:      st.backupStorage,
 		Attrs:     files.attrs,
 		Streaming: st.streaming,
 		Sem:       st.copySem,
-		TraceFn:   st.tracker.AddCopiedSize,
-	}
+	})
+	st.tracker.SetCopiedSource(cpTask.Copied)
 	// The copy itself logs nothing at info level — per-file output lives at
 	// debug in the copier — so both ends of the batch are logged here.
 	st.logger.Info("start to copy snapshot files",
 		zap.Int("file_count", len(files.attrs)),
 		zap.Int64("total_bytes", files.totalBytes))
-	if err := storage.NewCopyObjectsTask(opt).Execute(ctx); err != nil {
+	if err := cpTask.Execute(ctx); err != nil {
 		return fmt.Errorf("backup: copy snapshot files: %w", err)
 	}
 	st.logger.Info("copy snapshot files done")

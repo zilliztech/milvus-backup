@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -120,7 +121,9 @@ func TestRenderMigrate(t *testing.T) {
 			}()
 			synctest.Wait()
 
-			tracker.IncCopied(1 << 20)
+			var copied atomic.Int64
+			tracker.SetCopiedSource(copied.Load)
+			copied.Store(1 << 20)
 			tracker.SetCopyDone()
 			tracker.SetJobID("job-42")
 			tracker.SetSuccess()
@@ -201,8 +204,10 @@ func TestRenderMigrateEmitsFrames(t *testing.T) {
 			result <- err
 		}()
 
+		var copied atomic.Int64
+		tracker.SetCopiedSource(copied.Load)
 		for range 20 {
-			tracker.IncCopied(5 << 20)
+			copied.Add(5 << 20)
 			time.Sleep(50 * time.Millisecond)
 		}
 		tracker.SetCopyDone()

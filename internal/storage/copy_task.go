@@ -22,8 +22,6 @@ type CopyPrefixOpt struct {
 
 	Sem *semaphore.Weighted
 
-	TraceFn TraceFn
-
 	Streaming bool
 }
 
@@ -39,10 +37,16 @@ func NewCopyPrefixTask(opt CopyPrefixOpt) *CopyPrefixTask {
 	return &CopyPrefixTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming, copierOpt{traceFn: opt.TraceFn}),
+		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
 
 		logger: log.L().With(zap.String("src", opt.SrcPrefix), zap.String("dest", opt.DestPrefix)),
 	}
+}
+
+// Copied returns the number of effective bytes copied so far in the current or
+// most recent Execute run.
+func (c *CopyPrefixTask) Copied() int64 {
+	return c.copier.copied()
 }
 
 func (c *CopyPrefixTask) copy(ctx context.Context, src ObjectAttr) error {
@@ -58,6 +62,7 @@ func (c *CopyPrefixTask) copy(ctx context.Context, src ObjectAttr) error {
 
 func (c *CopyPrefixTask) Execute(ctx context.Context) error {
 	c.logger.Info("start copy prefix")
+	c.copier.reset()
 
 	// Derive a cancellable context so in-flight copies can be stopped when the
 	// loop bails early, then join them through the single Wait below.
@@ -117,8 +122,6 @@ type CopyObjectsOpt struct {
 
 	Sem *semaphore.Weighted
 
-	TraceFn TraceFn
-
 	Streaming bool
 }
 
@@ -132,11 +135,19 @@ func NewCopyObjectsTask(opt CopyObjectsOpt) *CopyObjectsTask {
 	return &CopyObjectsTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming, copierOpt{traceFn: opt.TraceFn}),
+		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
 	}
 }
 
+// Copied returns the number of effective bytes copied so far in the current or
+// most recent Execute run.
+func (c *CopyObjectsTask) Copied() int64 {
+	return c.copier.copied()
+}
+
 func (c *CopyObjectsTask) Execute(ctx context.Context) error {
+	c.copier.reset()
+
 	// shuffle to avoid hot region
 	mutable.Shuffle(c.opt.Attrs)
 

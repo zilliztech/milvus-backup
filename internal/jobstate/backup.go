@@ -197,13 +197,17 @@ func (t *backupCollTask) snapshot() BackupCollStatus {
 
 	var dml *BackupCollDMLStatus
 	if t.dml != nil {
+		var copiedSize int64
+		if t.dml.copiedFn != nil {
+			copiedSize = t.dml.copiedFn()
+		}
 		dml = &BackupCollDMLStatus{
 			State:        t.dml.state,
 			ErrorMessage: t.dml.errorMessage,
 			StartTime:    t.dml.startTime,
 			EndTime:      t.dml.endTime,
 			TotalSize:    t.dml.totalSize,
-			CopiedSize:   t.dml.copiedSize,
+			CopiedSize:   copiedSize,
 		}
 	}
 
@@ -224,8 +228,8 @@ type backupCollDMLTask struct {
 	startTime time.Time
 	endTime   time.Time
 
-	totalSize  int64
-	copiedSize int64
+	totalSize int64
+	copiedFn  func() int64
 }
 
 // BackupTracker is the write side of one backup job, minted by AddBackupTask
@@ -419,11 +423,11 @@ func (t *BackupCollDMLTracker) SetSuccess() {
 	t.coll.dml.endTime = time.Now()
 }
 
-// AddCopiedSize records n copied bytes. Its name takes the verb, not the
-// field: callers pass a delta, the tracker owns the accumulation.
-func (t *BackupCollDMLTracker) AddCopiedSize(size int64) {
+// SetCopiedSource attaches a pull reader for copied bytes. snapshot() evaluates
+// fn on demand so copy workers never lock the tracker per chunk.
+func (t *BackupCollDMLTracker) SetCopiedSource(fn func() int64) {
 	t.coll.mu.Lock()
 	defer t.coll.mu.Unlock()
 
-	t.coll.dml.copiedSize += size
+	t.coll.dml.copiedFn = fn
 }

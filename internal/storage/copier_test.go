@@ -41,77 +41,107 @@ func (s *stubStreamClient) UploadObject(_ context.Context, i UploadObjectInput) 
 
 func TestTrackReader_Read(t *testing.T) {
 	t.Run("ReadGTZero", func(t *testing.T) {
-		var traced []int64
-		tr := newTrackReader(bytes.NewReader([]byte("hello")), func(size int64) {
-			traced = append(traced, size)
-		})
+		var total atomic.Int64
+		tr := newTrackReader(bytes.NewReader([]byte("hello")), &total)
 
 		n, err := tr.Read(make([]byte, 10))
 		require.NoError(t, err)
 		assert.Equal(t, 5, n)
-		assert.Equal(t, []int64{5}, traced)
+		assert.EqualValues(t, 5, total.Load())
+		assert.EqualValues(t, 5, tr.attempt)
 	})
 
 	t.Run("ReadZero", func(t *testing.T) {
-		var called bool
-		tr := newTrackReader(bytes.NewReader([]byte("hello")), func(int64) {
-			called = true
-		})
+		var total atomic.Int64
+		tr := newTrackReader(bytes.NewReader([]byte("hello")), &total)
 
 		n, err := tr.Read(make([]byte, 0))
 		require.NoError(t, err)
 		assert.Zero(t, n)
-		assert.False(t, called)
+		assert.Zero(t, total.Load())
+		assert.Zero(t, tr.attempt)
 	})
 }
 
 func TestStreamingCopier_Copy(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	t.Run("RetriesAndRollsBackPartialAttemptBytes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			payload := []byte("hello streaming")
+			var closed atomic.Int32
+			var uploadAttempts atomic.Int32
+			var uploaded []byte
+			var uploadedSize int64
+
+			src := &stubStreamClient{
+				getFn: func(key string) (*Object, error) {
+					assert.Equal(t, "src/obj", key)
+					return &Object{
+						Length: int64(len(payload)),
+						Body:   &trackingReadCloser{Reader: bytes.NewReader(payload), closed: &closed},
+					}, nil
+				},
+			}
+
+			sc := &streamingCopier{src: src, logger: zap.NewNop()}
+			sc.dest = &stubStreamClient{
+				uploadFn: func(i UploadObjectInput) error {
+					assert.Equal(t, "dest/obj", i.Key)
+					uploadedSize = i.Size
+					if uploadAttempts.Add(1) == 1 {
+						_, err := io.ReadFull(i.Body, make([]byte, 5))
+						require.NoError(t, err)
+						assert.EqualValues(t, 5, sc.copied())
+						return errors.New("transient upload failure")
+					}
+					var err error
+					uploaded, err = io.ReadAll(i.Body)
+					return err
+				},
+			}
+
+			err := sc.copy(t.Context(), CopyAttr{
+				Src:     ObjectAttr{Key: "src/obj", Length: int64(len(payload))},
+				DestKey: "dest/obj",
+			})
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, uploadAttempts.Load())
+			assert.EqualValues(t, 2, closed.Load(), "every GetObject body must be closed across retries")
+			assert.Equal(t, payload, uploaded)
+			assert.Equal(t, int64(len(payload)), uploadedSize)
+			assert.Equal(t, int64(len(payload)), sc.copied())
+
+			sc.reset()
+			assert.Zero(t, sc.copied())
+		})
+	})
+
+	t.Run("RollsBackBytesWhenCanceledAfterPartialUpload", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
 		payload := []byte("hello streaming")
-		var closed atomic.Int32
-		var uploadAttempts atomic.Int32
-		var uploaded []byte
-		var uploadedSize int64
 
 		src := &stubStreamClient{
-			getFn: func(key string) (*Object, error) {
-				assert.Equal(t, "src/obj", key)
+			getFn: func(string) (*Object, error) {
 				return &Object{
 					Length: int64(len(payload)),
-					Body:   &trackingReadCloser{Reader: bytes.NewReader(payload), closed: &closed},
+					Body:   io.NopCloser(bytes.NewReader(payload)),
 				}, nil
 			},
 		}
 		dest := &stubStreamClient{
 			uploadFn: func(i UploadObjectInput) error {
-				assert.Equal(t, "dest/obj", i.Key)
-				uploadedSize = i.Size
-				if uploadAttempts.Add(1) == 1 {
-					return errors.New("transient upload failure")
-				}
-				var err error
-				uploaded, err = io.ReadAll(i.Body)
-				return err
+				_, err := io.ReadFull(i.Body, make([]byte, 6))
+				require.NoError(t, err)
+				cancel()
+				return ctx.Err()
 			},
 		}
+		sc := &streamingCopier{src: src, dest: dest, logger: zap.NewNop()}
 
-		var traced int64
-		sc := &streamingCopier{
-			src:    src,
-			dest:   dest,
-			logger: zap.NewNop(),
-			opt:    copierOpt{traceFn: func(size int64) { traced += size }},
-		}
-
-		err := sc.copy(t.Context(), CopyAttr{
+		err := sc.copy(ctx, CopyAttr{
 			Src:     ObjectAttr{Key: "src/obj", Length: int64(len(payload))},
 			DestKey: "dest/obj",
 		})
-		require.NoError(t, err)
-		assert.EqualValues(t, 2, uploadAttempts.Load())
-		assert.EqualValues(t, 2, closed.Load(), "every GetObject body must be closed across retries")
-		assert.Equal(t, payload, uploaded)
-		assert.Equal(t, int64(len(payload)), uploadedSize)
-		assert.Equal(t, int64(len(payload)), traced)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, sc.copied())
 	})
 }

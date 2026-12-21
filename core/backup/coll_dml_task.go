@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -525,8 +526,20 @@ func splitByPrefix(dir string, expected map[string]int64) map[string]map[string]
 
 func (dmlt *collDMLTask) backupSegmentsData(ctx context.Context, segments []*backuppb.SegmentBackupInfo) error {
 	dmlt.logger.Info("start to backup segments", zap.Int("segment_num", len(segments)))
+
+	tasks := make([]atomic.Pointer[storage.CopyObjectsTask], len(segments))
+	dmlt.tracker.SetCopiedSource(func() int64 {
+		var copied int64
+		for i := range tasks {
+			if t := tasks[i].Load(); t != nil {
+				copied += t.Copied()
+			}
+		}
+		return copied
+	})
+
 	g, subCtx := errgroup.WithContext(ctx)
-	for _, seg := range segments {
+	for i, seg := range segments {
 		if err := dmlt.throttling.SegSem.Acquire(ctx, 1); err != nil {
 			return fmt.Errorf("backup: acquire segment semaphore %w", err)
 		}
@@ -534,7 +547,7 @@ func (dmlt *collDMLTask) backupSegmentsData(ctx context.Context, segments []*bac
 		g.Go(func() error {
 			defer dmlt.throttling.SegSem.Release(1)
 
-			if err := dmlt.backupSegmentData(subCtx, seg); err != nil {
+			if err := dmlt.backupSegmentData(subCtx, seg, &tasks[i]); err != nil {
 				return fmt.Errorf("backup: copy segment %w", err)
 			}
 
@@ -607,7 +620,7 @@ func (dmlt *collDMLTask) deltaLogAttrs(seg *backuppb.SegmentBackupInfo) ([]stora
 	return attrs, nil
 }
 
-func (dmlt *collDMLTask) backupSegmentData(ctx context.Context, seg *backuppb.SegmentBackupInfo) error {
+func (dmlt *collDMLTask) backupSegmentData(ctx context.Context, seg *backuppb.SegmentBackupInfo, slot *atomic.Pointer[storage.CopyObjectsTask]) error {
 	dmlt.logger.Info("backup binlogs of segment", zap.Int64("segment_id", seg.GetSegmentId()))
 	insertAttrs, err := dmlt.insertLogsAttrs(seg)
 	if err != nil {
@@ -624,17 +637,14 @@ func (dmlt *collDMLTask) backupSegmentData(ctx context.Context, seg *backuppb.Se
 	attrs := make([]storage.CopyAttr, 0, len(insertAttrs)+len(deltaAttrs))
 	attrs = append(attrs, insertAttrs...)
 	attrs = append(attrs, deltaAttrs...)
-	opt := storage.CopyObjectsOpt{
+	cpTask := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{
 		Src:       dmlt.milvusStorage,
 		Dest:      dmlt.backupStorage,
 		Attrs:     attrs,
 		Streaming: dmlt.streaming,
 		Sem:       dmlt.throttling.CopySem,
-		TraceFn: func(size int64) {
-			dmlt.tracker.AddCopiedSize(size)
-		},
-	}
-	cpTask := storage.NewCopyObjectsTask(opt)
+	})
+	slot.Store(cpTask)
 	if err := cpTask.Execute(ctx); err != nil {
 		return fmt.Errorf("backup: copy bin logs %w", err)
 	}

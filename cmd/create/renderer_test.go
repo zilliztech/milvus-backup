@@ -290,12 +290,14 @@ func TestRenderBackup(t *testing.T) {
 			ddl.SetExecuting()
 			dml.SetFlushing()
 			dml.SetPrepare()
+			var copied atomic.Int64
+			dml.SetCopiedSource(copied.Load)
 			dml.SetExecuting(1 << 20)
 			time.Sleep(time.Millisecond)
 			synctest.Wait()
 
 			ddl.SetSuccess()
-			dml.AddCopiedSize(1 << 20)
+			copied.Store(1 << 20)
 			dml.SetSuccess()
 			tracker.SetSuccess()
 
@@ -381,9 +383,11 @@ func TestRenderBackupEmitsFrames(t *testing.T) {
 		ddl.SetExecuting()
 		dml.SetPrepare()
 		time.Sleep(50 * time.Millisecond)
+		var copied atomic.Int64
+		dml.SetCopiedSource(copied.Load)
 		dml.SetExecuting(100 << 20)
 		for range 10 {
-			dml.AddCopiedSize(10 << 20)
+			copied.Add(10 << 20)
 			time.Sleep(30 * time.Millisecond)
 		}
 		ddl.SetSuccess()

@@ -243,21 +243,15 @@ func (t *Task) copyToCloud(ctx context.Context) error {
 
 	srcPrefix := t.backupDir
 	destPrefix := t.volume.currentResp.resp.UploadPath
-	opt := storage.CopyPrefixOpt{
+	copyTask := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{
 		Src:        t.backupStorage,
 		Dest:       destCli,
 		SrcPrefix:  srcPrefix,
 		DestPrefix: destPrefix,
 		Sem:        t.copySem,
-
-		TraceFn: func(size int64) {
-			t.tracker.IncCopied(size)
-		},
-
-		Streaming: true,
-	}
-
-	copyTask := storage.NewCopyPrefixTask(opt)
+		Streaming:  true,
+	})
+	t.tracker.SetCopiedSource(copyTask.Copied)
 	if err := copyTask.Execute(ctx); err != nil {
 		return fmt.Errorf("migrate: copy to cloud %w", err)
 	}
