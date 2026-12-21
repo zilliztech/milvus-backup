@@ -146,13 +146,17 @@ type Client interface {
 	// CopyObject copy an object from src to dest, call on dest client.
 	// The implementation of CopyObject must directly use the copy API provided by the service provider,
 	CopyObject(ctx context.Context, i CopyObjectInput) error
-	// HeadObject determine if an object exists, and you have permission to access it.
+	// HeadObject determines if an object exists and you have permission to
+	// access it. A missing key returns an error wrapping ErrObjectNotFound.
 	HeadObject(ctx context.Context, key string) (ObjectAttr, error)
-	// GetObject get an object
+	// GetObject gets an object. A missing key returns an error wrapping
+	// ErrObjectNotFound.
 	GetObject(ctx context.Context, key string) (*Object, error)
 	// UploadObject stream upload an object
 	UploadObject(ctx context.Context, i UploadObjectInput) error
-	// DeleteObject delete an object
+	// DeleteObject deletes an object. Backends that report a missing key return
+	// an error wrapping ErrObjectNotFound; backends where single-key deletion is
+	// idempotent (such as S3) return nil.
 	DeleteObject(ctx context.Context, key string) error
 
 	// NewObjectIter returns an iterator over the objects sharing prefix, as a
@@ -183,6 +187,19 @@ type Client interface {
 	BucketExist(ctx context.Context, prefix string) (bool, error)
 	// CreateBucket create a bucket.
 	CreateBucket(ctx context.Context) error
+}
+
+// ErrObjectNotFound reports that the requested object key does not exist.
+// HeadObject, GetObject, and DeleteObject wrap it when the backend reports a
+// missing key, without conflating an absent bucket or denied access with a
+// missing object.
+var ErrObjectNotFound = errors.New("storage: object not found")
+
+func wrapObjectErr(op string, err error, notFound bool) error {
+	if notFound {
+		return fmt.Errorf("%w: %s: %w", ErrObjectNotFound, op, err)
+	}
+	return fmt.Errorf("storage: %s: %w", op, err)
 }
 
 // errBatchDeleteUnsupported marks a DeleteObjects rejection that retrying

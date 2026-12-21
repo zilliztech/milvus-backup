@@ -3,23 +3,40 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
-type stubCopyClient struct {
-	Client
-
-	calls []CopyObjectInput
-	err   error
+type trackingReadCloser struct {
+	io.Reader
+	closed *atomic.Int32
 }
 
-func (s *stubCopyClient) CopyObject(_ context.Context, i CopyObjectInput) error {
-	s.calls = append(s.calls, i)
-	return s.err
+func (r *trackingReadCloser) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+type stubStreamClient struct {
+	Client
+
+	getFn    func(key string) (*Object, error)
+	uploadFn func(i UploadObjectInput) error
+}
+
+func (s *stubStreamClient) GetObject(_ context.Context, key string) (*Object, error) {
+	return s.getFn(key)
+}
+
+func (s *stubStreamClient) UploadObject(_ context.Context, i UploadObjectInput) error {
+	return s.uploadFn(i)
 }
 
 func TestTrackReader_Read(t *testing.T) {
@@ -48,38 +65,53 @@ func TestTrackReader_Read(t *testing.T) {
 	})
 }
 
-func TestDirectCopier_Copy(t *testing.T) {
-	attr := CopyAttr{Src: ObjectAttr{Key: "a/b", Length: 5}, DestKey: "c/d"}
+func TestStreamingCopier_Copy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		payload := []byte("hello streaming")
+		var closed atomic.Int32
+		var uploadAttempts atomic.Int32
+		var uploaded []byte
+		var uploadedSize int64
 
-	t.Run("TracesOnSuccess", func(t *testing.T) {
-		src := &stubCopyClient{}
-		dest := &stubCopyClient{}
+		src := &stubStreamClient{
+			getFn: func(key string) (*Object, error) {
+				assert.Equal(t, "src/obj", key)
+				return &Object{
+					Length: int64(len(payload)),
+					Body:   &trackingReadCloser{Reader: bytes.NewReader(payload), closed: &closed},
+				}, nil
+			},
+		}
+		dest := &stubStreamClient{
+			uploadFn: func(i UploadObjectInput) error {
+				assert.Equal(t, "dest/obj", i.Key)
+				uploadedSize = i.Size
+				if uploadAttempts.Add(1) == 1 {
+					return errors.New("transient upload failure")
+				}
+				var err error
+				uploaded, err = io.ReadAll(i.Body)
+				return err
+			},
+		}
 
-		var traced []int64
-		dc := &directCopier{src: src, dest: dest, logger: zap.NewNop(), opt: copierOpt{
-			traceFn: func(size int64) { traced = append(traced, size) },
-		}}
+		var traced int64
+		sc := &streamingCopier{
+			src:    src,
+			dest:   dest,
+			logger: zap.NewNop(),
+			opt:    copierOpt{traceFn: func(size int64) { traced += size }},
+		}
 
-		in := CopyObjectInput{SrcCli: src, SrcAttr: attr.Src, DestKey: attr.DestKey}
-		require.NoError(t, dc.copy(context.Background(), attr))
-		assert.Equal(t, []CopyObjectInput{in}, dest.calls)
-		assert.Equal(t, []int64{5}, traced)
-	})
-
-	t.Run("ErrorDoesNotRetryOrTrace", func(t *testing.T) {
-		src := &stubCopyClient{}
-		dest := &stubCopyClient{err: assert.AnError}
-
-		var called bool
-		dc := &directCopier{src: src, dest: dest, logger: zap.NewNop(), opt: copierOpt{
-			traceFn: func(int64) { called = true },
-		}}
-
-		in := CopyObjectInput{SrcCli: src, SrcAttr: attr.Src, DestKey: attr.DestKey}
-		// Transient retries live in the SDK retryer, not in the copier.
-		err := dc.copy(context.Background(), attr)
-		assert.ErrorContains(t, err, "copy object")
-		assert.Equal(t, []CopyObjectInput{in}, dest.calls)
-		assert.False(t, called)
+		err := sc.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: "src/obj", Length: int64(len(payload))},
+			DestKey: "dest/obj",
+		})
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, uploadAttempts.Load())
+		assert.EqualValues(t, 2, closed.Load(), "every GetObject body must be closed across retries")
+		assert.Equal(t, payload, uploaded)
+		assert.Equal(t, int64(len(payload)), uploadedSize)
+		assert.Equal(t, int64(len(payload)), traced)
 	})
 }

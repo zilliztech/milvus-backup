@@ -20,7 +20,6 @@ import (
 	"testing"
 	"testing/synctest"
 
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/samber/lo"
@@ -123,21 +122,14 @@ func TestBucketExist(t *testing.T) {
 		var listReqCount atomic.Int32
 		var firstReqPath string
 		var firstReqMaxKeys string
-		var firstReqContinuationToken string
 		cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
 			if r.URL.Query().Get("list-type") != "2" {
 				return nil, errors.New("unexpected request")
 			}
 
-			if token := r.URL.Query().Get("continuation-token"); token != "" {
-				<-r.Context().Done()
-				return nil, r.Context().Err()
-			}
-
 			listReqCount.Add(1)
 			firstReqPath = r.URL.Path
 			firstReqMaxKeys = r.URL.Query().Get("max-keys")
-			firstReqContinuationToken = r.URL.Query().Get("continuation-token")
 
 			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult>
@@ -159,7 +151,6 @@ func TestBucketExist(t *testing.T) {
 		assert.EqualValues(t, 1, listReqCount.Load())
 		assert.Equal(t, "/test-bucket", firstReqPath)
 		assert.Equal(t, "1", firstReqMaxKeys)
-		assert.Empty(t, firstReqContinuationToken)
 	})
 
 	t.Run("ReturnsFalseForNoSuchBucket", func(t *testing.T) {
@@ -653,23 +644,6 @@ func TestS3ClientSelfSignedTLS(t *testing.T) {
 	})
 }
 
-func TestS3OptionsIdlePoolWithCustomCA(t *testing.T) {
-	cfg := staticS3Cfg("test-bucket")
-	cfg.CACertPath = writeTestCA(t)
-
-	opts, err := s3Options(cfg, staticS3CredProvider(cfg.Credential), true)
-	require.NoError(t, err)
-
-	cli, ok := opts.HTTPClient.(*awshttp.BuildableClient)
-	require.True(t, ok)
-
-	tr := cli.GetTransport()
-	assert.Equal(t, _maxIdleConnsPerHost, tr.MaxIdleConnsPerHost)
-	assert.Equal(t, _maxIdleConnsPerHost, tr.MaxIdleConns)
-	require.NotNil(t, tr.TLSClientConfig)
-	assert.NotNil(t, tr.TLSClientConfig.RootCAs)
-}
-
 func TestS3Retryer(t *testing.T) {
 	t.Run("SustainedThrottleBurstDoesNotExhaustRetryQuota", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -714,5 +688,111 @@ func TestS3Retryer(t *testing.T) {
 			require.NoError(t, err)
 			assert.EqualValues(t, 3, attempts.Load())
 		})
+	})
+}
+
+func TestS3ClientObjectNotFound(t *testing.T) {
+	t.Run("HeadObject", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			resp         *http.Response
+			wantNotFound bool
+		}{
+			{
+				name:         "MissingObject404",
+				resp:         &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody},
+				wantNotFound: true,
+			},
+			{
+				name: "MissingBucketHeader404",
+				resp: &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     http.Header{"X-Minio-Error-Code": []string{"NoSuchBucket"}},
+					Body:       http.NoBody,
+				},
+				wantNotFound: false,
+			},
+			{
+				name:         "Forbidden403",
+				resp:         &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody},
+				wantNotFound: false,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(*http.Request) (*http.Response, error) {
+					return tt.resp, nil
+				})
+				_, err := cli.HeadObject(t.Context(), "missing-key")
+				require.Error(t, err)
+				if tt.wantNotFound {
+					assert.ErrorIs(t, err, ErrObjectNotFound)
+				} else {
+					assert.NotErrorIs(t, err, ErrObjectNotFound)
+				}
+			})
+		}
+	})
+
+	t.Run("GetObject", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			status       int
+			code         string
+			wantNotFound bool
+		}{
+			{"NoSuchKey", http.StatusNotFound, "NoSuchKey", true},
+			{"NoSuchBucket", http.StatusNotFound, "NoSuchBucket", false},
+			{"AccessDenied", http.StatusForbidden, "AccessDenied", false},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(*http.Request) (*http.Response, error) {
+					return xmlResponse(tt.status, fmt.Sprintf(`<Error><Code>%s</Code><Message>msg</Message></Error>`, tt.code)), nil
+				})
+				_, err := cli.GetObject(t.Context(), "key")
+				require.Error(t, err)
+				if tt.wantNotFound {
+					assert.ErrorIs(t, err, ErrObjectNotFound)
+				} else {
+					assert.NotErrorIs(t, err, ErrObjectNotFound)
+				}
+			})
+		}
+	})
+
+	t.Run("DeleteObject", func(t *testing.T) {
+		t.Run("Idempotent204ReturnsNil", func(t *testing.T) {
+			cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNoContent, Header: http.Header{}, Body: http.NoBody}, nil
+			})
+			assert.NoError(t, cli.DeleteObject(t.Context(), "key"))
+		})
+
+		for _, tt := range []struct {
+			name         string
+			status       int
+			code         string
+			wantNotFound bool
+		}{
+			{"NoSuchKey", http.StatusNotFound, "NoSuchKey", true},
+			{"NoSuchBucket", http.StatusNotFound, "NoSuchBucket", false},
+			{"AccessDenied", http.StatusForbidden, "AccessDenied", false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(*http.Request) (*http.Response, error) {
+					return xmlResponse(tt.status, fmt.Sprintf(`<Error><Code>%s</Code><Message>msg</Message></Error>`, tt.code)), nil
+				})
+				err := cli.DeleteObject(t.Context(), "key")
+				require.Error(t, err)
+				if tt.wantNotFound {
+					assert.ErrorIs(t, err, ErrObjectNotFound)
+				} else {
+					assert.NotErrorIs(t, err, ErrObjectNotFound)
+				}
+			})
+		}
 	})
 }

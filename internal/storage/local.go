@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -72,7 +73,7 @@ func (l *localClient) CopyObject(_ context.Context, i CopyObjectInput) error {
 func (l *localClient) HeadObject(_ context.Context, key string) (ObjectAttr, error) {
 	info, err := os.Stat(key)
 	if err != nil {
-		return ObjectAttr{}, fmt.Errorf("storage: local head object: %w", err)
+		return ObjectAttr{}, wrapObjectErr("local head object", err, errors.Is(err, fs.ErrNotExist))
 	}
 
 	return ObjectAttr{Key: key, Length: info.Size()}, nil
@@ -81,12 +82,12 @@ func (l *localClient) HeadObject(_ context.Context, key string) (ObjectAttr, err
 func (l *localClient) GetObject(_ context.Context, key string) (*Object, error) {
 	info, err := os.Stat(key)
 	if err != nil {
-		return nil, fmt.Errorf("storage: local get object: %w", err)
+		return nil, wrapObjectErr("local get object", err, errors.Is(err, fs.ErrNotExist))
 	}
 
 	f, err := os.Open(key)
 	if err != nil {
-		return nil, fmt.Errorf("storage: local get object: %w", err)
+		return nil, wrapObjectErr("local get object", err, errors.Is(err, fs.ErrNotExist))
 	}
 
 	return &Object{Length: info.Size(), Body: f}, nil
@@ -201,7 +202,7 @@ func listNonRecursive(prefix string) ([]ObjectAttr, error) {
 
 func (l *localClient) DeleteObject(_ context.Context, key string) error {
 	if err := os.Remove(key); err != nil {
-		return fmt.Errorf("storage: local delete object: %w", err)
+		return wrapObjectErr("local delete object", err, errors.Is(err, fs.ErrNotExist))
 	}
 	return nil
 }

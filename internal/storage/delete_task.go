@@ -264,7 +264,7 @@ func (t *deletePrefixTask) deletePerKey(ctx context.Context) error {
 			defer t.sem.Release(1)
 
 			t.logger.Debug("delete object", zap.String("key", attr.Key))
-			if err := t.cli.DeleteObject(subCtx, attr.Key); err != nil {
+			if err := t.cli.DeleteObject(subCtx, attr.Key); err != nil && !errors.Is(err, ErrObjectNotFound) {
 				return err
 			}
 			t.deleted.Add(1)

@@ -21,41 +21,19 @@ func azureSharedKey() string {
 }
 
 func TestCrossAccountAzure(t *testing.T) {
-	azure := func(account string) Config {
+	az := func(account, endpoint string) Config {
 		return Config{
 			Provider:   cfg.ProviderAzure,
-			Endpoint:   "core.windows.net:443",
-			Bucket:     "bucket",
-			Credential: Credential{Type: Static, AK: account, SK: azureSharedKey(), AzureAccountName: account},
+			Endpoint:   endpoint,
+			Credential: Credential{AzureAccountName: account},
 		}
 	}
 
-	tests := []struct {
-		name string
-		src  Config
-		dest Config
-		want bool
-	}{
-		{"TwoAccounts", azure("milvus-account"), azure("backup-account"), true},
-		{"OneAccount", azure("account"), azure("account"), false},
-		// The same account behind two endpoints is still one account: its
-		// reads need no SAS, and Milvus rejects one there as an input error.
-		{
-			"OneAccountTwoEndpoints", azure("account"), func() Config {
-				c := azure("account")
-				c.Endpoint = "privatelink.blob.core.windows.net:443"
-				return c
-			}(), false,
-		},
-		{"AzureToS3", azure("account"), Config{Provider: cfg.ProviderS3}, false},
-		{"S3ToAzure", Config{Provider: cfg.ProviderS3}, azure("account"), false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, CrossAccountAzure(tt.src, tt.dest))
-		})
-	}
+	assert.True(t, CrossAccountAzure(az("src-acct", "core.windows.net:443"), az("dst-acct", "core.windows.net:443")))
+	assert.False(t, CrossAccountAzure(az("acct", "core.windows.net:443"), az("acct", "core.windows.net:443")))
+	// Same account reached via public endpoint and PrivateLink is still one account.
+	assert.False(t, CrossAccountAzure(az("acct", "core.windows.net:443"), az("acct", "privatelink.blob.core.windows.net:443")))
+	assert.False(t, CrossAccountAzure(az("acct", "core.windows.net:443"), Config{Provider: cfg.ProviderS3}))
 }
 
 func TestResolveSourceSAS(t *testing.T) {

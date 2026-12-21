@@ -9,9 +9,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+
+	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
 type mapStore struct {
@@ -219,4 +223,45 @@ func TestPrepareBundleKeepsSourceFormatVersion(t *testing.T) {
 	require.Len(t, snapshot.Segments, 2)
 	// A V4 bundle keeps writing raw binary manifests: only V6+ uses OCF.
 	assert.False(t, bytes.HasPrefix(store.objects["bundle/snapshots/457/manifests/123/1001.avro"], []byte(ocfMagic)))
+}
+
+func TestStorageStoreObjectNotFound(t *testing.T) {
+	t.Run("ReadMapsStorageNotFoundWithoutHeadObject", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().
+			GetObject(mock.Anything, "bundle/missing.json").
+			Return(nil, fmt.Errorf("s3: %w", storage.ErrObjectNotFound))
+
+		_, err := NewStorageStore(cli).Read(t.Context(), "bundle/missing.json")
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+	})
+
+	t.Run("ReadDoesNotMisclassifyOtherErrorsAsNotFound", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().
+			GetObject(mock.Anything, "bundle/denied.json").
+			Return(nil, assert.AnError)
+
+		_, err := NewStorageStore(cli).Read(t.Context(), "bundle/denied.json")
+		require.ErrorIs(t, err, assert.AnError)
+		assert.NotErrorIs(t, err, ErrObjectNotFound)
+	})
+
+	t.Run("RemoveTreatsNotFoundAsIdempotent", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().
+			DeleteObject(mock.Anything, "bundle/staging.json").
+			Return(fmt.Errorf("local: %w", storage.ErrObjectNotFound))
+
+		assert.NoError(t, NewStorageStore(cli).Remove(t.Context(), "bundle/staging.json"))
+	})
+
+	t.Run("RemoveSurfacesOtherErrors", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().
+			DeleteObject(mock.Anything, "bundle/staging.json").
+			Return(assert.AnError)
+
+		assert.ErrorIs(t, NewStorageStore(cli).Remove(t.Context(), "bundle/staging.json"), assert.AnError)
+	})
 }
