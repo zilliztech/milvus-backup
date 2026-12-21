@@ -13,7 +13,6 @@ var Default = sync.OnceValue(NewStore)
 func NewStore() *Store {
 	return &Store{
 		restoreTask:        make(map[string]*restoreTask),
-		migrateTask:        make(map[string]*migrateTask),
 		backupTask:         make(map[string]*backupTask),
 		backupNameBackupID: make(map[string]string),
 	}
@@ -26,9 +25,6 @@ type Store struct {
 
 	// restoreID -> restoreTask
 	restoreTask map[string]*restoreTask
-
-	// migrateID -> migrateTask
-	migrateTask map[string]*migrateTask
 
 	// backupID -> backupTask
 	backupTask map[string]*backupTask

@@ -33,7 +33,6 @@ type AsyncJob[Status any] interface {
 	Wait(ctx context.Context) (Status, error)
 }
 
-var _ AsyncJob[jobstate.MigrateStatus] = (*MigrateJob)(nil)
 var _ AsyncJob[jobstate.BackupStatus] = (*BackupJob)(nil)
 var _ AsyncJob[jobstate.RestoreStatus] = (*RestoreJob)(nil)
 var _ AsyncJob[jobstate.RestoreStatus] = (*RestoreSecondaryJob)(nil)

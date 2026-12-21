@@ -10,106 +10,94 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
-	"github.com/zilliztech/milvus-backup/core/tasklet"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-func newStubMigrateJob(store *jobstate.Store, taskID string, task tasklet.Tasklet) *MigrateJob {
-	tracker := store.AddMigrateTask(taskID, 0)
-	return &MigrateJob{task: task, tracker: tracker, done: make(chan struct{})}
+type stubCloudClient struct {
+	applyFn   func(ctx context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error)
+	migrateFn func(ctx context.Context, source cloud.Source, dest cloud.Destination) (string, error)
 }
 
-func TestMigrateJobRun(t *testing.T) {
-	t.Run("SuccessSettlesTheStatus", func(t *testing.T) {
-		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubTasklet{})
-
-		// Run is fire-and-forget; the outcome is read back through Wait.
-		job.Run(context.Background())
-		status, err := job.Wait(context.Background())
-		require.NoError(t, err)
-		assert.Equal(t, jobstate.MigrateStateSuccess, status.State)
-		assert.False(t, status.EndTime.IsZero())
-		assert.True(t, status.Terminal())
-
-		// The store sees the same settlement the Wait answered with.
-		stored, err := store.GetMigrateTask("task-1")
-		require.NoError(t, err)
-		assert.Equal(t, jobstate.MigrateStateSuccess, stored.State)
-	})
-
-	t.Run("FailureLandsInTheStatus", func(t *testing.T) {
-		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubTasklet{err: errors.New("boom")})
-
-		job.Run(context.Background())
-		status, err := job.Wait(context.Background())
-		require.NoError(t, err)
-		assert.Equal(t, jobstate.MigrateStateFail, status.State)
-		assert.Equal(t, "boom", status.ErrorMessage)
-		assert.False(t, status.EndTime.IsZero())
-		assert.True(t, status.Terminal())
-	})
+func (s *stubCloudClient) ApplyVolume(ctx context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error) {
+	return s.applyFn(ctx, clusterID, dir)
 }
 
-func TestMigrateJobWait(t *testing.T) {
-	t.Run("StopsWhenContextCanceled", func(t *testing.T) {
-		store := jobstate.NewStore()
-		job := newStubMigrateJob(store, "task-1", stubTasklet{})
-
-		// The job never runs, so only the context can release the wait.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		_, err := job.Wait(ctx)
-		assert.ErrorIs(t, err, context.Canceled)
-	})
+func (s *stubCloudClient) Migrate(ctx context.Context, source cloud.Source, dest cloud.Destination) (string, error) {
+	return s.migrateFn(ctx, source, dest)
 }
 
-func TestNewMigrateJob(t *testing.T) {
+func TestStartMigrate(t *testing.T) {
 	migrateParams := func() *cfg.Config {
 		var params cfg.Config
 		params.Backup.Storage.RootPath.Val = "root"
+		params.Transfer.Concurrency.Val = 2
 		return &params
 	}
 
 	t.Run("RefusesWhenMetaUnreadable", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
-
-		// The meta exist check fails, so the job is never registered.
 		cli.EXPECT().
 			NewObjectIter(mock.Anything, "root/backup1/meta/full_meta.json", false).
 			Return(errorSeq(errors.New("stat denied")))
 
-		store := jobstate.NewStore()
-		_, err := newMigrateJob(context.Background(), store, nil, cli, migrateParams(),
+		mgr := task.NewManager()
+		_, err := startMigrate(context.Background(), mgr, nil, cli, migrateParams(),
 			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
 
 		assert.ErrorContains(t, err, "stat denied")
-		_, err = store.GetMigrateTask("task-1")
-		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+		_, err = mgr.Snapshot("task-1")
+		assert.ErrorIs(t, err, task.ErrNotFound)
 	})
 
-	t.Run("RegistersWithBackupSize", func(t *testing.T) {
+	t.Run("RefusesDuplicateNameInFlight", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
 		expectFullMeta(t, cli, "root/backup1",
-			&backuppb.BackupInfo{Id: "a", Name: "backup1", Size: 1 << 30})
+			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
-		store := jobstate.NewStore()
-		job, err := newMigrateJob(context.Background(), store, nil, cli, migrateParams(),
+		mgr := task.NewManager()
+		gate := make(chan struct{})
+		defer close(gate)
+
+		existingTree, err := task.NewTree(task.LeafFunc("backup1", func(context.Context) error {
+			<-gate
+			return nil
+		}))
+		require.NoError(t, err)
+		require.NoError(t, mgr.Submit("task-0", existingTree, task.WithExclusiveKey("backup:backup1")))
+
+		_, err = startMigrate(context.Background(), mgr, nil, cli, migrateParams(),
+			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
+		assert.ErrorIs(t, err, task.ErrConflict)
+		assert.ErrorContains(t, err, "backup1")
+	})
+
+	t.Run("SubmitsTreeAndSettlesFailureInManager", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		expectFullMeta(t, cli, "root/backup1",
+			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
+
+		cloudCli := &stubCloudClient{
+			applyFn: func(_ context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error) {
+				assert.Equal(t, "cluster-1", clusterID)
+				assert.Equal(t, "task-1", dir)
+				return nil, errors.New("volume quota exceeded")
+			},
+		}
+
+		mgr := task.NewManager()
+		cloudJobID, err := startMigrate(context.Background(), mgr, cloudCli, cli, migrateParams(),
 			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
 		require.NoError(t, err)
 
-		// Registration is part of construction: the snapshot is there before
-		// Run, still untouched by the task.
-		status := job.tracker.Snapshot()
-		assert.Equal(t, jobstate.MigrateStateInitial, status.State)
-		assert.Equal(t, int64(1<<30), status.TotalSize)
-
-		stored, err := store.GetMigrateTask("task-1")
+		snap, err := mgr.Wait(context.Background(), "task-1")
 		require.NoError(t, err)
-		assert.Equal(t, int64(1<<30), stored.TotalSize)
+		assert.Equal(t, task.StateFailed, snap.State)
+		assert.ErrorContains(t, snap.Error, "volume quota exceeded")
+
+		_, err = cloudJobID.Get()
+		assert.ErrorIs(t, err, task.ErrSlotUnset)
 	})
 }

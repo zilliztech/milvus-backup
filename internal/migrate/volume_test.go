@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 )
 
@@ -214,5 +215,27 @@ func TestVolumeToken(t *testing.T) {
 
 			assert.Greater(t, calls.Load(), int32(1))
 		})
+	})
+}
+
+func TestNewVolumeStorage(t *testing.T) {
+	vol := newVolume("cluster-1", "prefix-1", nil)
+
+	t.Run("PropagatesAWSRegionAndBucketWithoutProbingNetwork", func(t *testing.T) {
+		cli, err := newVolumeStorage(context.Background(), vol, cloud.ApplyVolumeResp{
+			Cloud:      cfg.ProviderAWS,
+			Endpoint:   "s3.amazonaws.com",
+			Region:     "us-west-2",
+			BucketName: "zilliz-stage-uat-us-west-2",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "us-west-2", cli.Config().Region)
+		assert.Equal(t, "zilliz-stage-uat-us-west-2", cli.Config().Bucket)
+	})
+
+	t.Run("RejectsUnsupportedCloudProvider", func(t *testing.T) {
+		_, err := newVolumeStorage(context.Background(), vol, cloud.ApplyVolumeResp{Cloud: "unsupported-cloud"})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "unsupported cloud provider")
 	})
 }
