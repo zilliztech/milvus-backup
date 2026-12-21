@@ -24,15 +24,15 @@ type Options struct {
 
 // InitGlobalVars loads the configuration, whichever schema version the file is
 // written in, and initializes logging from it. Everything downstream sees v2.
-func (o *Options) InitGlobalVars() *cfg.Config {
+func (o *Options) InitGlobalVars() (*cfg.Config, error) {
 	overrides, err := parseOverrides(o.YamlOverrides)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	params, err := loader.Load(o.Config, overrides)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	if path := params.ConfigFilePath(); path != "" {
@@ -41,10 +41,12 @@ func (o *Options) InitGlobalVars() *cfg.Config {
 		fmt.Fprintf(os.Stderr, "config: %s\n", path)
 	}
 
-	log.InitLogger(logConfig(&params.Log, o.ConsoleWriter))
+	if err := log.InitLogger(logConfig(&params.Log, o.ConsoleWriter)); err != nil {
+		return nil, fmt.Errorf("init logger: %w", err)
+	}
 	jobstate.Default().InitializePersistence(context.Background(), params.Restore.Persistence)
 
-	return params
+	return params, nil
 }
 
 // logConfig maps the log section onto the logger's own configuration, so the

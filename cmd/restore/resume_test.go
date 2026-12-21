@@ -16,7 +16,7 @@ import (
 
 func TestWaitRestoreTerminal(t *testing.T) {
 	// File rotation workers must not be started inside a synctest bubble.
-	log.InitLogger(&log.Config{Level: "info"})
+	require.NoError(t, log.InitLogger(&log.Config{Level: "info"}))
 	for _, tc := range []struct {
 		name string
 		err  error

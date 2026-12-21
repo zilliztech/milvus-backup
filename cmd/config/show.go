@@ -17,7 +17,10 @@ func newShowCmd(opt *root.Options) *cobra.Command {
 - Source key: the specific key used to set the value`,
 
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 			return params.WriteTable(cmd.OutOrStdout())
 		},
 	}

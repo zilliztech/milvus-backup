@@ -37,9 +37,10 @@ func TestCLIStartupChecksPersistence(t *testing.T) {
 			require.NoError(t, os.WriteFile(configFile, []byte(body), 0600))
 			t.Cleanup(func() {
 				jobstate.Default().ConfigurePersistence(cfg.PersistenceConfig{})
-				log.InitLogger(&log.Config{Level: "info"})
+				assert.NoError(t, log.InitLogger(&log.Config{Level: "info"}))
 			})
-			params := (&Options{Config: configFile}).InitGlobalVars()
+			params, err := (&Options{Config: configFile}).InitGlobalVars()
+			require.NoError(t, err)
 			require.NotNil(t, params)
 			if tc.blocked {
 				require.NoError(t, log.L().Sync())
@@ -63,4 +64,24 @@ func TestCLIStartupChecksPersistence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitGlobalVars_ReturnsError(t *testing.T) {
+	t.Run("InvalidOverride", func(t *testing.T) {
+		_, err := (&Options{YamlOverrides: []string{"NOT_A_PAIR"}}).InitGlobalVars()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "invalid --set format")
+	})
+
+	t.Run("MissingConfigFile", func(t *testing.T) {
+		_, err := (&Options{Config: filepath.Join(t.TempDir(), "missing.yaml")}).InitGlobalVars()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "cannot locate config file")
+	})
+
+	t.Run("InvalidLogLevel", func(t *testing.T) {
+		_, err := (&Options{YamlOverrides: []string{"log.level=bogus"}}).InitGlobalVars()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "init logger")
+	})
 }
