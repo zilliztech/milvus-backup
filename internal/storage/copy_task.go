@@ -13,6 +13,14 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
+const (
+	_defaultCopyConcurrency = 16
+	// _maxInflightFiles bounds open file goroutines in outer dispatch loops so
+	// streaming listings stay backpressured without holding Sem across multipart
+	// sub-tasks. Actual in-flight storage RPCs are gated by Sem inside copier.
+	_maxInflightFiles = 256
+)
+
 type CopyPrefixOpt struct {
 	Src  Client
 	Dest Client
@@ -34,10 +42,13 @@ type CopyPrefixTask struct {
 }
 
 func NewCopyPrefixTask(opt CopyPrefixOpt) *CopyPrefixTask {
+	if opt.Sem == nil {
+		opt.Sem = semaphore.NewWeighted(_defaultCopyConcurrency)
+	}
 	return &CopyPrefixTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
+		copier: newCopier(opt.Src, opt.Dest, opt.Streaming, opt.Sem),
 
 		logger: log.L().With(zap.String("src", opt.SrcPrefix), zap.String("dest", opt.DestPrefix)),
 	}
@@ -71,6 +82,7 @@ func (c *CopyPrefixTask) Execute(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g, subCtx := errgroup.WithContext(ctx)
+	g.SetLimit(_maxInflightFiles)
 
 	var loopErr error
 	for attr, err := range c.opt.Src.NewObjectIter(ctx, c.opt.SrcPrefix, true) {
@@ -81,14 +93,15 @@ func (c *CopyPrefixTask) Execute(ctx context.Context) error {
 		if attr.IsEmpty() && strings.HasSuffix(attr.Key, "/") {
 			continue
 		}
-
-		if err := c.opt.Sem.Acquire(ctx, 1); err != nil {
-			loopErr = fmt.Errorf("storage: copy prefix acquire semaphore: %w", err)
+		if err := ctx.Err(); err != nil {
+			loopErr = fmt.Errorf("storage: copy prefix: %w", err)
 			break
 		}
-		g.Go(func() error {
-			defer c.opt.Sem.Release(1)
+		if subCtx.Err() != nil {
+			break
+		}
 
+		g.Go(func() error {
 			if err := c.copy(subCtx, attr); err != nil {
 				return fmt.Errorf("storage: copy prefix: %w", err)
 			}
@@ -132,10 +145,13 @@ type CopyObjectsTask struct {
 }
 
 func NewCopyObjectsTask(opt CopyObjectsOpt) *CopyObjectsTask {
+	if opt.Sem == nil {
+		opt.Sem = semaphore.NewWeighted(_defaultCopyConcurrency)
+	}
 	return &CopyObjectsTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
+		copier: newCopier(opt.Src, opt.Dest, opt.Streaming, opt.Sem),
 	}
 }
 
@@ -158,16 +174,19 @@ func (c *CopyObjectsTask) Execute(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g, subCtx := errgroup.WithContext(ctx)
+	g.SetLimit(_maxInflightFiles)
 
 	var loopErr error
 	for _, attr := range c.opt.Attrs {
-		if err := c.opt.Sem.Acquire(ctx, 1); err != nil {
-			loopErr = fmt.Errorf("storage: copy objects acquire semaphore: %w", err)
+		if err := ctx.Err(); err != nil {
+			loopErr = fmt.Errorf("storage: copy objects: %w", err)
 			break
 		}
-		g.Go(func() error {
-			defer c.opt.Sem.Release(1)
+		if subCtx.Err() != nil {
+			break
+		}
 
+		g.Go(func() error {
 			if err := c.copier.copy(subCtx, attr); err != nil {
 				return fmt.Errorf("storage: copy objects: %w", err)
 			}

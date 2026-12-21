@@ -13,9 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	aws "github.com/aws/aws-sdk-go-v2/aws"
@@ -31,7 +29,6 @@ import (
 	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/log"
@@ -45,13 +42,6 @@ const (
 )
 
 const (
-	// s3 doc say min part size is 5MB, but we use 10MB to avoid too many parts
-	_minPartSize      int64 = 10 * _MiB
-	_maxMultiCopySize int64 = 5 * _TiB
-	_maxParts         int64 = 10000
-
-	_maxCopyPartParallelism = 10
-
 	// aborting an unfinished multipart upload runs on a context detached from the
 	// caller's, so it needs its own bound to avoid hanging the copy path
 	_abortTimeout = 30 * time.Second
@@ -79,6 +69,7 @@ const (
 
 var _ Client = (*s3Client)(nil)
 var _ batchDeleter = (*s3Client)(nil)
+var _ multipartCopyDest = (*s3Client)(nil)
 
 // s3Client implements Client against any S3-compatible API — AWS S3, MinIO,
 // self-hosted gateways, and the vendor endpoints of aliyun, tencent and hwc —
@@ -355,7 +346,10 @@ func (c *s3Client) s3Cfg() Config { return c.cfg }
 
 func (c *s3Client) Config() Config { return c.cfg }
 
-func (c *s3Client) multipartCopyThreshold() int64 {
+func (c *s3Client) multipartCopyThreshold(src Client) int64 {
+	if srcCli, ok := src.(s3Backed); ok && srcCli.s3Cfg().Provider == cfg.ProviderGCP {
+		return 0
+	}
 	if c.cfg.MultipartCopyThresholdMiB > 0 {
 		return c.cfg.MultipartCopyThresholdMiB * _MiB
 	}
@@ -369,25 +363,7 @@ func (c *s3Client) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	}
 	srcCfg := srcCli.s3Cfg()
 
-	// gcp does not support multipart copy
-	threshold := c.multipartCopyThreshold()
-	if i.SrcAttr.Length >= threshold && srcCfg.Provider != cfg.ProviderGCP {
-		c.logger.Debug("copy object by multipart", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-		return c.multiPartCopy(ctx, srcCfg, i)
-	}
-
 	c.logger.Debug("copy object by single part", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-	return c.copyObject(ctx, srcCfg, i)
-}
-
-// copySource renders the x-amz-copy-source value: bucket and key joined by a
-// slash, percent-escaped per path segment but with the separators kept.
-func copySource(bucket, key string) string {
-	u := url.URL{Path: bucket + "/" + key}
-	return u.EscapedPath()
-}
-
-func (c *s3Client) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
 	// The SDK detects the S3 "200 OK with an embedded <Error>" failure mode
 	// itself for every S3 operation and retries it inside the retryer.
 	_, err := c.cli.CopyObject(ctx, &s3.CopyObjectInput{
@@ -402,46 +378,60 @@ func (c *s3Client) copyObject(ctx context.Context, srcCfg Config, i CopyObjectIn
 	return nil
 }
 
-type copyPartInput struct {
-	SrcBucket string
-	SrcKey    string
-
-	DestKey  string
-	UploadID string
-
-	Part part
+// copySource renders the x-amz-copy-source value: bucket and key joined by a
+// slash, percent-escaped per path segment but with the separators kept.
+func copySource(bucket, key string) string {
+	u := url.URL{Path: bucket + "/" + key}
+	return u.EscapedPath()
 }
 
-func newCopyPartInput(srcCfg Config, srcKey, destKey, uploadID string, part part) copyPartInput {
-	return copyPartInput{
-		SrcBucket: srcCfg.Bucket,
-		SrcKey:    srcKey,
+type s3MultipartCopy struct {
+	c          *s3Client
+	copySource string
+	destKey    string
+	uploadID   string
+	parts      []types.CompletedPart
+}
 
-		DestKey:  destKey,
-		UploadID: uploadID,
-
-		Part: part,
+func (c *s3Client) newMultipartCopy(ctx context.Context, src Client, srcKey, destKey string, numParts int) (copyPartUpload, error) {
+	srcCli, ok := src.(s3Backed)
+	if !ok {
+		return nil, fmt.Errorf("storage: s3 copy object only supports an s3-compatible source client")
 	}
+
+	out, err := c.cli.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(c.cfg.Bucket),
+		Key:    aws.String(destKey),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("storage: %s new multipart upload: %w", c.cfg.Provider, err)
+	}
+
+	return &s3MultipartCopy{
+		c:          c,
+		copySource: copySource(srcCli.s3Cfg().Bucket, srcKey),
+		destKey:    destKey,
+		uploadID:   aws.ToString(out.UploadId),
+		parts:      make([]types.CompletedPart, numParts),
+	}, nil
 }
 
-func (c *s3Client) copyPart(ctx context.Context, i copyPartInput) (types.CompletedPart, error) {
-	var completed types.CompletedPart
-
-	c.logger.Debug("copy part", zap.Any("input", i))
-	err := retry.Do(ctx, func() error {
-		out, err := c.cli.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
-			Bucket:          aws.String(c.cfg.Bucket),
-			Key:             aws.String(i.DestKey),
-			CopySource:      aws.String(copySource(i.SrcBucket, i.SrcKey)),
-			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", i.Part.Offset, i.Part.Offset+i.Part.Size-1)),
-			PartNumber:      aws.Int32(int32(i.Part.Index)),
-			UploadId:        aws.String(i.UploadID),
+func (m *s3MultipartCopy) copyPart(ctx context.Context, p part) error {
+	m.c.logger.Debug("copy part", zap.String("dest_key", m.destKey), zap.Int("part", p.Index), zap.Int64("offset", p.Offset), zap.Int64("size", p.Size))
+	return retry.Do(ctx, func() error {
+		out, err := m.c.cli.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket:          aws.String(m.c.cfg.Bucket),
+			Key:             aws.String(m.destKey),
+			CopySource:      aws.String(m.copySource),
+			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", p.Offset, p.Offset+p.Size-1)),
+			PartNumber:      aws.Int32(int32(p.Index)),
+			UploadId:        aws.String(m.uploadID),
 		})
 		if err != nil {
 			// The SDK retryer has already spent its transient-error budget;
 			// this loop retries only the shape failure below, so don't let
 			// SDK-classified failures amplify through it.
-			return retry.Unrecoverable(fmt.Errorf("storage: %s copy part: %w", c.cfg.Provider, err))
+			return retry.Unrecoverable(fmt.Errorf("storage: %s copy part: %w", m.c.cfg.Provider, err))
 		}
 
 		etag := ""
@@ -452,15 +442,30 @@ func (c *s3Client) copyPart(ctx context.Context, i copyPartInput) (types.Complet
 			// A 200 answer without an ETag carried the failure in its body in a
 			// form the SDK could not decode; retry rather than complete with a
 			// part that the backend would reject.
-			return fmt.Errorf("storage: %s copy part %d: missing etag", c.cfg.Provider, i.Part.Index)
+			return fmt.Errorf("storage: %s copy part %d: missing etag", m.c.cfg.Provider, p.Index)
 		}
 
-		completed = types.CompletedPart{PartNumber: aws.Int32(int32(i.Part.Index)), ETag: aws.String(etag)}
-
+		m.parts[p.Index-1] = types.CompletedPart{PartNumber: aws.Int32(int32(p.Index)), ETag: aws.String(etag)}
 		return nil
 	})
+}
 
-	return completed, err
+func (m *s3MultipartCopy) complete(ctx context.Context) error {
+	_, err := m.c.cli.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(m.c.cfg.Bucket),
+		Key:             aws.String(m.destKey),
+		UploadId:        aws.String(m.uploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: m.parts},
+	})
+	if err != nil {
+		return fmt.Errorf("storage: %s complete multipart upload: %w", m.c.cfg.Provider, err)
+	}
+	return nil
+}
+
+func (m *s3MultipartCopy) abort(ctx context.Context) {
+	m.c.logger.Error("multi part copy failed, abort multipart upload", zap.String("dest_key", m.destKey), zap.String("upload_id", m.uploadID))
+	m.c.abortMultipartUpload(ctx, m.destKey, m.uploadID)
 }
 
 // abortMultipartUpload cleans up an unfinished multipart upload.
@@ -485,75 +490,6 @@ func (c *s3Client) abortMultipartUpload(ctx context.Context, destKey, uploadID s
 		c.logger.Error("abort multipart upload failed", zap.Error(err),
 			zap.String("dest_key", destKey), zap.String("upload_id", uploadID))
 	}
-}
-
-type sortableCompletedParts []types.CompletedPart
-
-func (a sortableCompletedParts) Len() int      { return len(a) }
-func (a sortableCompletedParts) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
-func (a sortableCompletedParts) Less(i, j int) bool {
-	return aws.ToInt32(a[i].PartNumber) < aws.ToInt32(a[j].PartNumber)
-}
-
-func (c *s3Client) multiPartCopy(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
-	parts, err := splitIntoParts(i.SrcAttr.Length)
-	if err != nil {
-		return fmt.Errorf("storage: %s split into parts: %w", c.cfg.Provider, err)
-	}
-
-	out, err := c.cli.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(c.cfg.Bucket),
-		Key:    aws.String(i.DestKey),
-	})
-	if err != nil {
-		return fmt.Errorf("storage: %s new multipart upload: %w", c.cfg.Provider, err)
-	}
-	uploadID := aws.ToString(out.UploadId)
-
-	// do not use if err := ...; err != nil { return err } because we need to abort the multipart upload when error
-	defer func() {
-		if err != nil {
-			c.logger.Error("multi part copy failed, abort multipart upload", zap.Error(err), zap.String("upload_id", uploadID))
-			c.abortMultipartUpload(ctx, i.DestKey, uploadID)
-		}
-	}()
-
-	completedParts := make([]types.CompletedPart, 0, len(parts))
-	var mu sync.Mutex
-	g, subCtx := errgroup.WithContext(ctx)
-	g.SetLimit(_maxCopyPartParallelism)
-	for _, p := range parts {
-		g.Go(func() error {
-			input := newCopyPartInput(srcCfg, i.SrcAttr.Key, i.DestKey, uploadID, p)
-			completePart, err := c.copyPart(subCtx, input)
-			if err != nil {
-				return fmt.Errorf("storage: %s copy part: %w", c.cfg.Provider, err)
-			}
-			mu.Lock()
-			completedParts = append(completedParts, completePart)
-			mu.Unlock()
-
-			return nil
-		})
-	}
-
-	err = g.Wait()
-	if err != nil {
-		return fmt.Errorf("storage: %s wait for copy part: %w", c.cfg.Provider, err)
-	}
-
-	sort.Sort(sortableCompletedParts(completedParts))
-	_, err = c.cli.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket:          aws.String(c.cfg.Bucket),
-		Key:             aws.String(i.DestKey),
-		UploadId:        aws.String(uploadID),
-		MultipartUpload: &types.CompletedMultipartUpload{Parts: completedParts},
-	})
-	if err != nil {
-		return fmt.Errorf("storage: %s complete multipart upload: %w", c.cfg.Provider, err)
-	}
-
-	return nil
 }
 
 func (c *s3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
@@ -780,36 +716,4 @@ func (c *s3Client) CreateBucket(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-type part struct {
-	Index  int
-	Offset int64
-	Size   int64
-}
-
-func splitIntoParts(totalSize int64) ([]part, error) {
-	if totalSize <= _minPartSize {
-		return nil, fmt.Errorf("storage: total size %d is not greater than min part size %d", totalSize, _minPartSize)
-	}
-
-	if totalSize > _maxMultiCopySize {
-		return nil, fmt.Errorf("storage: total size %d is greater than max copy size %d", totalSize, _maxMultiCopySize)
-	}
-
-	ceilDiv := func(a, b int64) int64 { return (a + b - 1) / b }
-	partSize := max(_minPartSize, ceilDiv(totalSize, _maxParts))
-
-	var parts []part
-	var offset int64
-	index := 1
-	for offset < totalSize {
-		remaining := totalSize - offset
-		size := min(remaining, partSize)
-		parts = append(parts, part{Index: index, Offset: offset, Size: size})
-		offset += size
-		index++
-	}
-
-	return parts, nil
 }

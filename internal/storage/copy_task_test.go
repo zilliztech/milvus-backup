@@ -50,22 +50,30 @@ func TestCopyPrefixTask_Execute(t *testing.T) {
 		src.EXPECT().Config().Return(storage.Config{Bucket: "src"}).Maybe()
 		dest.EXPECT().Config().Return(storage.Config{Bucket: "dest"}).Maybe()
 
+		started := make(chan struct{})
 		released := make(chan struct{})
-		var once sync.Once
-		// A copy that blocks until its context is canceled. The release can
-		// only happen through Execute's own deferred cancel, so this test
-		// verifies in-flight copies are stopped on early return.
+		var startOnce, releaseOnce sync.Once
+		// A copy that signals entry and then blocks until its context is canceled.
+		// The release can only happen through Execute's own deferred cancel, so
+		// this test verifies in-flight copies are stopped on early return.
 		dest.EXPECT().CopyObject(mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, _ storage.CopyObjectInput) error {
+				startOnce.Do(func() { close(started) })
 				<-ctx.Done()
-				once.Do(func() { close(released) })
+				releaseOnce.Do(func() { close(released) })
 				return ctx.Err()
 			}).Once()
 
-		// The sequence yields one object, then a listing error, so Execute
-		// returns before the listing is drained.
+		// The sequence yields one object, waits until its copy is genuinely in
+		// flight, and then yields a listing error so Execute aborts early.
 		src.EXPECT().NewObjectIter(mock.Anything, "src/", true).
-			Return(seqFailingAfter([]storage.ObjectAttr{{Key: "src/a", Length: 1}}, assert.AnError)).Once()
+			Return(func(yield func(storage.ObjectAttr, error) bool) {
+				if !yield(storage.ObjectAttr{Key: "src/a", Length: 1}, nil) {
+					return
+				}
+				<-started
+				yield(storage.ObjectAttr{}, assert.AnError)
+			}).Once()
 
 		task := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{Src: src, Dest: dest, SrcPrefix: "src/", DestPrefix: "dest/", Sem: semaphore.NewWeighted(2)})
 		err := task.Execute(context.Background())

@@ -271,7 +271,7 @@ func TestCopyObjectEmbeddedError(t *testing.T) {
 </Error>`), nil
 		})
 
-		err := cli.copyObject(context.Background(), src.cfg, CopyObjectInput{
+		err := cli.CopyObject(context.Background(), CopyObjectInput{
 			SrcCli:  src,
 			SrcAttr: ObjectAttr{Key: "src-key", Length: 1},
 			DestKey: "dest-key",
@@ -297,7 +297,7 @@ func TestCopyObject(t *testing.T) {
 </CopyObjectResult>`), nil
 	})
 
-	err := cli.copyObject(context.Background(), src.cfg, CopyObjectInput{
+	err := cli.CopyObject(context.Background(), CopyObjectInput{
 		SrcCli:  src,
 		SrcAttr: ObjectAttr{Key: "src key/with spaces", Length: 1},
 		DestKey: "dest-key",
@@ -313,9 +313,13 @@ const _multipartUploadID = "upload-id-1"
 func TestMultiPartCopy(t *testing.T) {
 	src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
+	destCfg := staticS3Cfg("dest-bucket")
+	destCfg.MultipartCopyThresholdMiB = 10
+
 	var mu sync.Mutex
 	var ranges []string
-	cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
+	var completedBody []byte
+	cli := newTestS3Client(t, destCfg, func(r *http.Request) (*http.Response, error) {
 		q := r.URL.Query()
 		switch {
 		case q.Has("uploads"):
@@ -326,6 +330,7 @@ func TestMultiPartCopy(t *testing.T) {
   <UploadId>%s</UploadId>
 </InitiateMultipartUploadResult>`, _multipartUploadID)), nil
 		case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
+			completedBody, _ = io.ReadAll(r.Body)
 			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
 <CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Location>https://dest-bucket.example.com/dest-key</Location>
@@ -347,13 +352,15 @@ func TestMultiPartCopy(t *testing.T) {
 	})
 
 	// 11 MiB splits into a 10 MiB part and a 1 MiB part.
-	err := cli.multiPartCopy(context.Background(), src.cfg, CopyObjectInput{
-		SrcCli:  src,
-		SrcAttr: ObjectAttr{Key: "src-key", Length: 11 * _MiB},
+	cp := newCopier(src, cli, false, nil)
+	err := cp.copy(context.Background(), CopyAttr{
+		Src:     ObjectAttr{Key: "src-key", Length: 11 * _MiB},
 		DestKey: "dest-key",
 	})
 	require.NoError(t, err)
+	assert.EqualValues(t, 11*_MiB, cp.copied())
 	assert.ElementsMatch(t, []string{"bytes=0-10485759", "bytes=10485760-11534335"}, ranges)
+	assert.Less(t, strings.Index(string(completedBody), "<PartNumber>1</PartNumber>"), strings.Index(string(completedBody), "<PartNumber>2</PartNumber>"))
 }
 
 // TestCopyPartMissingETagRetries absorbs the guard PR #1367 pinned on the
@@ -364,9 +371,12 @@ func TestCopyPartMissingETagRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
 
+		destCfg := staticS3Cfg("dest-bucket")
+		destCfg.MultipartCopyThresholdMiB = 10
+
 		var partReqCount atomic.Int32
 		var abortReqCount atomic.Int32
-		cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
+		cli := newTestS3Client(t, destCfg, func(r *http.Request) (*http.Response, error) {
 			q := r.URL.Query()
 			switch {
 			case q.Has("uploads"):
@@ -397,12 +407,13 @@ func TestCopyPartMissingETagRetries(t *testing.T) {
 			}
 		})
 
-		err := cli.multiPartCopy(context.Background(), src.cfg, CopyObjectInput{
-			SrcCli:  src,
-			SrcAttr: ObjectAttr{Key: "src-key", Length: 11 * _MiB},
+		cp := newCopier(src, cli, false, nil)
+		err := cp.copy(context.Background(), CopyAttr{
+			Src:     ObjectAttr{Key: "src-key", Length: 11 * _MiB},
 			DestKey: "dest-key",
 		})
 		require.ErrorContains(t, err, "missing etag")
+		assert.Zero(t, cp.copied(), "failed multipart copy must roll back any partial part bytes")
 		assert.Greater(t, partReqCount.Load(), int32(2), "missing ETag must trigger part retries")
 		assert.EqualValues(t, 1, abortReqCount.Load(), "failed multipart copy must abort the upload once")
 	})

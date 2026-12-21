@@ -13,6 +13,8 @@ import (
 	"net/textproto"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -25,6 +27,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestAzureMultipartCopyThreshold(t *testing.T) {
@@ -42,7 +45,7 @@ func TestAzureMultipartCopyThreshold(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cli := &azureClient{cfg: Config{MultipartCopyThresholdMiB: tt.thresholdMiB}}
-			assert.Equal(t, tt.want, cli.multipartCopyThreshold())
+			assert.Equal(t, tt.want, cli.multipartCopyThreshold(nil))
 		})
 	}
 }
@@ -409,4 +412,60 @@ func TestAzureObjectNotFound(t *testing.T) {
 			check(err)
 		})
 	}
+}
+
+func TestAzureMultipartCopy(t *testing.T) {
+	src := &azureClient{
+		cfg: Config{
+			Bucket:   "src-container",
+			Endpoint: "core.windows.net:443",
+			Credential: Credential{
+				Type:             Static,
+				AK:               "srcaccount",
+				SK:               azureSharedKey(),
+				AzureAccountName: "srcaccount",
+			},
+		},
+	}
+
+	var mu sync.Mutex
+	var ranges []string
+	var commitBody string
+	dest := newAzureBatchTestClient(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Query().Get("comp") {
+		case "block":
+			mu.Lock()
+			for k, vals := range r.Header {
+				if strings.EqualFold(k, "x-ms-source-range") && len(vals) > 0 {
+					ranges = append(ranges, vals[0])
+				}
+			}
+			mu.Unlock()
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		case "blocklist":
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			commitBody = string(b)
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+	})
+	dest.cfg.MultipartCopyThresholdMiB = 10
+	dest.logger = zap.NewNop()
+
+	cp := newCopier(src, dest, false, nil)
+	err := cp.copy(t.Context(), CopyAttr{
+		Src:     ObjectAttr{Key: "src/blob", Length: 11 * _MiB},
+		DestKey: "dest/blob",
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 11*_MiB, cp.copied())
+	assert.ElementsMatch(t, []string{"bytes=0-10485759", "bytes=10485760-11534335"}, ranges)
+
+	b1 := base64.StdEncoding.EncodeToString([]byte("block-00000001"))
+	b2 := base64.StdEncoding.EncodeToString([]byte("block-00000002"))
+	assert.Less(t, strings.Index(commitBody, b1), strings.Index(commitBody, b2))
 }

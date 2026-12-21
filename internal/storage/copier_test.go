@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 )
 
 type trackingReadCloser struct {
@@ -143,5 +144,167 @@ func TestStreamingCopier_Copy(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Zero(t, sc.copied())
+	})
+}
+
+type stubMultipartCopy struct {
+	copyPartFn func(ctx context.Context, p part) error
+	completeFn func(ctx context.Context) error
+	aborted    *atomic.Int32
+}
+
+func (s *stubMultipartCopy) copyPart(ctx context.Context, p part) error {
+	return s.copyPartFn(ctx, p)
+}
+
+func (s *stubMultipartCopy) complete(ctx context.Context) error {
+	if s.completeFn != nil {
+		return s.completeFn(ctx)
+	}
+	return nil
+}
+
+func (s *stubMultipartCopy) abort(context.Context) {
+	if s.aborted != nil {
+		s.aborted.Add(1)
+	}
+}
+
+type stubMultipartClient struct {
+	Client
+	cfg       Config
+	threshold int64
+	newFn     func(numParts int) (copyPartUpload, error)
+}
+
+func (s *stubMultipartClient) Config() Config                      { return s.cfg }
+func (s *stubMultipartClient) multipartCopyThreshold(Client) int64 { return s.threshold }
+func (s *stubMultipartClient) newMultipartCopy(_ context.Context, _ Client, _, _ string, numParts int) (copyPartUpload, error) {
+	return s.newFn(numParts)
+}
+
+func TestDirectCopier_CopyMultipart(t *testing.T) {
+	t.Run("BoundsPartConcurrencyToSemAndSucceedsWithSinglePermit", func(t *testing.T) {
+		for _, semCap := range []int64{1, 2} {
+			sem := semaphore.NewWeighted(semCap)
+
+			var inflight atomic.Int64
+			var maxInflight atomic.Int64
+			gate := make(chan struct{})
+			var arrived atomic.Int64
+
+			dest := &stubMultipartClient{
+				threshold: 10 * _MiB,
+				newFn: func(numParts int) (copyPartUpload, error) {
+					assert.Equal(t, 4, numParts)
+					return &stubMultipartCopy{
+						copyPartFn: func(_ context.Context, _ part) error {
+							cur := inflight.Add(1)
+							for {
+								prev := maxInflight.Load()
+								if cur <= prev || maxInflight.CompareAndSwap(prev, cur) {
+									break
+								}
+							}
+							if arrived.Add(1) == semCap {
+								close(gate)
+							}
+							<-gate
+							inflight.Add(-1)
+							return nil
+						},
+					}, nil
+				},
+			}
+
+			dc := &directCopier{src: &stubMultipartClient{}, dest: dest, sem: sem, logger: zap.NewNop()}
+			err := dc.copy(t.Context(), CopyAttr{
+				Src:     ObjectAttr{Key: "src/big", Length: 35 * _MiB},
+				DestKey: "dest/big",
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, semCap, maxInflight.Load())
+			assert.EqualValues(t, 35*_MiB, dc.copied())
+		}
+	})
+
+	t.Run("WakesQueuedPartsWhenSiblingReleasesPermit", func(t *testing.T) {
+		sem := semaphore.NewWeighted(2)
+		// A sibling small-file copy holds 1 of the 2 permits when multipart starts.
+		require.NoError(t, sem.Acquire(t.Context(), 1))
+
+		part1Entered := make(chan struct{})
+		bothRunning := make(chan struct{})
+		var active atomic.Int32
+
+		dest := &stubMultipartClient{
+			threshold: 10 * _MiB,
+			newFn: func(int) (copyPartUpload, error) {
+				return &stubMultipartCopy{
+					copyPartFn: func(_ context.Context, p part) error {
+						if active.Add(1) == 2 {
+							close(bothRunning)
+						}
+						if p.Index == 1 {
+							close(part1Entered)
+						}
+						<-bothRunning
+						active.Add(-1)
+						return nil
+					},
+				}, nil
+			},
+		}
+
+		// Once part 1 is running on the sole free permit, release the sibling's
+		// permit; blocking Sem.Acquire must wake part 2 to run alongside part 1.
+		go func() {
+			<-part1Entered
+			sem.Release(1)
+		}()
+
+		dc := &directCopier{src: &stubMultipartClient{}, dest: dest, sem: sem, logger: zap.NewNop()}
+		err := dc.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: "src/tail", Length: 20 * _MiB},
+			DestKey: "dest/tail",
+		})
+		require.NoError(t, err)
+		assert.EqualValues(t, 20*_MiB, dc.copied())
+	})
+
+	t.Run("AbortsAndRollsBackBytesOnPartError", func(t *testing.T) {
+		var aborted atomic.Int32
+		var dc *directCopier
+
+		dest := &stubMultipartClient{
+			threshold: 10 * _MiB,
+			newFn: func(int) (copyPartUpload, error) {
+				return &stubMultipartCopy{
+					aborted: &aborted,
+					copyPartFn: func(_ context.Context, p part) error {
+						if p.Index == 1 {
+							return nil
+						}
+						assert.EqualValues(t, 10*_MiB, dc.copied())
+						return errors.New("part 2 failed")
+					},
+				}, nil
+			},
+		}
+
+		// Capacity 1 serializes parts 1 and 2 deterministically so part 1's
+		// progress is recorded before part 2 fails.
+		sem := semaphore.NewWeighted(1)
+
+		dc = &directCopier{src: &stubMultipartClient{}, dest: dest, sem: sem, logger: zap.NewNop()}
+		err := dc.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: "src/big", Length: 15 * _MiB},
+			DestKey: "dest/big",
+		})
+
+		require.ErrorContains(t, err, "part 2 failed")
+		assert.EqualValues(t, 1, aborted.Load())
+		assert.Zero(t, dc.copied())
 	})
 }

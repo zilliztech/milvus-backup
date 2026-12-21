@@ -1,16 +1,13 @@
 package storage
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"iter"
 	"net/http"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -24,7 +21,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -32,6 +28,7 @@ import (
 
 var _ Client = (*azureClient)(nil)
 var _ batchDeleter = (*azureClient)(nil)
+var _ multipartCopyDest = (*azureClient)(nil)
 
 func newAzureClient(cfg Config) (*azureClient, error) {
 	// backwards compatible, don't know why we kept the "blob" in the code instead of letting it be input externally.
@@ -170,52 +167,43 @@ func (a *azureClient) signUserDelegationSAS(ctx context.Context, srcCli *azureCl
 
 func (a *azureClient) Config() Config { return a.cfg }
 
+const _azureMaxSyncCopySize int64 = 256 * _MiB
+
+func (a *azureClient) multipartCopyThreshold(_ Client) int64 {
+	if a.cfg.MultipartCopyThresholdMiB > 0 {
+		// Azure CopyFromURL (synchronous copy) has a 256 MiB limit,
+		// so cap the threshold to avoid errors.
+		return min(a.cfg.MultipartCopyThresholdMiB*_MiB, _azureMaxSyncCopySize)
+	}
+	return _azureMaxSyncCopySize
+}
+
+func (a *azureClient) sourceBlobURL(ctx context.Context, srcCli *azureClient, srcKey string) (string, error) {
+	endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
+	srcSAS, err := a.getSAS(ctx, srcCli)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("https://%s.blob.%s/%s/%s?%s",
+		srcCli.cfg.Credential.AzureAccountName, endpoint, srcCli.cfg.Bucket, srcKey, srcSAS.Encode()), nil
+}
+
 func (a *azureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	srcCli, ok := i.SrcCli.(*azureClient)
 	if !ok {
 		return fmt.Errorf("storage: azure copy object src client is not azure")
 	}
 
-	threshold := a.multipartCopyThreshold()
-	if i.SrcAttr.Length >= threshold {
-		a.logger.Debug("copy object by multipart", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-		return a.multiPartCopy(ctx, srcCli, i)
-	}
-
 	a.logger.Debug("copy object by single part", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-	return a.copyObject(ctx, srcCli, i)
-}
-
-const _azureMaxSyncCopySize int64 = 256 * _MiB
-
-func (a *azureClient) multipartCopyThreshold() int64 {
-	if a.cfg.MultipartCopyThresholdMiB > 0 {
-		threshold := a.cfg.MultipartCopyThresholdMiB * _MiB
-		// Azure CopyFromURL (synchronous copy) has a 256 MB limit,
-		// so we cap the threshold to avoid errors
-		if threshold > _azureMaxSyncCopySize {
-			return _azureMaxSyncCopySize
-		}
-		return threshold
-	}
-	return _azureMaxSyncCopySize
-}
-
-func (a *azureClient) copyObject(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
 	return retry.Do(ctx, func() error {
-		// Remove standard HTTPS port :443 from endpoint if present
-		endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
-		srcURL := fmt.Sprintf("https://%s.blob.%s/%s/%s", srcCli.cfg.Credential.AzureAccountName, endpoint, srcCli.cfg.Bucket, i.SrcAttr.Key)
-		// Azure CopyFromURL always requires authentication for the source URL, even for same account
-		// Generate SAS token for source URL
-		srcSAS, err := a.getSAS(ctx, srcCli)
+		// Azure CopyFromURL always requires authentication for the source URL, even for same account.
+		srcURL, err := a.sourceBlobURL(ctx, srcCli, i.SrcAttr.Key)
 		if err != nil {
 			return err
 		}
-		srcURL += "?" + srcSAS.Encode()
 
 		blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(i.DestKey)
-		// we need to abort the previous copy operation before copy from url
+		// Abort any previous pending copy operation before CopyFromURL.
 		abortErr := func() error {
 			blobProperties, err := blobCli.BlobClient().GetProperties(ctx, nil)
 			if err != nil {
@@ -242,88 +230,70 @@ func (a *azureClient) copyObject(ctx context.Context, srcCli *azureClient, i Cop
 	})
 }
 
-type azureBlockInfo struct {
-	blockID string
-	index   int
+type azureMultipartCopy struct {
+	a        *azureClient
+	blobCli  *blockblob.Client
+	srcURL   string
+	destKey  string
+	blockIDs []string
 }
 
-func (a *azureClient) multiPartCopy(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
-	parts, err := splitIntoParts(i.SrcAttr.Length)
-	if err != nil {
-		return fmt.Errorf("storage: azure split into parts: %w", err)
+func (a *azureClient) newMultipartCopy(ctx context.Context, src Client, srcKey, destKey string, numParts int) (copyPartUpload, error) {
+	srcCli, ok := src.(*azureClient)
+	if !ok {
+		return nil, fmt.Errorf("storage: azure copy object src client is not azure")
 	}
 
-	// Generate SAS token for source URL
-	endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
-	srcBaseURL := fmt.Sprintf("https://%s.blob.%s/%s/%s", srcCli.cfg.Credential.AzureAccountName, endpoint, srcCli.cfg.Bucket, i.SrcAttr.Key)
-	srcSAS, err := a.getSAS(ctx, srcCli)
+	srcURL, err := a.sourceBlobURL(ctx, srcCli, srcKey)
 	if err != nil {
-		return fmt.Errorf("storage: azure get sas: %w", err)
+		return nil, fmt.Errorf("storage: azure get sas: %w", err)
 	}
-	srcURL := srcBaseURL + "?" + srcSAS.Encode()
 
-	blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(i.DestKey)
+	return &azureMultipartCopy{
+		a:        a,
+		blobCli:  a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(destKey),
+		srcURL:   srcURL,
+		destKey:  destKey,
+		blockIDs: make([]string, numParts),
+	}, nil
+}
 
-	blockInfos := make([]azureBlockInfo, 0, len(parts))
-	var mu sync.Mutex
-	g, subCtx := errgroup.WithContext(ctx)
-	g.SetLimit(_maxCopyPartParallelism)
+func (m *azureMultipartCopy) copyPart(ctx context.Context, p part) error {
+	// Block IDs must be base64-encoded and share the same length within a blob.
+	blockID := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("block-%08d", p.Index)))
 
-	for _, p := range parts {
-		g.Go(func() error {
-			// Block ID must be base64 encoded and all block IDs must have the same length
-			blockID := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("block-%08d", p.Index)))
+	m.a.logger.Debug("stage block from url",
+		zap.String("dest_key", m.destKey),
+		zap.String("block_id", blockID),
+		zap.Int("index", p.Index),
+		zap.Int64("offset", p.Offset),
+		zap.Int64("size", p.Size))
 
-			a.logger.Debug("stage block from url",
-				zap.String("dest_key", i.DestKey),
-				zap.String("block_id", blockID),
-				zap.Int("index", p.Index),
-				zap.Int64("offset", p.Offset),
-				zap.Int64("size", p.Size))
-
-			err := retry.Do(subCtx, func() error {
-				_, err := blobCli.StageBlockFromURL(subCtx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
-					Range: azblob.HTTPRange{Offset: p.Offset, Count: p.Size},
-				})
-				if err != nil {
-					return fmt.Errorf("storage: azure stage block from url: %w", err)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-
-			mu.Lock()
-			blockInfos = append(blockInfos, azureBlockInfo{blockID: blockID, index: p.Index})
-			mu.Unlock()
-
-			return nil
+	err := retry.Do(ctx, func() error {
+		_, err := m.blobCli.StageBlockFromURL(ctx, blockID, m.srcURL, &blockblob.StageBlockFromURLOptions{
+			Range: azblob.HTTPRange{Offset: p.Offset, Count: p.Size},
 		})
-	}
-
-	if err := g.Wait(); err != nil {
-		return fmt.Errorf("storage: azure wait for stage block: %w", err)
-	}
-
-	// Sort block IDs by index to maintain order
-	slices.SortFunc(blockInfos, func(a, b azureBlockInfo) int {
-		return cmp.Compare(a.index, b.index)
+		if err != nil {
+			return fmt.Errorf("storage: azure stage block from url: %w", err)
+		}
+		return nil
 	})
-
-	blockIDs := make([]string, len(blockInfos))
-	for i, info := range blockInfos {
-		blockIDs[i] = info.blockID
-	}
-
-	// Commit all blocks
-	_, err = blobCli.CommitBlockList(ctx, blockIDs, nil)
 	if err != nil {
-		return fmt.Errorf("storage: azure commit block list: %w", err)
+		return err
 	}
 
+	m.blockIDs[p.Index-1] = blockID
 	return nil
 }
+
+func (m *azureMultipartCopy) complete(ctx context.Context) error {
+	if _, err := m.blobCli.CommitBlockList(ctx, m.blockIDs, nil); err != nil {
+		return fmt.Errorf("storage: azure commit block list: %w", err)
+	}
+	return nil
+}
+
+func (m *azureMultipartCopy) abort(context.Context) {}
 
 func (a *azureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	resp, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlobClient(key).
