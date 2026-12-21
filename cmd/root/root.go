@@ -3,6 +3,7 @@ package root
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -32,6 +33,12 @@ func (o *Options) InitGlobalVars() *cfg.Config {
 	params, err := loader.Load(o.Config, overrides)
 	if err != nil {
 		panic(err)
+	}
+
+	if path := params.ConfigFilePath(); path != "" {
+		// This is a diagnostic, not output: keep it off stdout so a command
+		// such as "get" or "config show" can write a clean document there.
+		fmt.Fprintf(os.Stderr, "config: %s\n", path)
 	}
 
 	log.InitLogger(logConfig(&params.Log, o.ConsoleWriter))

@@ -132,6 +132,15 @@ func (c *Config) Resolve(s *param.Source) error {
 	return param.Resolve(s, &c.Backup)
 }
 
+// ConfigFilePath returns the resolved path of the config file the configuration
+// was loaded from, or an empty string when there was none.
+func (c *Config) ConfigFilePath() string {
+	if c.src == nil {
+		return ""
+	}
+	return c.src.ConfigFilePath()
+}
+
 func (c *Config) Entries() []param.Entry { return param.Entries(c) }
 
 // WriteTable prints all configuration parameters in a table showing the
