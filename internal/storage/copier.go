@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 
@@ -16,34 +17,29 @@ type CopyAttr struct {
 	DestKey string
 }
 
-type copierOpt struct {
-	traceFn TraceFn
-}
-
-// TraceFn reports copied bytes. The size is all a consumer needs: progress
-// state accumulates sizes, and renderers derive speed from their own ticks.
-type TraceFn func(size int64)
-
 type trackReader struct {
-	inner io.Reader
-
-	traceFn TraceFn
+	inner   io.Reader
+	total   *atomic.Int64
+	attempt int64
 }
 
-func newTrackReader(inner io.Reader, traceFn TraceFn) *trackReader {
-	return &trackReader{inner: inner, traceFn: traceFn}
+func newTrackReader(inner io.Reader, total *atomic.Int64) *trackReader {
+	return &trackReader{inner: inner, total: total}
 }
 
 func (t *trackReader) Read(p []byte) (int, error) {
 	n, err := t.inner.Read(p)
 	if n > 0 {
-		t.traceFn(int64(n))
+		t.attempt += int64(n)
+		t.total.Add(int64(n))
 	}
 	return n, err
 }
 
 type copier interface {
 	copy(ctx context.Context, copyAttr CopyAttr) error
+	copied() int64
+	reset()
 }
 
 // directCopier copies data with the destination storage's native COPY API,
@@ -52,7 +48,7 @@ type directCopier struct {
 	src  Client
 	dest Client
 
-	opt copierOpt
+	bytes atomic.Int64
 
 	logger *zap.Logger
 }
@@ -65,12 +61,14 @@ func (dc *directCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
 		return fmt.Errorf("storage: direct copier copy object: %w", err)
 	}
 
-	if dc.opt.traceFn != nil {
-		dc.opt.traceFn(copyAttr.Src.Length)
-	}
+	dc.bytes.Add(copyAttr.Src.Length)
 
 	return nil
 }
+
+func (dc *directCopier) copied() int64 { return dc.bytes.Load() }
+
+func (dc *directCopier) reset() { dc.bytes.Store(0) }
 
 // streamingCopier downloads from src and uploads to dest, so the object is
 // streamed through this process.
@@ -78,7 +76,7 @@ type streamingCopier struct {
 	src  Client
 	dest Client
 
-	opt copierOpt
+	bytes atomic.Int64
 
 	logger *zap.Logger
 }
@@ -93,13 +91,12 @@ func (sc *streamingCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
 		}
 		defer obj.Body.Close()
 
-		body := io.Reader(obj.Body)
-		if sc.opt.traceFn != nil {
-			body = newTrackReader(obj.Body, sc.opt.traceFn)
-		}
-
-		i := UploadObjectInput{Body: body, Key: copyAttr.DestKey, Size: copyAttr.Src.Length}
+		tr := newTrackReader(obj.Body, &sc.bytes)
+		i := UploadObjectInput{Body: tr, Key: copyAttr.DestKey, Size: copyAttr.Src.Length}
 		if err := sc.dest.UploadObject(ctx, i); err != nil {
+			if tr.attempt > 0 {
+				sc.bytes.Add(-tr.attempt)
+			}
 			return fmt.Errorf("storage: streaming copier upload object: %w", err)
 		}
 
@@ -107,15 +104,19 @@ func (sc *streamingCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
 	})
 }
 
-func newCopier(src, dest Client, streaming bool, opt copierOpt) copier {
+func (sc *streamingCopier) copied() int64 { return sc.bytes.Load() }
+
+func (sc *streamingCopier) reset() { sc.bytes.Store(0) }
+
+func newCopier(src, dest Client, streaming bool) copier {
 	logger := log.L().With(
 		zap.String("src", src.Config().Bucket),
 		zap.String("dest", dest.Config().Bucket),
 	)
 
 	if streaming {
-		return &streamingCopier{src: src, dest: dest, opt: opt, logger: logger.With(zap.String("copier", "streaming"))}
+		return &streamingCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "streaming"))}
 	}
 
-	return &directCopier{src: src, dest: dest, opt: opt, logger: logger.With(zap.String("copier", "direct"))}
+	return &directCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "direct"))}
 }

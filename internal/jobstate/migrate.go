@@ -59,8 +59,8 @@ type migrateTask struct {
 	state        MigrateState
 	errorMessage string
 
-	totalSize  int64
-	copiedSize int64
+	totalSize int64
+	copiedFn  func() int64
 
 	copyStarted bool
 	copyDone    bool
@@ -79,12 +79,17 @@ func (t *migrateTask) snapshot() MigrateStatus {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
+	var copiedSize int64
+	if t.copiedFn != nil {
+		copiedSize = t.copiedFn()
+	}
+
 	return MigrateStatus{
 		ID:           t.id,
 		State:        t.state,
 		ErrorMessage: t.errorMessage,
 		TotalSize:    t.totalSize,
-		CopiedSize:   t.copiedSize,
+		CopiedSize:   copiedSize,
 		CopyStarted:  t.copyStarted,
 		CopyDone:     t.copyDone,
 		StartTime:    t.startTime,
@@ -116,11 +121,11 @@ func (t *MigrateTracker) SetCopyStart() {
 	t.task.startTime = time.Now()
 }
 
-func (t *MigrateTracker) IncCopied(n int64) {
+func (t *MigrateTracker) SetCopiedSource(fn func() int64) {
 	t.task.mu.Lock()
 	defer t.task.mu.Unlock()
 
-	t.task.copiedSize += n
+	t.task.copiedFn = fn
 }
 
 func (t *MigrateTracker) SetCopyDone() {

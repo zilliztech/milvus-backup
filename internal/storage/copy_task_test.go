@@ -38,6 +38,7 @@ func TestCopyPrefixTask_Execute(t *testing.T) {
 
 		task := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{Src: src, Dest: dest, SrcPrefix: "src/", DestPrefix: "dest/", Sem: semaphore.NewWeighted(2)})
 		assert.NoError(t, task.Execute(context.Background()))
+		assert.EqualValues(t, 3, task.Copied())
 	})
 
 	t.Run("StopsInflightCopiesOnIterError", func(t *testing.T) {
@@ -90,4 +91,5 @@ func TestCopyObjectsTask_Execute(t *testing.T) {
 
 	task := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{Src: src, Dest: dest, Attrs: attrs, Sem: semaphore.NewWeighted(2)})
 	assert.NoError(t, task.Execute(context.Background()))
+	assert.EqualValues(t, 3, task.Copied())
 }

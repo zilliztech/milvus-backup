@@ -2,6 +2,7 @@ package jobstate
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,9 +22,12 @@ func TestBackupTracker(t *testing.T) {
 		collRef := collref.New("db1", "coll1")
 		coll := tracker.NewCollDMLTracker(collRef)
 
+		var copied atomic.Int64
+		coll.SetCopiedSource(copied.Load)
+
 		before := tracker.Snapshot()
 		coll.SetExecuting(100)
-		coll.AddCopiedSize(40)
+		copied.Store(40)
 
 		// The snapshot taken before the writes still shows the old state:
 		// readers hold a copy, not a view into the task.
@@ -81,7 +85,7 @@ func TestBackupTracker(t *testing.T) {
 		// A second handle for the same half writes the same node:
 		// nothing is re-registered and earlier writes are still visible.
 		second := tracker.NewCollDMLTracker(collRef)
-		second.AddCopiedSize(40)
+		second.SetCopiedSource(func() int64 { return 40 })
 
 		status := tracker.Snapshot()
 		require.Len(t, status.Colls, 1)
