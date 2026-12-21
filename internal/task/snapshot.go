@@ -1,4 +1,4 @@
-package tasktree
+package task
 
 import (
 	"errors"
@@ -29,8 +29,10 @@ type leafRecord struct {
 }
 
 // NodeSnapshot is a point-in-time read-only projection of a node and its subtree.
+// Path is the slash-joined path relative to the tree root ("" on the root itself).
 type NodeSnapshot struct {
 	Name      string
+	Path      string
 	State     State
 	Error     error
 	StartTime time.Time
@@ -45,25 +47,25 @@ func (t *Tree) Snapshot() NodeSnapshot {
 	if t == nil || t.root == nil {
 		return NodeSnapshot{}
 	}
-	snap, _ := snapshotNode(t.root)
+	snap, _ := snapshotNode(t.root, "")
 	return snap
 }
 
-func snapshotNode(node Node) (NodeSnapshot, bool) {
+func snapshotNode(node Node, relPath string) (NodeSnapshot, bool) {
 	switch n := node.(type) {
 	case *LeafNode:
-		return snapshotLeaf(n), true
+		return snapshotLeaf(n, relPath), true
 	case *SerialNode:
-		return snapshotInterior(n.name, n.children)
+		return snapshotInterior(n.name, relPath, n.children)
 	case *ParallelNode:
-		return snapshotInterior(n.name, n.children)
+		return snapshotInterior(n.name, relPath, n.children)
 	default:
 		return NodeSnapshot{}, false
 	}
 }
 
-func snapshotLeaf(n *LeafNode) NodeSnapshot {
-	snap := NodeSnapshot{Name: n.name, State: StatePending}
+func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
+	snap := NodeSnapshot{Name: n.name, Path: relPath, State: StatePending}
 	if rec := n.record.Load(); rec != nil {
 		snap.State = rec.state
 		snap.Error = rec.err
@@ -72,18 +74,24 @@ func snapshotLeaf(n *LeafNode) NodeSnapshot {
 	}
 	if n.metered != nil {
 		m := n.metered.Meter()
-		if snap.State == StateSucceeded {
-			n := max(m.Done, m.Total)
-			m.Done = n
-			m.Total = n
+		switch {
+		case snap.State == StateSucceeded:
+			top := max(m.Done, m.Total)
+			m.Done = top
+			m.Total = top
 			m.TotalExact = true
+		case !m.TotalExact && m.Done > m.Total:
+			m.Total = m.Done
+		}
+		if snap.State != StateRunning {
+			m.Phase = ""
 		}
 		snap.Meter = &m
 	}
 	return snap
 }
 
-func snapshotInterior(name string, rawChildren []Node) (NodeSnapshot, bool) {
+func snapshotInterior(name, relPath string, rawChildren []Node) (NodeSnapshot, bool) {
 	children := make([]NodeSnapshot, len(rawChildren))
 
 	var (
@@ -96,7 +104,11 @@ func snapshotInterior(name string, rawChildren []Node) (NodeSnapshot, bool) {
 	)
 
 	for i, child := range rawChildren {
-		csnap, hasLeaves := snapshotNode(child)
+		childPath := child.nodeName()
+		if relPath != "" {
+			childPath = relPath + "/" + childPath
+		}
+		csnap, hasLeaves := snapshotNode(child, childPath)
 		children[i] = csnap
 		if !hasLeaves {
 			continue
@@ -134,7 +146,7 @@ func snapshotInterior(name string, rawChildren []Node) (NodeSnapshot, bool) {
 	}
 
 	if active == 0 {
-		return NodeSnapshot{Name: name, State: StateSucceeded, Children: children}, false
+		return NodeSnapshot{Name: name, Path: relPath, State: StateSucceeded, Children: children}, false
 	}
 
 	state := StateRunning
@@ -153,6 +165,7 @@ func snapshotInterior(name string, rawChildren []Node) (NodeSnapshot, bool) {
 
 	snap := NodeSnapshot{
 		Name:      name,
+		Path:      relPath,
 		State:     state,
 		StartTime: startTime,
 		Meter:     reduceMeters(meters),

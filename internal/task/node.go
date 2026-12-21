@@ -1,4 +1,4 @@
-package tasktree
+package task
 
 import (
 	"context"
@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 )
 
-// LeafTask is the atomic unit of work executed by a LeafNode.
-type LeafTask interface {
+// Executor is the atomic unit of work executed by a LeafNode.
+type Executor interface {
 	Execute(ctx context.Context) error
 }
 
@@ -16,7 +16,7 @@ type leafFunc func(ctx context.Context) error
 func (f leafFunc) Execute(ctx context.Context) error { return f(ctx) }
 
 // WorkUnit names a physical dimension of quantifiable work.
-// The zero value is invalid and rejected by New at build time.
+// The zero value is invalid and rejected by NewTree at build time.
 type WorkUnit uint8
 
 const (
@@ -29,11 +29,14 @@ func (u WorkUnit) valid() bool {
 }
 
 // Meter is an immutable point-in-time reading of a task's quantifiable work.
+// Phase optionally names the running sub-stage within a single leaf (for
+// example, "listing objects" -> "deleting objects").
 type Meter struct {
 	Unit       WorkUnit
 	Done       int64
 	Total      int64
 	TotalExact bool
+	Phase      string
 }
 
 // Metered is an optional read-only capability implemented by tasks with
@@ -62,7 +65,7 @@ type SerialNode struct {
 }
 
 // Serial constructs a SerialNode with the given local segment name and children.
-// Topology validation runs in New so nested construction never panics.
+// Topology validation runs in NewTree so nested construction never panics.
 func Serial(name string, children ...Node) *SerialNode {
 	return &SerialNode{
 		nodeMeta: nodeMeta{name: name},
@@ -77,7 +80,7 @@ type ParallelNode struct {
 }
 
 // Parallel constructs a ParallelNode with the given local segment name and children.
-// Topology validation runs in New so nested construction never panics.
+// Topology validation runs in NewTree so nested construction never panics.
 func Parallel(name string, children ...Node) *ParallelNode {
 	return &ParallelNode{
 		nodeMeta: nodeMeta{name: name},
@@ -88,20 +91,20 @@ func Parallel(name string, children ...Node) *ParallelNode {
 // LeafNode wraps one atomic business operation.
 type LeafNode struct {
 	nodeMeta
-	task    LeafTask
+	exec    Executor
 	metered Metered
 	record  atomic.Pointer[leafRecord]
 }
 
-// Leaf constructs a LeafNode with the given local segment name and task.
-// Topology validation runs in New so nested construction never panics.
-func Leaf(name string, task LeafTask) *LeafNode {
+// Leaf constructs a LeafNode with the given local segment name and executor.
+// Topology validation runs in NewTree so nested construction never panics.
+func Leaf(name string, exec Executor) *LeafNode {
 	n := &LeafNode{
 		nodeMeta: nodeMeta{name: name},
-		task:     task,
+		exec:     exec,
 	}
-	if !isNilTask(task) {
-		if m, ok := task.(Metered); ok {
+	if !isNilExecutor(exec) {
+		if m, ok := exec.(Metered); ok {
 			n.metered = m
 		}
 	}
@@ -109,11 +112,11 @@ func Leaf(name string, task LeafTask) *LeafNode {
 }
 
 // LeafFunc constructs a LeafNode backed by fn.
-// Topology validation runs in New so nested construction never panics.
+// Topology validation runs in NewTree so nested construction never panics.
 func LeafFunc(name string, fn func(ctx context.Context) error) *LeafNode {
-	var task LeafTask
+	var exec Executor
 	if fn != nil {
-		task = leafFunc(fn)
+		exec = leafFunc(fn)
 	}
-	return Leaf(name, task)
+	return Leaf(name, exec)
 }

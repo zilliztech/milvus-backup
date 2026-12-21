@@ -27,7 +27,7 @@ type MigrateRequest struct {
 }
 
 // MigrateJob is one registered migrate run — the migrate counterpart of
-// DeleteJob. Registering (NewMigrateJob) is synchronous and proves the
+// BackupJob. Registering (NewMigrateJob) is synchronous and proves the
 // backup's meta is readable: a migrate that cannot prove what it is
 // uploading is the caller's immediate answer, and there is no task object
 // that can be run unregistered.

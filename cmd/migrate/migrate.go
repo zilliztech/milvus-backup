@@ -4,18 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/cmd/root"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
-	"github.com/zilliztech/milvus-backup/internal/progressbar"
 )
 
 type options struct {
@@ -56,12 +54,11 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	job.Run(context.Background())
 
 	var status jobstate.MigrateStatus
-	if term.IsTerminal(int(os.Stdout.Fd())) {
-		p := progressbar.Progress()
-		status, err = renderMigrate(ctx, p, store, taskID, 200*time.Millisecond)
-		// mpb buffers intercepted writes and the bar's last frame until the
-		// container shuts down, so the Wait must precede any plain output.
-		p.Wait()
+	if ui.IsTerminal() {
+		sess := ui.NewSession()
+		defer sess.Close()
+		status, err = renderMigrate(ctx, sess, store, taskID, 200*time.Millisecond)
+		sess.Close()
 	} else {
 		status, err = job.Wait(ctx)
 	}

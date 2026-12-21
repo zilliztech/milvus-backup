@@ -5,23 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 
 	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/cmd/flags"
 	"github.com/zilliztech/milvus-backup/cmd/root"
 	"github.com/zilliztech/milvus-backup/core/restore"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/filter"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
-	"github.com/zilliztech/milvus-backup/internal/progressbar"
 	"github.com/zilliztech/milvus-backup/internal/snapshotsource"
 )
 
@@ -274,13 +272,12 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	job.Run(context.Background())
 
 	var status jobstate.RestoreStatus
-	if term.IsTerminal(int(os.Stdout.Fd())) {
-		p := progressbar.Progress()
-		status, err = renderRestore(context.Background(), p, store, req.TaskID, 200*time.Millisecond,
+	if ui.IsTerminal() {
+		sess := ui.NewSession()
+		defer sess.Close()
+		status, err = renderRestore(context.Background(), sess, store, req.TaskID, 200*time.Millisecond,
 			params.Restore.Concurrency.Collections.Val)
-		// mpb buffers intercepted writes and the bars' last frames until the
-		// container shuts down, so the Wait must precede any plain output.
-		p.Wait()
+		sess.Close()
 	} else {
 		status, err = job.Wait(context.Background())
 	}

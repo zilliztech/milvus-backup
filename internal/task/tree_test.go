@@ -1,4 +1,4 @@
-package tasktree
+package task
 
 import (
 	"context"
@@ -53,7 +53,7 @@ func noopLeaf(name string) *LeafNode {
 	return LeafFunc(name, func(context.Context) error { return nil })
 }
 
-func TestNew(t *testing.T) {
+func TestNewTree(t *testing.T) {
 	t.Run("AllowsSameLocalNameAcrossDistinctBranchesAndValueTasks", func(t *testing.T) {
 		var count atomic.Int64
 		var valRan atomic.Bool
@@ -64,7 +64,7 @@ func TestNew(t *testing.T) {
 			})
 		}
 
-		tree, err := New(Serial("restore",
+		tree, err := NewTree(Serial("restore",
 			Leaf("db-ddl", valTask{called: &valRan}),
 			Parallel("collections",
 				Serial("coll:db.orders",
@@ -96,7 +96,7 @@ func TestNew(t *testing.T) {
 
 		children[0] = noopLeaf("tampered")
 
-		tree, err := New(spec)
+		tree, err := NewTree(spec)
 		require.NoError(t, err)
 
 		require.NoError(t, tree.Run(context.Background()))
@@ -140,7 +140,7 @@ func TestNew(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				tree, err := New(tc.root)
+				tree, err := NewTree(tc.root)
 				require.Error(t, err)
 				assert.Nil(t, tree)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -160,7 +160,7 @@ func TestRun(t *testing.T) {
 		var order []string
 		boom := errors.New("step-2 boom")
 
-		tree, err := New(Serial("job",
+		tree, err := NewTree(Serial("job",
 			LeafFunc("step-1", func(context.Context) error {
 				order = append(order, "step-1")
 				return nil
@@ -207,7 +207,7 @@ func TestRun(t *testing.T) {
 			})
 		}
 
-		tree, err := New(Parallel("fanout",
+		tree, err := NewTree(Parallel("fanout",
 			makeBranch("a"),
 			makeBranch("b"),
 			makeBranch("c"),
@@ -227,7 +227,7 @@ func TestRun(t *testing.T) {
 		rootBoom := errors.New("disk full")
 		siblingStarted := make(chan struct{})
 
-		tree, err := New(Parallel("fanout",
+		tree, err := NewTree(Parallel("fanout",
 			LeafFunc("victim", func(ctx context.Context) error {
 				close(siblingStarted)
 				<-ctx.Done()
@@ -257,7 +257,7 @@ func TestRun(t *testing.T) {
 		aEntered := make(chan struct{})
 		bReady := make(chan struct{})
 
-		tree, err := New(Parallel("fanout",
+		tree, err := NewTree(Parallel("fanout",
 			LeafFunc("a", func(context.Context) error {
 				close(aEntered)
 				<-bReady
@@ -284,7 +284,7 @@ func TestRun(t *testing.T) {
 
 		ddlCheck := make(chan struct{})
 
-		tree, err := New(Parallel("collection-phase",
+		tree, err := NewTree(Parallel("collection-phase",
 			Parallel("all-ddls",
 				LeafFunc("coll-a-ddl", func(context.Context) error {
 					ddlRanDuringFlush.Store(!flushDone.Load())
@@ -314,7 +314,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("EmptyInteriorNodesAndCanceledContext", func(t *testing.T) {
-		empty, err := New(Serial("root",
+		empty, err := NewTree(Serial("root",
 			Serial("empty-serial"),
 			Parallel("empty-parallel"),
 		))
@@ -326,7 +326,7 @@ func TestRun(t *testing.T) {
 		preCanceled, preCancel := context.WithCancel(context.Background())
 		preCancel()
 		var preCalled atomic.Bool
-		single, err := New(LeafFunc("never", func(context.Context) error {
+		single, err := NewTree(LeafFunc("never", func(context.Context) error {
 			preCalled.Store(true)
 			return nil
 		}))
@@ -338,7 +338,7 @@ func TestRun(t *testing.T) {
 		// Mid-serial cancellation marks downstream queued siblings Canceled.
 		ctx, cancel := context.WithCancel(context.Background())
 		var ran []string
-		tree, err := New(Serial("job",
+		tree, err := NewTree(Serial("job",
 			LeafFunc("first", func(context.Context) error {
 				ran = append(ran, "first")
 				cancel()
@@ -377,7 +377,7 @@ func TestSnapshotMeterAndFastSlowRollup(t *testing.T) {
 		delTask.total.Store(100)
 		delTask.done.Store(40)
 
-		tree, err := New(Serial("delete",
+		tree, err := NewTree(Serial("delete",
 			Parallel("empty-pre"),
 			Leaf("delete-objects", delTask),
 			LeafFunc("remove-empty-dirs", func(context.Context) error { return nil }),
@@ -433,7 +433,7 @@ func TestSnapshotMeterAndFastSlowRollup(t *testing.T) {
 		oTask := &fakeMeteredTask{unit: UnitObjects}
 		oTask.total.Store(10)
 
-		tree, err := New(Parallel("mixed",
+		tree, err := NewTree(Parallel("mixed",
 			Leaf("bytes", bTask),
 			Leaf("objs", oTask),
 		))

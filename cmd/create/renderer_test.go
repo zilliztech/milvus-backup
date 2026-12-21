@@ -14,15 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vbauerster/mpb/v8"
 
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
 
-func newDiscardProgress(t *testing.T) *mpb.Progress {
+func newDiscardSession(t *testing.T) *ui.Session {
 	t.Helper()
-	p := mpb.New(mpb.WithOutput(io.Discard))
-	t.Cleanup(p.Shutdown)
-	return p
+	sess := ui.NewSessionWithOutput(io.Discard)
+	t.Cleanup(sess.Close)
+	return sess
 }
 
 // ddlOnly builds a collection snapshot with just a schema half (meta_only jobs).
@@ -224,7 +225,7 @@ func TestFitName(t *testing.T) {
 
 func TestReconcileBackupCollBars(t *testing.T) {
 	t.Run("CapsShownBars", func(t *testing.T) {
-		p := newDiscardProgress(t)
+		p := newDiscardSession(t).Progress()
 		bars := make(map[collref.Name]*mpb.Bar)
 		status := jobstate.BackupStatus{Colls: map[collref.Name]jobstate.BackupCollStatus{
 			collref.New("db1", "c1"): bothHalves(jobstate.BackupCollDDLStateSuccess, jobstate.BackupCollDMLStateFlushing),
@@ -244,7 +245,7 @@ func TestReconcileBackupCollBars(t *testing.T) {
 	})
 
 	t.Run("DormantAndSettledBarsLeave", func(t *testing.T) {
-		p := newDiscardProgress(t)
+		p := newDiscardSession(t).Progress()
 		bars := make(map[collref.Name]*mpb.Bar)
 		c1 := collref.New("db1", "c1")
 		status := jobstate.BackupStatus{Colls: map[collref.Name]jobstate.BackupCollStatus{
@@ -274,10 +275,10 @@ func TestRenderBackup(t *testing.T) {
 			require.NoError(t, err)
 			tracker.SetDatabaseExecuting()
 
-			p := newDiscardProgress(t)
+			sess := newDiscardSession(t)
 			done := make(chan outcome, 1)
 			go func() {
-				status, err := renderBackup(context.Background(), p, store, "t1", time.Millisecond, 4)
+				status, err := renderBackup(context.Background(), sess, store, "t1", time.Millisecond, 4)
 				done <- outcome{status, err}
 			}()
 			synctest.Wait()
@@ -312,10 +313,10 @@ func TestRenderBackup(t *testing.T) {
 			require.NoError(t, err)
 			tracker.SetDatabaseExecuting()
 
-			p := newDiscardProgress(t)
+			sess := newDiscardSession(t)
 			done := make(chan outcome, 1)
 			go func() {
-				status, err := renderBackup(context.Background(), p, store, "t2", time.Millisecond, 4)
+				status, err := renderBackup(context.Background(), sess, store, "t2", time.Millisecond, 4)
 				done <- outcome{status, err}
 			}()
 			synctest.Wait()
@@ -331,7 +332,7 @@ func TestRenderBackup(t *testing.T) {
 			require.NoError(t, err)
 			early.SetFail(errors.New("early boom"))
 
-			status, err := renderBackup(context.Background(), p, store, "t3", time.Millisecond, 4)
+			status, err := renderBackup(context.Background(), sess, store, "t3", time.Millisecond, 4)
 			require.NoError(t, err)
 			assert.Equal(t, jobstate.BackupStateFail, status.State)
 			assert.Equal(t, "early boom", status.ErrorMessage)
@@ -339,7 +340,7 @@ func TestRenderBackup(t *testing.T) {
 	})
 
 	t.Run("UnknownTaskID", func(t *testing.T) {
-		_, err := renderBackup(context.Background(), newDiscardProgress(t), jobstate.NewStore(), "nope", time.Millisecond, 4)
+		_, err := renderBackup(context.Background(), newDiscardSession(t), jobstate.NewStore(), "nope", time.Millisecond, 4)
 		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 	})
 
@@ -352,14 +353,11 @@ func TestRenderBackup(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, err = renderBackup(ctx, newDiscardProgress(t), store, "t4", time.Millisecond, 4)
+		_, err = renderBackup(ctx, newDiscardSession(t), store, "t4", time.Millisecond, 4)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }
 
-// mpb only renders frames when auto-refresh is on (a terminal output implies
-// it); with a plain buffer output and no auto-refresh nothing is ever
-// written, which is exactly how a 0x0 pty swallowed every frame in the wild.
 func TestRenderBackupEmitsFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := jobstate.NewStore()
@@ -367,11 +365,11 @@ func TestRenderBackupEmitsFrames(t *testing.T) {
 		require.NoError(t, err)
 
 		var buf bytes.Buffer
-		p := mpb.New(mpb.WithOutput(&buf), mpb.WithAutoRefresh())
+		sess := ui.NewSessionWithOutput(&buf)
 
 		result := make(chan error, 1)
 		go func() {
-			_, err := renderBackup(context.Background(), p, store, "frames", 20*time.Millisecond, 4)
+			_, err := renderBackup(context.Background(), sess, store, "frames", 20*time.Millisecond, 4)
 			result <- err
 		}()
 
@@ -393,9 +391,7 @@ func TestRenderBackupEmitsFrames(t *testing.T) {
 		tracker.SetSuccess()
 
 		err = <-result
-		// The render goroutine keeps writing to buf until the container shuts
-		// down, so Shutdown must precede any read of buf and bubble return.
-		p.Shutdown()
+		sess.Close()
 		require.NoError(t, err)
 
 		assert.Contains(t, buf.String(), "db1.coll1")

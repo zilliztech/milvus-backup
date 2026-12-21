@@ -11,16 +11,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/vbauerster/mpb/v8"
 
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
 
-func newDiscardProgress(t *testing.T) *mpb.Progress {
+func newDiscardSession(t *testing.T) *ui.Session {
 	t.Helper()
-	p := mpb.New(mpb.WithOutput(io.Discard))
-	t.Cleanup(p.Shutdown)
-	return p
+	sess := ui.NewSessionWithOutput(io.Discard)
+	t.Cleanup(sess.Close)
+	return sess
 }
 
 func TestMigrateCounters(t *testing.T) {
@@ -112,10 +112,10 @@ func TestRenderMigrate(t *testing.T) {
 			tracker.SetRunning()
 			tracker.SetCopyStart()
 
-			p := newDiscardProgress(t)
+			sess := newDiscardSession(t)
 			done := make(chan outcome, 1)
 			go func() {
-				status, err := renderMigrate(context.Background(), p, store, "t1", time.Millisecond)
+				status, err := renderMigrate(context.Background(), sess, store, "t1", time.Millisecond)
 				done <- outcome{status, err}
 			}()
 			synctest.Wait()
@@ -140,10 +140,10 @@ func TestRenderMigrate(t *testing.T) {
 			tracker.SetRunning()
 			tracker.SetCopyStart()
 
-			p := newDiscardProgress(t)
+			sess := newDiscardSession(t)
 			done := make(chan outcome, 1)
 			go func() {
-				status, err := renderMigrate(context.Background(), p, store, "t2", time.Millisecond)
+				status, err := renderMigrate(context.Background(), sess, store, "t2", time.Millisecond)
 				done <- outcome{status, err}
 			}()
 			synctest.Wait()
@@ -159,7 +159,7 @@ func TestRenderMigrate(t *testing.T) {
 			early.SetRunning()
 			early.SetFail(errors.New("early boom"))
 
-			status, err := renderMigrate(context.Background(), p, store, "t3", time.Millisecond)
+			status, err := renderMigrate(context.Background(), sess, store, "t3", time.Millisecond)
 			require.NoError(t, err)
 			assert.Equal(t, jobstate.MigrateStateFail, status.State)
 			assert.Equal(t, "early boom", status.ErrorMessage)
@@ -167,7 +167,7 @@ func TestRenderMigrate(t *testing.T) {
 	})
 
 	t.Run("UnknownTaskID", func(t *testing.T) {
-		_, err := renderMigrate(context.Background(), newDiscardProgress(t), jobstate.NewStore(), "nope", time.Millisecond)
+		_, err := renderMigrate(context.Background(), newDiscardSession(t), jobstate.NewStore(), "nope", time.Millisecond)
 		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 	})
 
@@ -180,14 +180,11 @@ func TestRenderMigrate(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, err := renderMigrate(ctx, newDiscardProgress(t), store, "t4", time.Millisecond)
+		_, err := renderMigrate(ctx, newDiscardSession(t), store, "t4", time.Millisecond)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }
 
-// mpb only renders frames when auto-refresh is on (a terminal output implies
-// it); with a plain buffer output and no auto-refresh nothing is ever
-// written, which is exactly how a 0x0 pty swallowed every frame in the wild.
 func TestRenderMigrateEmitsFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := jobstate.NewStore()
@@ -196,11 +193,11 @@ func TestRenderMigrateEmitsFrames(t *testing.T) {
 		tracker.SetCopyStart()
 
 		var buf bytes.Buffer
-		p := mpb.New(mpb.WithOutput(&buf), mpb.WithAutoRefresh())
+		sess := ui.NewSessionWithOutput(&buf)
 
 		result := make(chan error, 1)
 		go func() {
-			_, err := renderMigrate(context.Background(), p, store, "frames", 20*time.Millisecond)
+			_, err := renderMigrate(context.Background(), sess, store, "frames", 20*time.Millisecond)
 			result <- err
 		}()
 
@@ -212,9 +209,7 @@ func TestRenderMigrateEmitsFrames(t *testing.T) {
 		tracker.SetSuccess()
 
 		err := <-result
-		// The render goroutine keeps writing to buf until the container shuts
-		// down, so Shutdown must precede any read of buf and bubble return.
-		p.Shutdown()
+		sess.Close()
 		require.NoError(t, err)
 
 		assert.Contains(t, buf.String(), "Uploading")
