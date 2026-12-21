@@ -89,13 +89,16 @@ func newSecondaryCmd(opt *root.Options) *cobra.Command {
 			"  milvus-backup create -n my_backup --for secondary\n\n" +
 			"Setup and limits: docs/user_guide/secondary_restore.md",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 
 			if err := o.validate(); err != nil {
 				return err
 			}
 
-			err := o.run(cmd, params)
+			err = o.run(cmd, params)
 			cobra.CheckErr(err)
 
 			return nil

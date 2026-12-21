@@ -52,7 +52,10 @@ func NewCmd(opt *root.Options) *cobra.Command {
 				return err
 			}
 
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 			cobra.CheckErr(run(cmd, params))
 
 			return nil

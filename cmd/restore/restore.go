@@ -349,13 +349,16 @@ func NewCmd(opt *root.Options) *cobra.Command {
 				return err
 			}
 
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 
 			if err := o.validate(); err != nil {
 				return err
 			}
 
-			err := o.run(cmd, params)
+			err = o.run(cmd, params)
 			cobra.CheckErr(err)
 
 			return nil

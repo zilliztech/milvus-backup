@@ -71,7 +71,10 @@ func NewCmd(opt *root.Options) *cobra.Command {
 			"physically copied into the output backup (the source is left untouched). This roughly doubles the\n" +
 			"object-storage space used by the source backup, so ensure the bucket has room before running.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 			if err := o.validate(); err != nil {
 				return err
 			}

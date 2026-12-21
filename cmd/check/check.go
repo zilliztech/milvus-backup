@@ -30,7 +30,10 @@ func NewCmd(opt *root.Options) *cobra.Command {
 
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := context.Background()
-			params := opt.InitGlobalVars()
+			params, err := opt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 
 			// Print the effective configuration before constructing any client,
 			// so the resolved values and their sources are visible even when

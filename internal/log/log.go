@@ -56,12 +56,13 @@ func init() {
 // InitLogger replaces the global logger with one built from conf. The caller
 // maps its own configuration onto Config, which keeps this package free of any
 // configuration schema — the schema packages log through it.
-func InitLogger(conf *Config) {
+func InitLogger(conf *Config) error {
 	lg, p, err := initLogger(conf)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	ReplaceGlobals(lg, p)
+	return nil
 }
 
 // InitLogger initializes a zap logger.

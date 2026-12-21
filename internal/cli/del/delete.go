@@ -70,7 +70,7 @@ func deleteSummaryLine(name string, snap task.NodeSnapshot) string {
 	return fmt.Sprintf("delete backup %q done: %s objects in %s", name, ui.FormatCount(done), cost)
 }
 
-func NewCmd(initCfg func() *cfg.Config) *cobra.Command {
+func NewCmd(initCfg func() (*cfg.Config, error)) *cobra.Command {
 	var o options
 
 	cmd := &cobra.Command{
@@ -78,13 +78,16 @@ func NewCmd(initCfg func() *cfg.Config) *cobra.Command {
 		Short: "delete a backup by name",
 
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params := initCfg()
+			params, err := initCfg()
+			if err != nil {
+				return err
+			}
 
 			if err := o.validate(); err != nil {
 				return err
 			}
 
-			err := o.run(cmd, params)
+			err = o.run(cmd, params)
 			cobra.CheckErr(err)
 
 			return nil

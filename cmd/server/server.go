@@ -73,7 +73,10 @@ func NewCmd(opt *root.Options) *cobra.Command {
 			// container log collectors, bypassing the CLI progress proxy.
 			srvOpt := *opt
 			srvOpt.ConsoleWriter = nil
-			params := srvOpt.InitGlobalVars()
+			params, err := srvOpt.InitGlobalVars()
+			if err != nil {
+				return err
+			}
 
 			if err := o.complete(); err != nil {
 				return err

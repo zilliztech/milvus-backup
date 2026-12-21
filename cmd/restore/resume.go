@@ -22,7 +22,9 @@ func newControlCmd(opt *root.Options, cleanup bool) *cobra.Command {
 	var id string
 	summary := name + " a saved restore task (Alpha)"
 	cmd := &cobra.Command{Use: name, Short: summary, Long: summary + ".\n\n" + resumeCompatibility, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		opt.InitGlobalVars()
+		if _, err := opt.InitGlobalVars(); err != nil {
+			return err
+		}
 		store := jobstate.Default()
 		if cleanup {
 			if err := corerestore.CleanupFailed(cmd.Context(), store, id); err != nil {

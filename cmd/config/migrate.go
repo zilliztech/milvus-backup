@@ -25,7 +25,7 @@ func (o *migrateOptions) run(cmd *cobra.Command, opt *root.Options) error {
 	}
 
 	// Read the v1 source directly rather than through root.InitGlobalVars,
-	// which also initializes logging and panics on error. Overrides are not
+	// which also validates as v2 and initializes logging. Overrides are not
 	// applied: --set paths are v1-scoped runtime overrides, not part of the
 	// file being migrated.
 	src, err := param.NewSource(opt.Config, nil)
