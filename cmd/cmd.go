@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/zilliztech/milvus-backup/cmd/check"
@@ -38,10 +37,6 @@ func Execute() {
 
 	cmd.SetOut(os.Stdout)
 	cmd.SetErr(os.Stderr)
-
-	// This is a diagnostic, not output: keep it off stdout so a command such as
-	// "config migrate" can write a clean document there.
-	cmd.PrintErrln(fmt.Sprintf("config: %s", opt.Config))
 
 	if err := cmd.Execute(); err != nil {
 		cmd.PrintErrln(err)
