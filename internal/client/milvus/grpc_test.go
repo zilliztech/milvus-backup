@@ -182,6 +182,24 @@ func TestIsRateLimitError(t *testing.T) {
 	assert.True(t, isRateLimitError(errors.New("rate limit exceeded[rate=1]")))
 }
 
+func TestGrpcClient_CreateReplicateStreamTargetMetadata(t *testing.T) {
+	srv := NewMockMilvusServiceClient(t)
+	stream := newFakeReplicateStream()
+	srv.EXPECT().CreateReplicateStream(mock.Anything).
+		Run(func(ctx context.Context, _ ...grpc.CallOption) {
+			md, ok := metadata.FromOutgoingContext(ctx)
+			require.True(t, ok)
+			assert.Equal(t, []string{"dst"}, md.Get("cluster-id"))
+			assert.Equal(t, []string{"auth"}, md.Get(_authorizationHeader))
+		}).Return(stream, nil).Once()
+
+	client := &GrpcClient{srv: srv, auth: "auth"}
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "cluster-id", "src")
+	result, err := client.CreateReplicateStream(ctx, "dst")
+	require.NoError(t, err)
+	assert.Same(t, stream, result)
+}
+
 func TestGrpcClient_newCtx(t *testing.T) {
 	t.Run("Normal", func(t *testing.T) {
 		cli := &GrpcClient{auth: "auth", identifier: "identifier"}

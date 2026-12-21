@@ -92,16 +92,16 @@ type StreamClient struct {
 	closeOnce  sync.Once
 }
 
-func NewStreamClient(srcClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc) *StreamClient {
-	return newStreamClient(srcClusterID, taskID, pch, sourceWALName, grpc, nil)
+func NewStreamClient(sourceClusterID, targetClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc) *StreamClient {
+	return newStreamClient(sourceClusterID, targetClusterID, taskID, pch, sourceWALName, grpc, nil)
 }
 
 // NewResumedStreamClient restores the queue before admitting new operations.
-func NewResumedStreamClient(srcClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc, streamCheckpoint *StreamCheckpoint) *StreamClient {
-	return newStreamClient(srcClusterID, taskID, pch, sourceWALName, grpc, streamCheckpoint)
+func NewResumedStreamClient(sourceClusterID, targetClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc, streamCheckpoint *StreamCheckpoint) *StreamClient {
+	return newStreamClient(sourceClusterID, targetClusterID, taskID, pch, sourceWALName, grpc, streamCheckpoint)
 }
 
-func newStreamClient(srcClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc, streamCheckpoint *StreamCheckpoint) *StreamClient {
+func newStreamClient(sourceClusterID, targetClusterID, taskID string, pch []string, sourceWALName message.WALName, grpc Grpc, streamCheckpoint *StreamCheckpoint) *StreamClient {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	var tick uint64
@@ -111,7 +111,7 @@ func newStreamClient(srcClusterID, taskID string, pch []string, sourceWALName me
 	}
 	pchClients := make(map[string]*pchClient, len(pch))
 	for _, p := range pch {
-		pchClients[p] = newPchClient(ctx, srcClusterID, taskID, p, grpc, streamCheckpoint, pending[p])
+		pchClients[p] = newPchClient(ctx, sourceClusterID, targetClusterID, taskID, p, grpc, streamCheckpoint, pending[p])
 	}
 
 	return &StreamClient{
@@ -255,6 +255,7 @@ func (s *StreamClient) Close() {
 type pchClient struct {
 	streamCheckpoint *StreamCheckpoint
 	sourceClusterID  string
+	targetClusterID  string
 	pch              string
 	grpc             Grpc
 
@@ -276,12 +277,13 @@ type pchClient struct {
 	connConfirmed       int // messages this connection's Confirm dropped
 }
 
-func newPchClient(ctx context.Context, sourceClusterID, taskID, pch string, grpc Grpc, streamCheckpoint *StreamCheckpoint, pending []*commonpb.ImmutableMessage) *pchClient {
+func newPchClient(ctx context.Context, sourceClusterID, targetClusterID, taskID, pch string, grpc Grpc, streamCheckpoint *StreamCheckpoint, pending []*commonpb.ImmutableMessage) *pchClient {
 	queue := newMemMsgQueue()
 	queue.buf = pending
 	p := &pchClient{
 		streamCheckpoint: streamCheckpoint,
 		sourceClusterID:  sourceClusterID,
+		targetClusterID:  targetClusterID,
 		pch:              pch,
 		grpc:             grpc,
 
@@ -416,7 +418,7 @@ func (p *pchClient) runOneConnection() (established bool, cause error) {
 	p.connConfirmed = 0
 	p.mu.Unlock()
 
-	cli, err := p.grpc.CreateReplicateStream(connCtx, p.sourceClusterID)
+	cli, err := p.grpc.CreateReplicateStream(connCtx, p.targetClusterID)
 	if err != nil {
 		p.logger.Debug("create replicate stream failed", zap.Error(err))
 		return false, err
