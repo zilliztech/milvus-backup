@@ -59,7 +59,7 @@ func (gcm *gcpNativeClient) HeadObject(ctx context.Context, key string) (ObjectA
 	obj := gcm.client.Bucket(gcm.cfg.Bucket).Object(key)
 	attrs, err := obj.Attrs(ctx)
 	if err != nil {
-		return ObjectAttr{}, fmt.Errorf("storage: gcp native head object: %w", err)
+		return ObjectAttr{}, wrapObjectErr("gcp native head object", err, errors.Is(err, storage.ErrObjectNotExist))
 	}
 
 	return ObjectAttr{Key: key, Length: attrs.Size}, nil
@@ -68,7 +68,7 @@ func (gcm *gcpNativeClient) HeadObject(ctx context.Context, key string) (ObjectA
 func (gcm *gcpNativeClient) GetObject(ctx context.Context, key string) (*Object, error) {
 	reader, err := gcm.client.Bucket(gcm.cfg.Bucket).Object(key).NewReader(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("storage: gcp native get object: %w", err)
+		return nil, wrapObjectErr("gcp native get object", err, errors.Is(err, storage.ErrObjectNotExist))
 	}
 
 	return &Object{Length: reader.Attrs.Size, Body: reader}, nil
@@ -77,7 +77,12 @@ func (gcm *gcpNativeClient) GetObject(ctx context.Context, key string) (*Object,
 func (gcm *gcpNativeClient) DeleteObject(ctx context.Context, key string) error {
 	return retry.Do(ctx, func() error {
 		if err := gcm.client.Bucket(gcm.cfg.Bucket).Object(key).Delete(ctx); err != nil {
-			return fmt.Errorf("storage: gcp native delete object: %w", err)
+			notFound := errors.Is(err, storage.ErrObjectNotExist)
+			wrapped := wrapObjectErr("gcp native delete object", err, notFound)
+			if notFound {
+				return retry.Unrecoverable(wrapped)
+			}
+			return wrapped
 		}
 		return nil
 	})

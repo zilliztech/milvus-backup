@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,6 +60,45 @@ func TestLocalClient_CRUD(t *testing.T) {
 	// Delete removes the file.
 	require.NoError(t, cli.DeleteObject(ctx, key))
 	assert.NoFileExists(t, key)
+}
+
+func TestLocalClient_ObjectNotFound(t *testing.T) {
+	ctx := context.Background()
+	cli := &localClient{}
+
+	t.Run("MissingKeyWrapsErrObjectNotFound", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "absent", "file.bin")
+
+		_, err := cli.HeadObject(ctx, missing)
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+
+		_, err = cli.GetObject(ctx, missing)
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+
+		err = cli.DeleteObject(ctx, missing)
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+	})
+
+	t.Run("NonMissingErrorIsNotErrObjectNotFound", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "file.bin")
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+		underFile := filepath.Join(file, "nested")
+
+		_, err := cli.HeadObject(ctx, underFile)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrObjectNotFound)
+
+		_, err = cli.GetObject(ctx, underFile)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrObjectNotFound)
+
+		err = cli.DeleteObject(ctx, underFile)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrObjectNotFound)
+	})
 }
 
 func TestLocalClient_NewObjectIter(t *testing.T) {

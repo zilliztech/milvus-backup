@@ -329,7 +329,7 @@ func (a *azureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, e
 	resp, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlobClient(key).
 		GetProperties(ctx, nil)
 	if err != nil {
-		return ObjectAttr{}, fmt.Errorf("storage: azure get properties: %w", err)
+		return ObjectAttr{}, wrapObjectErr("azure get properties", err, bloberror.HasCode(err, bloberror.BlobNotFound))
 	}
 
 	return ObjectAttr{Key: key, Length: *resp.ContentLength}, nil
@@ -339,7 +339,7 @@ func (a *azureClient) GetObject(ctx context.Context, key string) (*Object, error
 	blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(key)
 	resp, err := blobCli.DownloadStream(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("storage: azure download stream: %w", err)
+		return nil, wrapObjectErr("azure download stream", err, bloberror.HasCode(err, bloberror.BlobNotFound))
 	}
 
 	return &Object{
@@ -423,7 +423,7 @@ func (a *azureClient) NewObjectIter(ctx context.Context, prefix string, recursiv
 
 func (a *azureClient) DeleteObject(ctx context.Context, key string) error {
 	if _, err := a.cli.DeleteBlob(ctx, a.cfg.Bucket, key, nil); err != nil {
-		return fmt.Errorf("storage: azure delete blob: %w", err)
+		return wrapObjectErr("azure delete blob", err, bloberror.HasCode(err, bloberror.BlobNotFound))
 	}
 
 	return nil

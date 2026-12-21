@@ -3,6 +3,7 @@ package jobstate
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"path"
 	"sync"
@@ -41,7 +42,7 @@ func (s *objectPersistenceBackend) Load(ctx context.Context, key string) ([]byte
 	}
 	obj, err := cli.GetObject(ctx, path.Join(s.prefix, key))
 	if err != nil {
-		if storage.IsObjectNotFound(err) {
+		if errors.Is(err, storage.ErrObjectNotFound) {
 			return nil, ErrPersistenceKeyNotFound
 		}
 		return nil, err
@@ -64,7 +65,7 @@ func (s *objectPersistenceBackend) Delete(ctx context.Context, key string) error
 		return err
 	}
 	err = cli.DeleteObject(ctx, path.Join(s.prefix, key))
-	if storage.IsObjectNotFound(err) {
+	if errors.Is(err, storage.ErrObjectNotFound) {
 		return nil
 	}
 	return err

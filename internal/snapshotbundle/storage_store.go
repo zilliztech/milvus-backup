@@ -3,6 +3,7 @@ package snapshotbundle
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -22,11 +23,7 @@ type storageStore struct {
 func (b storageStore) Read(ctx context.Context, key string) ([]byte, error) {
 	obj, err := b.cli.GetObject(ctx, key)
 	if err != nil {
-		// A HEAD that also fails means the object is not there — or at least
-		// not readable, which the staged-commit logic treats the same way: the
-		// caller either writes the object or reports an error, and the
-		// read-back after a write still verifies the published bytes.
-		if _, headErr := b.cli.HeadObject(ctx, key); headErr != nil {
+		if errors.Is(err, storage.ErrObjectNotFound) {
 			return nil, fmt.Errorf("%w: %s: %w", ErrObjectNotFound, key, err)
 		}
 		return nil, fmt.Errorf("snapshotbundle: read object %s: %w", key, err)
@@ -52,7 +49,7 @@ func (b storageStore) Write(ctx context.Context, key string, data []byte) error 
 }
 
 func (b storageStore) Remove(ctx context.Context, key string) error {
-	if err := b.cli.DeleteObject(ctx, key); err != nil {
+	if err := b.cli.DeleteObject(ctx, key); err != nil && !errors.Is(err, storage.ErrObjectNotFound) {
 		return fmt.Errorf("snapshotbundle: delete object %s: %w", key, err)
 	}
 	return nil

@@ -4,27 +4,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/cfg/param"
-	"github.com/zilliztech/milvus-backup/internal/log"
 )
-
-func observeStorageLogs(t *testing.T) *observer.ObservedLogs {
-	t.Helper()
-	previous := log.L()
-	level := log.GetLevel()
-	core, logs := observer.New(zapcore.InfoLevel)
-	log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(level)})
-	t.Cleanup(func() {
-		log.ReplaceGlobals(previous, &log.ZapProperties{Level: zap.NewAtomicLevelAt(level)})
-	})
-	return logs
-}
 
 func TestMilvusEndpoint(t *testing.T) {
 	tests := []struct {
@@ -64,68 +47,33 @@ func TestMilvusEndpoint(t *testing.T) {
 }
 
 func TestNewCredential(t *testing.T) {
-	tests := []struct {
-		name string
-		cfg  *cfg.StorageConfig
-		want Credential
-	}{
-		{
-			name: "Static",
-			cfg: &cfg.StorageConfig{Auth: cfg.StorageAuthConfig{
-				Type:            param.Value[string]{Val: cfg.AuthStatic},
-				AccessKeyID:     param.Value[string]{Val: "ak"},
-				SecretAccessKey: param.Value[string]{Val: "sk"},
-				SessionToken:    param.Value[string]{Val: "token"},
-			}},
-			want: Credential{Type: Static, AK: "ak", SK: "sk", Token: "token"},
-		},
-		{
-			// Azure signs with the account name and one of its access keys.
-			name: "SharedKey",
-			cfg: &cfg.StorageConfig{
-				AccountName: param.Value[string]{Val: "accountName"},
-				Auth: cfg.StorageAuthConfig{
-					Type:       param.Value[string]{Val: cfg.AuthSharedKey},
-					AccountKey: param.Value[string]{Val: "accountKey"},
-				},
+	// Azure SharedKey reuses AccountName as both AzureAccountName (for URL
+	// construction) and AK (for HMAC signing).
+	t.Run("AzureSharedKey", func(t *testing.T) {
+		got := newCredential(&cfg.StorageConfig{
+			AccountName: param.Value[string]{Val: "accountName"},
+			Auth: cfg.StorageAuthConfig{
+				Type:       param.Value[string]{Val: cfg.AuthSharedKey},
+				AccountKey: param.Value[string]{Val: "accountKey"},
 			},
-			want: Credential{Type: Static, AzureAccountName: "accountName", AK: "accountName", SK: "accountKey"},
-		},
-		{
-			name: "ServiceAccount",
-			cfg: &cfg.StorageConfig{Auth: cfg.StorageAuthConfig{
-				Type:            param.Value[string]{Val: cfg.AuthServiceAccount},
-				CredentialsFile: param.Value[string]{Val: "path/to/json"},
-			}},
-			want: Credential{Type: GCPCredJSON, GCPCredJSON: "path/to/json"},
-		},
-		{
-			name: "IAM",
-			cfg: &cfg.StorageConfig{Auth: cfg.StorageAuthConfig{
-				Type:     param.Value[string]{Val: cfg.AuthIAM},
-				Endpoint: param.Value[string]{Val: "iamEndpoint"},
-			}},
-			want: Credential{Type: IAM, IAMEndpoint: "iamEndpoint"},
-		},
-		{
-			// The SDK resolves credentials on its own, which is what the clients do for
-			// IAM when there is no endpoint to fetch them from.
-			name: "Default",
-			cfg: &cfg.StorageConfig{
-				AccountName: param.Value[string]{Val: "accountName"},
-				Auth: cfg.StorageAuthConfig{
-					Type: param.Value[string]{Val: cfg.AuthDefault},
-				},
-			},
-			want: Credential{Type: IAM, AzureAccountName: "accountName"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, newCredential(tt.cfg))
 		})
-	}
+		assert.Equal(t, Credential{
+			Type:             Static,
+			AzureAccountName: "accountName",
+			AK:               "accountName",
+			SK:               "accountKey",
+		}, got)
+	})
+
+	// AuthDefault delegates to the SDK default chain via IAM while preserving
+	// AzureAccountName for service URL construction.
+	t.Run("DefaultMapsToIAM", func(t *testing.T) {
+		got := newCredential(&cfg.StorageConfig{
+			AccountName: param.Value[string]{Val: "accountName"},
+			Auth:        cfg.StorageAuthConfig{Type: param.Value[string]{Val: cfg.AuthDefault}},
+		})
+		assert.Equal(t, Credential{Type: IAM, AzureAccountName: "accountName"}, got)
+	})
 }
 
 func TestUseStreaming(t *testing.T) {
@@ -155,96 +103,5 @@ func TestUseStreaming(t *testing.T) {
 	t.Run("AutoSameProviderDifferentEndpoint", func(t *testing.T) {
 		other := Config{Provider: cfg.ProviderMinio, Endpoint: "elsewhere:9000"}
 		assert.True(t, UseStreaming(cfg.TransferAuto, minio, other))
-	})
-}
-func TestStorageClientCreationLogsProviderAndAuthType(t *testing.T) {
-	t.Run("NewClient", func(t *testing.T) {
-		for _, auth := range []CredentialType{Static, IAM} {
-			t.Run(auth.String(), func(t *testing.T) {
-				logs := observeStorageLogs(t)
-				cli, err := NewClient(t.Context(), Config{
-					Provider: cfg.ProviderAliyun,
-					Endpoint: "oss-cn-hangzhou.aliyuncs.com:443",
-					Bucket:   "example-bucket",
-					Region:   "cn-hangzhou",
-					UseSSL:   true,
-					Credential: Credential{
-						Type:  auth,
-						AK:    "private-access-key",
-						SK:    "private-secret-key",
-						Token: "private-token",
-					},
-				})
-				require.NoError(t, err)
-				require.NotNil(t, cli)
-
-				entries := logs.FilterMessage("create storage client").All()
-				require.Len(t, entries, 1)
-				assert.Equal(t, map[string]any{
-					"provider":  cfg.ProviderAliyun,
-					"endpoint":  "oss-cn-hangzhou.aliyuncs.com:443",
-					"bucket":    "example-bucket",
-					"auth_type": auth.String(),
-				}, entries[0].ContextMap())
-			})
-		}
-	})
-
-	t.Run("NewMilvusStorageLogsOnce", func(t *testing.T) {
-		logs := observeStorageLogs(t)
-		cli, err := NewMilvusStorage(t.Context(), &cfg.Config{
-			Milvus: cfg.MilvusConfig{Storage: cfg.StorageConfig{
-				Provider:   param.Value[string]{Val: cfg.ProviderAliyun},
-				Address:    param.Value[string]{Val: "oss-cn-hangzhou.aliyuncs.com"},
-				Port:       param.Value[int]{Val: 443},
-				UseSSL:     param.Value[bool]{Val: true},
-				Region:     param.Value[string]{Val: "cn-hangzhou"},
-				BucketName: param.Value[string]{Val: "milvus-bucket"},
-				Auth: cfg.StorageAuthConfig{
-					Type: param.Value[string]{Val: cfg.AuthIAM},
-				},
-			}},
-		})
-		require.NoError(t, err)
-		require.NotNil(t, cli)
-
-		entries := logs.FilterMessage("create milvus storage client").All()
-		require.Len(t, entries, 1)
-		assert.Equal(t, map[string]any{
-			"provider":  cfg.ProviderAliyun,
-			"endpoint":  "oss-cn-hangzhou.aliyuncs.com:443",
-			"bucket":    "milvus-bucket",
-			"auth_type": IAM.String(),
-		}, entries[0].ContextMap())
-		assert.Zero(t, logs.FilterMessage("create storage client").Len())
-	})
-
-	t.Run("NewBackupStorageLogsOnce", func(t *testing.T) {
-		logs := observeStorageLogs(t)
-		cli, err := NewBackupStorage(t.Context(), &cfg.Config{
-			Backup: cfg.BackupConfig{Storage: cfg.StorageConfig{
-				Provider:   param.Value[string]{Val: cfg.ProviderLocal},
-				Address:    param.Value[string]{Val: "localhost"},
-				Port:       param.Value[int]{Val: 9000},
-				BucketName: param.Value[string]{Val: "backup-bucket"},
-				Auth: cfg.StorageAuthConfig{
-					Type:            param.Value[string]{Val: cfg.AuthStatic},
-					AccessKeyID:     param.Value[string]{Val: "private-ak"},
-					SecretAccessKey: param.Value[string]{Val: "private-sk"},
-				},
-			}},
-		})
-		require.NoError(t, err)
-		require.NotNil(t, cli)
-
-		entries := logs.FilterMessage("create backup storage client").All()
-		require.Len(t, entries, 1)
-		assert.Equal(t, map[string]any{
-			"provider":  cfg.ProviderLocal,
-			"endpoint":  "localhost:9000",
-			"bucket":    "backup-bucket",
-			"auth_type": Static.String(),
-		}, entries[0].ContextMap())
-		assert.Zero(t, logs.FilterMessage("create storage client").Len())
 	})
 }

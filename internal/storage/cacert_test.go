@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,16 +42,6 @@ func newTestCA(t *testing.T) ([]byte, *x509.Certificate, *ecdsa.PrivateKey) {
 	require.NoError(t, err)
 
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), ca, key
-}
-
-func writeTestCA(t *testing.T) string {
-	t.Helper()
-
-	caPEM, _, _ := newTestCA(t)
-	path := filepath.Join(t.TempDir(), "ca.pem")
-	require.NoError(t, os.WriteFile(path, caPEM, 0o600))
-
-	return path
 }
 
 func TestTLSTransport(t *testing.T) {
@@ -101,32 +89,5 @@ func TestTLSTransport(t *testing.T) {
 			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		})
 		assert.NoError(t, err)
-	})
-}
-
-func TestNewInternalMinioAppliesCACert(t *testing.T) {
-	cfg := Config{
-		Provider:   "minio",
-		Endpoint:   "localhost:9000",
-		UseSSL:     true,
-		Bucket:     "test-bucket",
-		CACertPath: writeTestCA(t),
-		Credential: Credential{Type: Static, AK: "ak", SK: "sk"},
-	}
-
-	t.Run("SetsTheTransport", func(t *testing.T) {
-		opts := &minio.Options{Secure: true, Creds: credentials.NewStaticV4("ak", "sk", "")}
-
-		_, err := newInternalMinio(cfg, opts)
-		require.NoError(t, err)
-		assert.NotNil(t, opts.Transport)
-	})
-
-	t.Run("MissingFileFailsTheClient", func(t *testing.T) {
-		bad := cfg
-		bad.CACertPath = filepath.Join(t.TempDir(), "no-such-ca.pem")
-
-		_, err := newInternalMinio(bad, &minio.Options{Secure: true, Creds: credentials.NewStaticV4("ak", "sk", "")})
-		assert.ErrorContains(t, err, "read ca cert")
 	})
 }

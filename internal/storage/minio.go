@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 
@@ -82,10 +83,15 @@ func (m *minioClient) copyObject(ctx context.Context, srcCfg Config, i CopyObjec
 	})
 }
 
+func isMinioNoSuchKey(err error) bool {
+	xmlErr, ok := errors.AsType[minio.ErrorResponse](err)
+	return ok && xmlErr.Code == "NoSuchKey"
+}
+
 func (m *minioClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	attr, err := m.cli.StatObject(ctx, m.cfg.Bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		return ObjectAttr{}, fmt.Errorf("storage: %s head object: %w", m.cfg.Provider, err)
+		return ObjectAttr{}, wrapObjectErr(m.cfg.Provider+" head object", err, isMinioNoSuchKey(err))
 	}
 
 	return ObjectAttr{Key: attr.Key, Length: attr.Size}, nil
@@ -94,12 +100,13 @@ func (m *minioClient) HeadObject(ctx context.Context, key string) (ObjectAttr, e
 func (m *minioClient) GetObject(ctx context.Context, key string) (*Object, error) {
 	obj, err := m.cli.GetObject(ctx, m.cfg.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("storage: %s get object: %w", m.cfg.Provider, err)
+		return nil, wrapObjectErr(m.cfg.Provider+" get object", err, isMinioNoSuchKey(err))
 	}
 
 	attr, err := obj.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("storage: %s get object attr: %w", m.cfg.Provider, err)
+		_ = obj.Close()
+		return nil, wrapObjectErr(m.cfg.Provider+" get object attr", err, isMinioNoSuchKey(err))
 	}
 
 	return &Object{Length: attr.Size, Body: obj}, nil
@@ -120,7 +127,12 @@ func (m *minioClient) UploadObject(ctx context.Context, i UploadObjectInput) err
 func (m *minioClient) DeleteObject(ctx context.Context, key string) error {
 	return retry.Do(ctx, func() error {
 		if err := m.cli.RemoveObject(ctx, m.cfg.Bucket, key, minio.RemoveObjectOptions{}); err != nil {
-			return fmt.Errorf("storage: %s delete object: %w", m.cfg.Provider, err)
+			notFound := isMinioNoSuchKey(err)
+			wrapped := wrapObjectErr(m.cfg.Provider+" delete object", err, notFound)
+			if notFound {
+				return retry.Unrecoverable(wrapped)
+			}
+			return wrapped
 		}
 
 		return nil

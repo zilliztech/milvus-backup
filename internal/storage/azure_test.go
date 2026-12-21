@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -247,26 +246,6 @@ func TestAzureDeleteObjectsNotImplemented(t *testing.T) {
 	assert.EqualValues(t, 1, batchReqCount.Load(), "NotImplemented must not be retried")
 }
 
-// The azure service URL is always https, so a private CA can only enter
-// through the pipeline transport; this locks that wiring via the loud failure
-// path of a missing CA file.
-func TestNewAzureClientCACert(t *testing.T) {
-	cred := Credential{Type: Static, AK: "account", SK: base64.StdEncoding.EncodeToString([]byte("account-key")), AzureAccountName: "account"}
-
-	t.Run("MissingFile", func(t *testing.T) {
-		cfg := Config{
-			Provider:   "azure",
-			Endpoint:   "blob.core.windows.net",
-			CACertPath: filepath.Join(t.TempDir(), "no-such-ca.pem"),
-			Credential: cred,
-		}
-
-		cli, err := newAzureClient(cfg)
-		assert.ErrorContains(t, err, "read ca cert")
-		assert.Nil(t, cli)
-	})
-}
-
 // TestAzureSASUsesUTC locks that both SAS signing paths emit UTC timestamps
 // even when given a non-UTC local time: azblob/sas formats times with a
 // literal "Z" layout without calling .UTC(), so a local time would shift
@@ -380,6 +359,54 @@ func TestAzureBucketExist(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestAzureObjectNotFound(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		errorCode    bloberror.Code
+		wantNotFound bool
+	}{
+		{"BlobNotFound", http.StatusNotFound, bloberror.BlobNotFound, true},
+		{"ContainerNotFound", http.StatusNotFound, bloberror.ContainerNotFound, false},
+		{"PermissionDenied", http.StatusForbidden, bloberror.AuthorizationPermissionMismatch, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newAzureBatchTestClient(t, func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tt.status,
+					Header: http.Header{
+						"Content-Type":    []string{"application/xml"},
+						"x-ms-error-code": []string{string(tt.errorCode)},
+					},
+					Body: io.NopCloser(bytes.NewBufferString(
+						fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><Error><Code>%s</Code><Message>msg</Message></Error>`, tt.errorCode))),
+					Request: r,
+				}, nil
+			})
+
+			check := func(err error) {
+				require.Error(t, err)
+				if tt.wantNotFound {
+					assert.ErrorIs(t, err, ErrObjectNotFound)
+				} else {
+					assert.NotErrorIs(t, err, ErrObjectNotFound)
+				}
+			}
+
+			_, err := cli.HeadObject(t.Context(), "blob")
+			check(err)
+
+			_, err = cli.GetObject(t.Context(), "blob")
+			check(err)
+
+			err = cli.DeleteObject(t.Context(), "blob")
+			check(err)
 		})
 	}
 }

@@ -562,7 +562,7 @@ func (c *s3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, erro
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return ObjectAttr{}, fmt.Errorf("storage: %s head object: %w", c.cfg.Provider, err)
+		return ObjectAttr{}, wrapObjectErr(c.cfg.Provider+" head object", err, isS3HeadObjectNotFound(err))
 	}
 
 	// S3 does not echo the key back on HEAD, so the attribute carries the
@@ -576,7 +576,7 @@ func (c *s3Client) GetObject(ctx context.Context, key string) (*Object, error) {
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: %s get object: %w", c.cfg.Provider, err)
+		return nil, wrapObjectErr(c.cfg.Provider+" get object", err, isNoSuchKey(err))
 	}
 
 	return &Object{Length: aws.ToInt64(out.ContentLength), Body: out.Body}, nil
@@ -613,7 +613,7 @@ func (c *s3Client) DeleteObject(ctx context.Context, key string) error {
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return fmt.Errorf("storage: %s delete object: %w", c.cfg.Provider, err)
+		return wrapObjectErr(c.cfg.Provider+" delete object", err, isNoSuchKey(err))
 	}
 
 	return nil
@@ -677,6 +677,27 @@ func isBatchDeleteUnsupported(err error) bool {
 	}
 
 	return false
+}
+
+func isNoSuchKey(err error) bool {
+	ae, ok := errors.AsType[smithy.APIError](err)
+	return ok && ae.ErrorCode() == "NoSuchKey"
+}
+
+// isS3HeadObjectNotFound recognizes a missing key on HeadObject. HTTP HEAD
+// carries no XML body, so aws-sdk-go-v2 decodes a 404 into *types.NotFound
+// (ErrorCode "NotFound"); gateways that attach an error header (e.g. MinIO's
+// X-Minio-Error-Code: NoSuchBucket) still let us reject a missing bucket.
+func isS3HeadObjectNotFound(err error) bool {
+	if re, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && re.Response != nil && re.Response.Response != nil {
+		for _, h := range []string{"X-Amz-Error-Code", "X-Minio-Error-Code"} {
+			if code := re.Response.Header.Get(h); code != "" && code != "NoSuchKey" && code != "NotFound" {
+				return false
+			}
+		}
+	}
+	ae, ok := errors.AsType[smithy.APIError](err)
+	return ok && (ae.ErrorCode() == "NotFound" || ae.ErrorCode() == "NoSuchKey")
 }
 
 func isNoSuchBucket(err error) bool {

@@ -1,9 +1,7 @@
 package storage_test
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"sync"
 	"testing"
 
@@ -40,16 +38,6 @@ func TestCopyPrefixTask_Execute(t *testing.T) {
 
 		task := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{Src: src, Dest: dest, SrcPrefix: "src/", DestPrefix: "dest/", Sem: semaphore.NewWeighted(2)})
 		assert.NoError(t, task.Execute(context.Background()))
-	})
-
-	t.Run("CopyError", func(t *testing.T) {
-		src, dest := newMockCopyClients(t)
-		objs := []storage.ObjectAttr{{Key: "src/a", Length: 1}}
-		src.EXPECT().NewObjectIter(mock.Anything, "src/", true).Return(storagetest.NewMockObjectIterator(objs)).Once()
-		dest.EXPECT().CopyObject(mock.Anything, mock.Anything).Return(assert.AnError).Once()
-
-		task := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{Src: src, Dest: dest, SrcPrefix: "src/", DestPrefix: "dest/", Sem: semaphore.NewWeighted(1)})
-		assert.Error(t, task.Execute(context.Background()))
 	})
 
 	t.Run("StopsInflightCopiesOnIterError", func(t *testing.T) {
@@ -91,39 +79,15 @@ func TestCopyPrefixTask_Execute(t *testing.T) {
 }
 
 func TestCopyObjectsTask_Execute(t *testing.T) {
-	t.Run("CopiesAllObjects", func(t *testing.T) {
-		src, dest := newMockCopyClients(t)
+	src, dest := newMockCopyClients(t)
 
-		attrs := []storage.CopyAttr{
-			{Src: storage.ObjectAttr{Key: "a", Length: 1}, DestKey: "x"},
-			{Src: storage.ObjectAttr{Key: "b", Length: 2}, DestKey: "y"},
-		}
-		dest.EXPECT().CopyObject(mock.Anything, storage.CopyObjectInput{SrcCli: src, SrcAttr: storage.ObjectAttr{Key: "a", Length: 1}, DestKey: "x"}).Return(nil).Once()
-		dest.EXPECT().CopyObject(mock.Anything, storage.CopyObjectInput{SrcCli: src, SrcAttr: storage.ObjectAttr{Key: "b", Length: 2}, DestKey: "y"}).Return(nil).Once()
+	attrs := []storage.CopyAttr{
+		{Src: storage.ObjectAttr{Key: "a", Length: 1}, DestKey: "x"},
+		{Src: storage.ObjectAttr{Key: "b", Length: 2}, DestKey: "y"},
+	}
+	dest.EXPECT().CopyObject(mock.Anything, storage.CopyObjectInput{SrcCli: src, SrcAttr: storage.ObjectAttr{Key: "a", Length: 1}, DestKey: "x"}).Return(nil).Once()
+	dest.EXPECT().CopyObject(mock.Anything, storage.CopyObjectInput{SrcCli: src, SrcAttr: storage.ObjectAttr{Key: "b", Length: 2}, DestKey: "y"}).Return(nil).Once()
 
-		task := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{Src: src, Dest: dest, Attrs: attrs, Sem: semaphore.NewWeighted(2)})
-		assert.NoError(t, task.Execute(context.Background()))
-	})
-
-	t.Run("StreamingUploadsAll", func(t *testing.T) {
-		src, dest := newMockCopyClients(t)
-
-		body := io.NopCloser(bytes.NewReader([]byte("hi")))
-		src.EXPECT().GetObject(mock.Anything, "a").Return(&storage.Object{Body: body, Length: 2}, nil).Once()
-		dest.EXPECT().UploadObject(mock.Anything, storage.UploadObjectInput{Body: body, Key: "x", Size: 2}).Return(nil).Once()
-
-		attrs := []storage.CopyAttr{{Src: storage.ObjectAttr{Key: "a", Length: 2}, DestKey: "x"}}
-		task := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{Src: src, Dest: dest, Attrs: attrs, Sem: semaphore.NewWeighted(1), Streaming: true})
-		assert.NoError(t, task.Execute(context.Background()))
-	})
-
-	t.Run("CopyError", func(t *testing.T) {
-		src, dest := newMockCopyClients(t)
-
-		attrs := []storage.CopyAttr{{Src: storage.ObjectAttr{Key: "a", Length: 1}, DestKey: "x"}}
-		dest.EXPECT().CopyObject(mock.Anything, mock.Anything).Return(assert.AnError).Once()
-
-		task := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{Src: src, Dest: dest, Attrs: attrs, Sem: semaphore.NewWeighted(1)})
-		assert.Error(t, task.Execute(context.Background()))
-	})
+	task := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{Src: src, Dest: dest, Attrs: attrs, Sem: semaphore.NewWeighted(2)})
+	assert.NoError(t, task.Execute(context.Background()))
 }

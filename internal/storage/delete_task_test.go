@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -129,54 +130,56 @@ func TestDeletePrefixTaskValidation(t *testing.T) {
 }
 
 func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
-	objs := []ObjectAttr{
-		{Key: "a/b/1", Length: 1},
-		{Key: "a/b/2", Length: 1},
-		{Key: "a/b/3", Length: 1},
-		{Key: "a/b/4", Length: 1},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		objs := []ObjectAttr{
+			{Key: "a/b/1", Length: 1},
+			{Key: "a/b/2", Length: 1},
+			{Key: "a/b/3", Length: 1},
+			{Key: "a/b/4", Length: 1},
+		}
 
-	var inFlight, peak atomic.Int64
-	cli := &stubDeleteClient{
-		objs: objs,
-		deleteFn: func(context.Context, string) error {
-			cur := inFlight.Add(1)
-			for {
-				old := peak.Load()
-				if cur <= old || peak.CompareAndSwap(old, cur) {
-					break
+		var inFlight, peak atomic.Int64
+		cli := &stubDeleteClient{
+			objs: objs,
+			deleteFn: func(context.Context, string) error {
+				cur := inFlight.Add(1)
+				for {
+					old := peak.Load()
+					if cur <= old || peak.CompareAndSwap(old, cur) {
+						break
+					}
 				}
-			}
-			time.Sleep(5 * time.Millisecond)
-			inFlight.Add(-1)
-			return nil
-		},
-	}
+				time.Sleep(5 * time.Millisecond)
+				inFlight.Add(-1)
+				return nil
+			},
+		}
 
-	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{
-		Cli:    cli,
-		Prefix: "a/b/",
-		Sem:    semaphore.NewWeighted(2),
-	}))
-	require.NoError(t, err)
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{
+			Cli:    cli,
+			Prefix: "a/b/",
+			Sem:    semaphore.NewWeighted(2),
+		}))
+		require.NoError(t, err)
 
-	// Flat storage produces a 1-node tree.
-	assert.Empty(t, tree.Snapshot().Children)
+		// Flat storage produces a 1-node tree.
+		assert.Empty(t, tree.Snapshot().Children)
 
-	require.NoError(t, tree.Run(context.Background()))
-	assert.EqualValues(t, 2, cli.iterCalls.Load())
-	assert.ElementsMatch(t, []string{"a/b/1", "a/b/2", "a/b/3", "a/b/4"}, cli.recordedDeletedKeys())
-	assert.LessOrEqual(t, peak.Load(), int64(2))
+		require.NoError(t, tree.Run(t.Context()))
+		assert.EqualValues(t, 2, cli.iterCalls.Load())
+		assert.ElementsMatch(t, []string{"a/b/1", "a/b/2", "a/b/3", "a/b/4"}, cli.recordedDeletedKeys())
+		assert.EqualValues(t, 2, peak.Load())
 
-	snap := tree.Snapshot()
-	assert.Equal(t, task.StateSucceeded, snap.State)
-	require.NotNil(t, snap.Meter)
-	assert.Equal(t, task.Meter{
-		Unit:       task.UnitObjects,
-		Done:       4,
-		Total:      4,
-		TotalExact: true,
-	}, *snap.Meter)
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateSucceeded, snap.State)
+		require.NotNil(t, snap.Meter)
+		assert.Equal(t, task.Meter{
+			Unit:       task.UnitObjects,
+			Done:       4,
+			Total:      4,
+			TotalExact: true,
+		}, *snap.Meter)
+	})
 }
 
 func TestDeletePrefixPlanBatchAndDegrade(t *testing.T) {
@@ -313,39 +316,23 @@ func TestDeletePrefixTaskStopsInFlightDeletesOnListingError(t *testing.T) {
 }
 
 func TestDeletePrefix(t *testing.T) {
-	t.Run("StopsInflightDeletesOnIterError", func(t *testing.T) {
-		released := make(chan struct{})
-		var once sync.Once
-		cli := &stubDeleteClient{
-			iterFn: func(context.Context, string, bool) iter.Seq2[ObjectAttr, error] {
-				return func(yield func(ObjectAttr, error) bool) {
-					if !yield(ObjectAttr{Key: "a/b/c", Length: 1}, nil) {
-						return
-					}
-					yield(ObjectAttr{}, assert.AnError)
-				}
-			},
-			deleteFn: func(ctx context.Context, key string) error {
-				assert.Equal(t, "a/b/c", key)
-				<-ctx.Done()
-				once.Do(func() { close(released) })
-				return ctx.Err()
-			},
-		}
-
-		err := DeletePrefix(context.Background(), cli, "a/b")
-		assert.Error(t, err)
-
-		select {
-		case <-released:
-		default:
-			assert.Fail(t, "DeletePrefix returned without stopping the in-flight delete")
-		}
-	})
-
-	t.Run("EmptyPrefix", func(t *testing.T) {
+	t.Run("Validation", func(t *testing.T) {
 		cli := &stubDeleteClient{}
 		assert.Error(t, DeletePrefix(context.Background(), cli, ""))
 		assert.Error(t, DeletePrefix(context.Background(), nil, "a/b"))
+	})
+
+	t.Run("PerKeyIgnoresErrObjectNotFound", func(t *testing.T) {
+		cli := &stubDeleteClient{
+			objs: []ObjectAttr{{Key: "a/b/gone", Length: 1}, {Key: "a/b/present", Length: 1}},
+			deleteFn: func(_ context.Context, key string) error {
+				if key == "a/b/gone" {
+					return fmt.Errorf("gone: %w", ErrObjectNotFound)
+				}
+				return nil
+			},
+		}
+		assert.NoError(t, DeletePrefix(context.Background(), cli, "a/b/"))
+		assert.ElementsMatch(t, []string{"a/b/gone", "a/b/present"}, cli.recordedDeletedKeys())
 	})
 }

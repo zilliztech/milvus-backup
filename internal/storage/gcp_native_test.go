@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	gcs "cloud.google.com/go/storage"
 	"github.com/stretchr/testify/assert"
@@ -62,4 +65,67 @@ func TestGCPNativeUploadReturnsCommitFailure(t *testing.T) {
 	store := gcpNativeClient{client: client, cfg: Config{Bucket: "state"}}
 	err = store.UploadObject(t.Context(), UploadObjectInput{Key: "task", Body: strings.NewReader("stain"), Size: 5})
 	require.ErrorContains(t, err, "403")
+}
+
+func TestGCPNativeObjectNotFound(t *testing.T) {
+	newStubGCSClient := func(t *testing.T, tr roundTripperFunc) gcpNativeClient {
+		t.Helper()
+		client, err := gcs.NewClient(
+			t.Context(),
+			option.WithEndpoint("http://gcs.example/storage/v1/"),
+			option.WithoutAuthentication(),
+			option.WithHTTPClient(&http.Client{Transport: tr}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+		return gcpNativeClient{client: client, cfg: Config{Bucket: "state"}}
+	}
+
+	jsonResp := func(status int, body string) *http.Response {
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+	}
+
+	t.Run("MissingObject404WrapsErrObjectNotFound", func(t *testing.T) {
+		var deleteAttempts atomic.Int32
+		store := newStubGCSClient(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				deleteAttempts.Add(1)
+			}
+			return jsonResp(http.StatusNotFound, `{"error":{"code":404,"message":"No such object"}}`), nil
+		})
+
+		_, err := store.HeadObject(t.Context(), "missing")
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+
+		_, err = store.GetObject(t.Context(), "missing")
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+
+		err = store.DeleteObject(t.Context(), "missing")
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.EqualValues(t, 1, deleteAttempts.Load())
+	})
+
+	t.Run("Forbidden403IsNotErrObjectNotFound", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := newStubGCSClient(t, func(*http.Request) (*http.Response, error) {
+				return jsonResp(http.StatusForbidden, `{"error":{"code":403,"message":"Forbidden"}}`), nil
+			})
+
+			_, err := store.HeadObject(t.Context(), "denied")
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrObjectNotFound)
+
+			_, err = store.GetObject(t.Context(), "denied")
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrObjectNotFound)
+
+			err = store.DeleteObject(t.Context(), "denied")
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrObjectNotFound)
+		})
+	})
 }
