@@ -34,7 +34,7 @@ Every new execution shape (e.g., 2PC import, snapshot export/restore, secondary 
 #### Non-Goals & Hard Constraints
 - **No Runtime Dynamic Subtree Expansion**: The tree topology MUST be 100% constructed and frozen during the planning phase before execution starts. Mutating nodes or attaching subtrees at runtime is forbidden. An immutable topology guarantees lock-free structural traversal, deterministic `NodeID`s for resume, and build-time static validation of semaphore ordering.
 - **No Arbitrary String-Edged DAG**: Dependencies are structural (`Serial` / `Parallel`), eliminating cycles and dangling references by construction.
-- **No Untyped Data Bus (`map[string]any`)**: Narrow, typed collaborators (such as `metaBuilder`) remain bound via Go struct fields at build time. The tree engine schedules lifecycles, not untyped payloads.
+- **No Untyped Data Bus (`map[string]any`)**: Narrow, typed collaborators (such as `metaBuilder`) and directional typed value slots (`task.NewSlot[T](name)` exposing `SlotWriter[T]` / `SlotReader[T]`) remain bound via Go struct fields at build time. The tree engine schedules lifecycles, not untyped payloads.
 
 ### 3. Core Model & Primitives
 
@@ -297,7 +297,7 @@ stateDiagram-v2
 #### 非目标与硬性约束（Non-Goals & Hard Constraints）
 - **禁止运行期动态展开子树**：树拓扑必须在构建期（Plan 阶段）100% 静态定型并冻结，运行期严禁增删节点或动态挂载子树。不可变拓扑（Immutable Topology）保证了树结构遍历完全免锁、`NodeID` 绝对确定，并允许在任务启动前静态校验信号量获取层级以杜绝死锁。
 - **不做任意连边的通用 DAG 引擎**：禁止基于字符串 ID 的任意连边，从结构上根除环路（Cycle）与悬空依赖。
-- **不做无类型的跨节点传参总线**：禁止引入 `map[string]any` 上下文包；少量强类型协作对象（如 `metaBuilder`）仍在建树期通过 Go 结构体字段安全绑定。
+- **不做无类型的跨节点传参总线**：禁止引入 `map[string]any` 上下文包；运行期跨串行屏障的值传递采用编译期强类型单对象槽位 `task.NewSlot[T](name)`（显式分离只写视图 `SlotWriter[T]` 与只读视图 `SlotReader[T]`），与 `metaBuilder` 等窄协作对象一并在建树期通过 Go 结构体字段静态绑定。
 
 ### 3. 核心抽象与原语
 
