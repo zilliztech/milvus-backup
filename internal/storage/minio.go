@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"sync/atomic"
 
 	"github.com/minio/minio-go/v7"
 	"go.uber.org/zap"
@@ -205,3 +206,79 @@ func (m *minioClient) CreateBucket(ctx context.Context) error {
 
 	return nil
 }
+
+var _ copier = (*minioCopier)(nil)
+
+// unwrapMinioClient extracts the underlying *minioClient from either a direct
+// *minioClient or the *gcpClient wrapper that hides non-Client methods.
+func unwrapMinioClient(cli Client) (*minioClient, bool) {
+	switch c := cli.(type) {
+	case *minioClient:
+		return c, c != nil
+	case *gcpClient:
+		if c == nil {
+			return nil, false
+		}
+		mc, ok := c.Client.(*minioClient)
+		return mc, ok && mc != nil
+	default:
+		return nil, false
+	}
+}
+
+// minioCopier performs server-side single-part copies across minio-backed
+// clients (the GCS XML adapter, which has no multipart copy API).
+type minioCopier struct {
+	src  *minioClient
+	dest *minioClient
+
+	bytes  atomic.Int64
+	logger *zap.Logger
+}
+
+func newMinioCopier(src, dest *minioClient) *minioCopier {
+	return &minioCopier{
+		src:  src,
+		dest: dest,
+		logger: log.L().With(
+			zap.String("src", src.cfg.Bucket),
+			zap.String("dest", dest.cfg.Bucket),
+			zap.String("copier", "minio"),
+		),
+	}
+}
+
+func (m *minioCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+	m.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
+
+	dst := minio.CopyDestOptions{Bucket: m.dest.cfg.Bucket, Object: copyAttr.DestKey}
+	src := minio.CopySrcOptions{Bucket: m.src.cfg.Bucket, Object: copyAttr.Src.Key}
+	err := retry.Do(ctx, func() error {
+		// minio-go >= v7.4.0 detects the S3 "200 OK with an embedded <Error>"
+		// failure mode itself (minio-go#2306) and returns it as an error here.
+		if _, err := m.dest.cli.CopyObject(ctx, dst, src); err != nil {
+			notFound := isMinioNoSuchKey(err)
+			wrapped := wrapObjectErr(
+				fmt.Sprintf("%s copy from %s/%s to %s/%s", m.dest.cfg.Provider, m.src.cfg.Bucket, copyAttr.Src.Key, m.dest.cfg.Bucket, copyAttr.DestKey),
+				err,
+				notFound,
+			)
+			if notFound {
+				return retry.Unrecoverable(wrapped)
+			}
+			return wrapped
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	m.bytes.Add(copyAttr.Src.Length)
+	return nil
+}
+
+func (m *minioCopier) copied() int64 { return m.bytes.Load() }
+
+func (m *minioCopier) reset() { m.bytes.Store(0) }
