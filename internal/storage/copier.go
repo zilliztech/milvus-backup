@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"sync/atomic"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -15,6 +18,76 @@ import (
 type CopyAttr struct {
 	Src     ObjectAttr
 	DestKey string
+}
+
+func sliceCopyAttrs(attrs []CopyAttr) iter.Seq2[CopyAttr, error] {
+	return func(yield func(CopyAttr, error) bool) {
+		for _, attr := range attrs {
+			if !yield(attr, nil) {
+				return
+			}
+		}
+	}
+}
+
+func acquireSem(ctx context.Context, sem *semaphore.Weighted) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if sem == nil {
+		return func() {}, nil
+	}
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { sem.Release(1) }, nil
+}
+
+// runObjectCopies drives per-object copies where one object consumes one permit
+// from sem, canceling in-flight copies promptly on iteration error or caller
+// cancellation.
+func runObjectCopies(
+	ctx context.Context,
+	sem *semaphore.Weighted,
+	attrs iter.Seq2[CopyAttr, error],
+	copyOne func(context.Context, CopyAttr) error,
+) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	g, subCtx := errgroup.WithContext(ctx)
+
+	var loopErr error
+	for attr, err := range attrs {
+		if err != nil {
+			loopErr = err
+			break
+		}
+
+		release, acqErr := acquireSem(subCtx, sem)
+		if acqErr != nil {
+			// If subCtx was canceled while parent ctx is still live, an
+			// in-flight copyOne failed inside g; let g.Wait() report that
+			// root cause instead of masking it with subCtx.Err().
+			if ctx.Err() != nil {
+				loopErr = fmt.Errorf("storage: acquire semaphore: %w", acqErr)
+			}
+			break
+		}
+		g.Go(func() error {
+			defer release()
+			return copyOne(subCtx, attr)
+		})
+	}
+
+	if loopErr != nil {
+		cancel()
+	}
+
+	waitErr := g.Wait()
+	if loopErr != nil {
+		return loopErr
+	}
+	return waitErr
 }
 
 type trackReader struct {
@@ -37,7 +110,7 @@ func (t *trackReader) Read(p []byte) (int, error) {
 }
 
 type copier interface {
-	copy(ctx context.Context, copyAttr CopyAttr) error
+	copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error
 	copied() int64
 	reset()
 }
@@ -47,13 +120,18 @@ type copier interface {
 type directCopier struct {
 	src  Client
 	dest Client
+	sem  *semaphore.Weighted
 
 	bytes atomic.Int64
 
 	logger *zap.Logger
 }
 
-func (dc *directCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (dc *directCopier) copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error {
+	return runObjectCopies(ctx, dc.sem, attrs, dc.copyObject)
+}
+
+func (dc *directCopier) copyObject(ctx context.Context, copyAttr CopyAttr) error {
 	dc.logger.Debug("copy object", zap.String("src", copyAttr.Src.Key), zap.String("dest", copyAttr.DestKey))
 
 	i := CopyObjectInput{SrcCli: dc.src, SrcAttr: copyAttr.Src, DestKey: copyAttr.DestKey}
@@ -75,13 +153,18 @@ func (dc *directCopier) reset() { dc.bytes.Store(0) }
 type streamingCopier struct {
 	src  Client
 	dest Client
+	sem  *semaphore.Weighted
 
 	bytes atomic.Int64
 
 	logger *zap.Logger
 }
 
-func (sc *streamingCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (sc *streamingCopier) copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error {
+	return runObjectCopies(ctx, sc.sem, attrs, sc.copyObject)
+}
+
+func (sc *streamingCopier) copyObject(ctx context.Context, copyAttr CopyAttr) error {
 	sc.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
 
 	return retry.Do(ctx, func() error {
@@ -108,15 +191,15 @@ func (sc *streamingCopier) copied() int64 { return sc.bytes.Load() }
 
 func (sc *streamingCopier) reset() { sc.bytes.Store(0) }
 
-func newCopier(src, dest Client, streaming bool) copier {
+func newCopier(src, dest Client, sem *semaphore.Weighted, streaming bool) copier {
 	logger := log.L().With(
 		zap.String("src", src.Config().Bucket),
 		zap.String("dest", dest.Config().Bucket),
 	)
 
 	if streaming {
-		return &streamingCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "streaming"))}
+		return &streamingCopier{src: src, dest: dest, sem: sem, logger: logger.With(zap.String("copier", "streaming"))}
 	}
 
-	return &directCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "direct"))}
+	return &directCopier{src: src, dest: dest, sem: sem, logger: logger.With(zap.String("copier", "direct"))}
 }

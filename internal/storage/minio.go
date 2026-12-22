@@ -9,6 +9,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -231,15 +232,17 @@ func unwrapMinioClient(cli Client) (*minioClient, bool) {
 type minioCopier struct {
 	src  *minioClient
 	dest *minioClient
+	sem  *semaphore.Weighted
 
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newMinioCopier(src, dest *minioClient) *minioCopier {
+func newMinioCopier(src, dest *minioClient, sem *semaphore.Weighted) *minioCopier {
 	return &minioCopier{
 		src:  src,
 		dest: dest,
+		sem:  sem,
 		logger: log.L().With(
 			zap.String("src", src.cfg.Bucket),
 			zap.String("dest", dest.cfg.Bucket),
@@ -248,7 +251,11 @@ func newMinioCopier(src, dest *minioClient) *minioCopier {
 	}
 }
 
-func (m *minioCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (m *minioCopier) copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error {
+	return runObjectCopies(ctx, m.sem, attrs, m.copyObject)
+}
+
+func (m *minioCopier) copyObject(ctx context.Context, copyAttr CopyAttr) error {
 	m.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
 
 	dst := minio.CopyDestOptions{Bucket: m.dest.cfg.Bucket, Object: copyAttr.DestKey}

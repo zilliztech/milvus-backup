@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/semaphore"
 )
 
 type stubTokenSource struct {
@@ -227,11 +228,11 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(destWrap)
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, semaphore.NewWeighted(1))
+		err := cp.copy(t.Context(), sliceCopyAttrs([]CopyAttr{{
 			Src:     ObjectAttr{Key: "src/file.bin", Length: 512},
 			DestKey: "dest/file.bin",
-		})
+		}}))
 		require.NoError(t, err)
 		assert.Equal(t, http.MethodPut, gotMethod)
 		assert.Equal(t, "/dest-bucket/dest/file.bin", gotPath)
@@ -262,11 +263,11 @@ func TestMinioCopier_Copy(t *testing.T) {
 			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 			require.True(t, ok)
 
-			cp := newMinioCopier(src, dest)
-			err := cp.copy(t.Context(), CopyAttr{
+			cp := newMinioCopier(src, dest, semaphore.NewWeighted(1))
+			err := cp.copy(t.Context(), sliceCopyAttrs([]CopyAttr{{
 				Src:     ObjectAttr{Key: "src/key", Length: 256},
 				DestKey: "dest/key",
-			})
+			}}))
 			require.NoError(t, err)
 			assert.GreaterOrEqual(t, attempts.Load(), int32(3))
 			assert.EqualValues(t, 256, cp.copied())
@@ -285,11 +286,11 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, semaphore.NewWeighted(1))
+		err := cp.copy(t.Context(), sliceCopyAttrs([]CopyAttr{{
 			Src:     ObjectAttr{Key: "missing", Length: 128},
 			DestKey: "dest/key",
-		})
+		}}))
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 		assert.EqualValues(t, 1, attempts.Load())
 		assert.Zero(t, cp.copied())

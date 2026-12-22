@@ -15,6 +15,7 @@ import (
 	"cloud.google.com/go/storage"
 	"go.uber.org/zap"
 	"golang.org/x/oauth2/google"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 
@@ -250,15 +251,17 @@ var _ copier = (*gcpNativeCopier)(nil)
 type gcpNativeCopier struct {
 	src  *gcpNativeClient
 	dest *gcpNativeClient
+	sem  *semaphore.Weighted
 
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newGCPNativeCopier(src, dest *gcpNativeClient) *gcpNativeCopier {
+func newGCPNativeCopier(src, dest *gcpNativeClient, sem *semaphore.Weighted) *gcpNativeCopier {
 	return &gcpNativeCopier{
 		src:  src,
 		dest: dest,
+		sem:  sem,
 		logger: log.L().With(
 			zap.String("src", src.cfg.Bucket),
 			zap.String("dest", dest.cfg.Bucket),
@@ -267,7 +270,11 @@ func newGCPNativeCopier(src, dest *gcpNativeClient) *gcpNativeCopier {
 	}
 }
 
-func (g *gcpNativeCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (g *gcpNativeCopier) copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error {
+	return runObjectCopies(ctx, g.sem, attrs, g.copyObject)
+}
+
+func (g *gcpNativeCopier) copyObject(ctx context.Context, copyAttr CopyAttr) error {
 	g.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
 
 	srcObj := g.dest.client.Bucket(g.src.cfg.Bucket).Object(copyAttr.Src.Key)

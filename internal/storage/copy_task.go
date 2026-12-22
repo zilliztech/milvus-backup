@@ -3,11 +3,11 @@ package storage
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 
 	"github.com/samber/lo/mutable"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
@@ -37,7 +37,7 @@ func NewCopyPrefixTask(opt CopyPrefixOpt) *CopyPrefixTask {
 	return &CopyPrefixTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
+		copier: newCopier(opt.Src, opt.Dest, opt.Sem, opt.Streaming),
 
 		logger: log.L().With(zap.String("src", opt.SrcPrefix), zap.String("dest", opt.DestPrefix)),
 	}
@@ -49,66 +49,33 @@ func (c *CopyPrefixTask) Copied() int64 {
 	return c.copier.copied()
 }
 
-func (c *CopyPrefixTask) copy(ctx context.Context, src ObjectAttr) error {
-	destKey := strings.Replace(src.Key, c.opt.SrcPrefix, c.opt.DestPrefix, 1)
-	attr := CopyAttr{Src: src, DestKey: destKey}
+func (c *CopyPrefixTask) attrs(ctx context.Context) iter.Seq2[CopyAttr, error] {
+	return func(yield func(CopyAttr, error) bool) {
+		for src, err := range c.opt.Src.NewObjectIter(ctx, c.opt.SrcPrefix, true) {
+			if err != nil {
+				yield(CopyAttr{}, fmt.Errorf("storage: copy prefix iter object: %w", err))
+				return
+			}
+			if src.IsEmpty() && strings.HasSuffix(src.Key, "/") {
+				continue
+			}
 
-	if err := c.copier.copy(ctx, attr); err != nil {
-		return fmt.Errorf("storage: copy prefix: %w", err)
+			destKey := strings.Replace(src.Key, c.opt.SrcPrefix, c.opt.DestPrefix, 1)
+			if !yield(CopyAttr{Src: src, DestKey: destKey}, nil) {
+				return
+			}
+		}
 	}
-
-	return nil
 }
 
 func (c *CopyPrefixTask) Execute(ctx context.Context) error {
 	c.logger.Info("start copy prefix")
 	c.copier.reset()
 
-	// Derive a cancellable context so in-flight copies can be stopped when the
-	// loop bails early, then join them through the single Wait below.
-	// defer cancel() satisfies vet's lostcancel check; it is a no-op on the
-	// happy path where Wait has already joined every copy.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	g, subCtx := errgroup.WithContext(ctx)
-
-	var loopErr error
-	for attr, err := range c.opt.Src.NewObjectIter(ctx, c.opt.SrcPrefix, true) {
-		if err != nil {
-			loopErr = fmt.Errorf("storage: copy prefix iter object: %w", err)
-			break
-		}
-		if attr.IsEmpty() && strings.HasSuffix(attr.Key, "/") {
-			continue
-		}
-
-		if err := c.opt.Sem.Acquire(ctx, 1); err != nil {
-			loopErr = fmt.Errorf("storage: copy prefix acquire semaphore: %w", err)
-			break
-		}
-		g.Go(func() error {
-			defer c.opt.Sem.Release(1)
-
-			if err := c.copy(subCtx, attr); err != nil {
-				return fmt.Errorf("storage: copy prefix: %w", err)
-			}
-
-			return nil
-		})
-	}
-
-	// If the loop bailed early, stop the in-flight copies so Wait below
-	// returns promptly instead of running them to completion.
-	if loopErr != nil {
-		cancel()
-	}
-
-	waitErr := g.Wait()
-	if loopErr != nil {
-		return loopErr
-	}
-	if waitErr != nil {
-		return fmt.Errorf("storage: copy prefix: %w", waitErr)
+	if err := c.copier.copy(ctx, c.attrs(ctx)); err != nil {
+		return fmt.Errorf("storage: copy prefix: %w", err)
 	}
 
 	return nil
@@ -135,7 +102,7 @@ func NewCopyObjectsTask(opt CopyObjectsOpt) *CopyObjectsTask {
 	return &CopyObjectsTask{
 		opt: opt,
 
-		copier: newCopier(opt.Src, opt.Dest, opt.Streaming),
+		copier: newCopier(opt.Src, opt.Dest, opt.Sem, opt.Streaming),
 	}
 }
 
@@ -151,43 +118,8 @@ func (c *CopyObjectsTask) Execute(ctx context.Context) error {
 	// shuffle to avoid hot region
 	mutable.Shuffle(c.opt.Attrs)
 
-	// Derive a cancellable context so in-flight copies can be stopped when the
-	// loop bails early, then join them through the single Wait below.
-	// defer cancel() satisfies vet's lostcancel check; it is a no-op on the
-	// happy path where Wait has already joined every copy.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, subCtx := errgroup.WithContext(ctx)
-
-	var loopErr error
-	for _, attr := range c.opt.Attrs {
-		if err := c.opt.Sem.Acquire(ctx, 1); err != nil {
-			loopErr = fmt.Errorf("storage: copy objects acquire semaphore: %w", err)
-			break
-		}
-		g.Go(func() error {
-			defer c.opt.Sem.Release(1)
-
-			if err := c.copier.copy(subCtx, attr); err != nil {
-				return fmt.Errorf("storage: copy objects: %w", err)
-			}
-
-			return nil
-		})
-	}
-
-	// If the loop bailed early, stop the in-flight copies so Wait below
-	// returns promptly instead of running them to completion.
-	if loopErr != nil {
-		cancel()
-	}
-
-	waitErr := g.Wait()
-	if loopErr != nil {
-		return loopErr
-	}
-	if waitErr != nil {
-		return fmt.Errorf("storage: copy objects: %w", waitErr)
+	if err := c.copier.copy(ctx, sliceCopyAttrs(c.opt.Attrs)); err != nil {
+		return fmt.Errorf("storage: copy objects: %w", err)
 	}
 
 	return nil

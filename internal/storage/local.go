@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
@@ -289,15 +290,17 @@ var localCopyBufPool = sync.Pool{
 }
 
 // localCopier copies files directly on the local filesystem while honoring
-// context cancellation, preserving directory and file permission modes, and
-// rolling back partial files and byte counts on failure.
+// context cancellation and sem concurrency, preserving directory and file
+// permission modes, and rolling back partial files and byte counts on failure.
 type localCopier struct {
+	sem    *semaphore.Weighted
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newLocalCopier(src, dest *localClient) *localCopier {
+func newLocalCopier(src, dest *localClient, sem *semaphore.Weighted) *localCopier {
 	return &localCopier{
+		sem: sem,
 		logger: log.L().With(
 			zap.String("src", src.config.Bucket),
 			zap.String("dest", dest.config.Bucket),
@@ -306,7 +309,11 @@ func newLocalCopier(src, dest *localClient) *localCopier {
 	}
 }
 
-func (c *localCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (c *localCopier) copy(ctx context.Context, attrs iter.Seq2[CopyAttr, error]) error {
+	return runObjectCopies(ctx, c.sem, attrs, c.copyObject)
+}
+
+func (c *localCopier) copyObject(ctx context.Context, copyAttr CopyAttr) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("storage: local copier: %w", err)
 	}
