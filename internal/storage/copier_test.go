@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 )
 
 type trackingReadCloser struct {
@@ -100,10 +99,10 @@ func TestStreamingCopier_Copy(t *testing.T) {
 				},
 			}
 
-			err := sc.copy(t.Context(), sliceCopyAttrs([]CopyAttr{{
+			err := sc.copy(t.Context(), CopyAttr{
 				Src:     ObjectAttr{Key: "src/obj", Length: int64(len(payload))},
 				DestKey: "dest/obj",
-			}}))
+			})
 			require.NoError(t, err)
 			assert.EqualValues(t, 2, uploadAttempts.Load())
 			assert.EqualValues(t, 2, closed.Load(), "every GetObject body must be closed across retries")
@@ -138,67 +137,11 @@ func TestStreamingCopier_Copy(t *testing.T) {
 		}
 		sc := &streamingCopier{src: src, dest: dest, logger: zap.NewNop()}
 
-		err := sc.copy(ctx, sliceCopyAttrs([]CopyAttr{{
+		err := sc.copy(ctx, CopyAttr{
 			Src:     ObjectAttr{Key: "src/obj", Length: int64(len(payload))},
 			DestKey: "dest/obj",
-		}}))
+		})
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Zero(t, sc.copied())
-	})
-}
-
-func TestRunObjectCopies(t *testing.T) {
-	t.Run("BoundsConcurrencyToSemaphoreWeight", func(t *testing.T) {
-		attrs := make([]CopyAttr, 6)
-		for i := range attrs {
-			attrs[i] = CopyAttr{Src: ObjectAttr{Key: "k", Length: 1}, DestKey: "d"}
-		}
-
-		var inFlight, maxInFlight, completed atomic.Int32
-		twoRunning := make(chan struct{})
-		releaseFirstWave := make(chan struct{})
-		go func() {
-			<-twoRunning
-			close(releaseFirstWave)
-		}()
-
-		err := runObjectCopies(t.Context(), semaphore.NewWeighted(2), sliceCopyAttrs(attrs), func(_ context.Context, _ CopyAttr) error {
-			cur := inFlight.Add(1)
-			for {
-				prev := maxInFlight.Load()
-				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
-			if cur == 2 {
-				select {
-				case twoRunning <- struct{}{}:
-				default:
-				}
-			}
-			<-releaseFirstWave
-			inFlight.Add(-1)
-			completed.Add(1)
-			return nil
-		})
-		require.NoError(t, err)
-		assert.EqualValues(t, 2, maxInFlight.Load())
-		assert.EqualValues(t, len(attrs), completed.Load())
-	})
-
-	t.Run("PropagatesRootCauseCopyErrorWhenSemaphoreFull", func(t *testing.T) {
-		attrs := make([]CopyAttr, 5)
-		for i := range attrs {
-			attrs[i] = CopyAttr{Src: ObjectAttr{Key: "k", Length: 1}, DestKey: "d"}
-		}
-
-		rootErr := errors.New("copy boom")
-		var calls atomic.Int32
-		err := runObjectCopies(t.Context(), semaphore.NewWeighted(1), sliceCopyAttrs(attrs), func(_ context.Context, _ CopyAttr) error {
-			calls.Add(1)
-			return rootErr
-		})
-		assert.ErrorIs(t, err, rootErr)
-		assert.LessOrEqual(t, calls.Load(), int32(2))
 	})
 }
