@@ -7,14 +7,18 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"cloud.google.com/go/storage"
+	"go.uber.org/zap"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 
+	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
@@ -237,3 +241,67 @@ func getProjectID(byts []byte) (string, error) {
 	projectID := fmt.Sprintf("%v", propertyValue)
 	return projectID, nil
 }
+
+var _ copier = (*gcpNativeCopier)(nil)
+
+// gcpNativeCopier copies objects within Google Cloud Storage using the native
+// objects.rewrite API (CopierFrom), reporting incremental progress after each
+// rewrite step and rolling back uncommitted bytes if a multi-step rewrite fails.
+type gcpNativeCopier struct {
+	src  *gcpNativeClient
+	dest *gcpNativeClient
+
+	bytes  atomic.Int64
+	logger *zap.Logger
+}
+
+func newGCPNativeCopier(src, dest *gcpNativeClient) *gcpNativeCopier {
+	return &gcpNativeCopier{
+		src:  src,
+		dest: dest,
+		logger: log.L().With(
+			zap.String("src", src.cfg.Bucket),
+			zap.String("dest", dest.cfg.Bucket),
+			zap.String("copier", "gcp_native"),
+		),
+	}
+}
+
+func (g *gcpNativeCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+	g.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
+
+	srcObj := g.dest.client.Bucket(g.src.cfg.Bucket).Object(copyAttr.Src.Key)
+	dstObj := g.dest.client.Bucket(g.dest.cfg.Bucket).Object(copyAttr.DestKey).
+		Retryer(storage.WithPolicy(storage.RetryAlways))
+
+	var reported int64
+	cp := dstObj.CopierFrom(srcObj)
+	cp.ProgressFunc = func(copiedBytes, _ uint64) {
+		cur := int64(min(copiedBytes, uint64(math.MaxInt64)))
+		if delta := cur - reported; delta > 0 {
+			reported = cur
+			g.bytes.Add(delta)
+		}
+	}
+
+	if _, err := cp.Run(ctx); err != nil {
+		if reported > 0 {
+			g.bytes.Add(-reported)
+		}
+		return wrapObjectErr(
+			fmt.Sprintf("gcp native copy object from %s/%s to %s/%s", g.src.cfg.Bucket, copyAttr.Src.Key, g.dest.cfg.Bucket, copyAttr.DestKey),
+			err,
+			errors.Is(err, storage.ErrObjectNotExist),
+		)
+	}
+
+	if copyAttr.Src.Length > reported {
+		g.bytes.Add(copyAttr.Src.Length - reported)
+	}
+
+	return nil
+}
+
+func (g *gcpNativeCopier) copied() int64 { return g.bytes.Load() }
+
+func (g *gcpNativeCopier) reset() { g.bytes.Store(0) }

@@ -10,6 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
+
+	"go.uber.org/zap"
+
+	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
 var _ Client = (*localClient)(nil)
@@ -270,3 +276,129 @@ func (l *localClient) BucketExist(_ context.Context, _ string) (bool, error) {
 func (l *localClient) CreateBucket(_ context.Context) error {
 	return nil
 }
+
+var _ copier = (*localCopier)(nil)
+
+const _localCopyBufSize = 1 << 20 // 1 MiB
+
+var localCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, _localCopyBufSize)
+		return &buf
+	},
+}
+
+// localCopier copies files directly on the local filesystem while honoring
+// context cancellation, preserving directory and file permission modes, and
+// rolling back partial files and byte counts on failure.
+type localCopier struct {
+	bytes  atomic.Int64
+	logger *zap.Logger
+}
+
+func newLocalCopier(src, dest *localClient) *localCopier {
+	return &localCopier{
+		logger: log.L().With(
+			zap.String("src", src.config.Bucket),
+			zap.String("dest", dest.config.Bucket),
+			zap.String("copier", "local"),
+		),
+	}
+}
+
+func (c *localCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("storage: local copier: %w", err)
+	}
+
+	c.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
+
+	srcDirInfo, err := os.Stat(filepath.Dir(copyAttr.Src.Key))
+	if err != nil {
+		return wrapObjectErr("local copier stat src parent dir", err, errors.Is(err, fs.ErrNotExist))
+	}
+
+	src, err := os.Open(copyAttr.Src.Key)
+	if err != nil {
+		return wrapObjectErr("local copier open src file", err, errors.Is(err, fs.ErrNotExist))
+	}
+	defer src.Close()
+
+	srcStat, err := src.Stat()
+	if err != nil {
+		return fmt.Errorf("storage: local copier stat src file: %w", err)
+	}
+
+	if destStat, statErr := os.Stat(copyAttr.DestKey); statErr == nil && os.SameFile(srcStat, destStat) {
+		return fmt.Errorf("storage: local copier src %s and dest %s refer to the same file", copyAttr.Src.Key, copyAttr.DestKey)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(copyAttr.DestKey), srcDirInfo.Mode()); err != nil {
+		return fmt.Errorf("storage: local copier create dest parent dir: %w", err)
+	}
+
+	dest, err := os.Create(copyAttr.DestKey)
+	if err != nil {
+		return fmt.Errorf("storage: local copier create dest file: %w", err)
+	}
+
+	written, copyErr := c.copyData(ctx, dest, src)
+	if copyErr == nil {
+		if chmodErr := dest.Chmod(srcStat.Mode()); chmodErr != nil {
+			copyErr = fmt.Errorf("storage: local copier chmod dest file: %w", chmodErr)
+		}
+	}
+	if closeErr := dest.Close(); copyErr == nil && closeErr != nil {
+		copyErr = fmt.Errorf("storage: local copier close dest file: %w", closeErr)
+	}
+	if copyErr != nil {
+		if written > 0 {
+			c.bytes.Add(-written)
+		}
+		_ = os.Remove(copyAttr.DestKey)
+		return copyErr
+	}
+
+	return nil
+}
+
+func (c *localCopier) copyData(ctx context.Context, dest io.Writer, src io.Reader) (int64, error) {
+	bufp := localCopyBufPool.Get().(*[]byte)
+	defer localCopyBufPool.Put(bufp)
+	buf := *bufp
+
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, fmt.Errorf("storage: local copier copy file: %w", err)
+		}
+
+		nr, readErr := src.Read(buf)
+		if nr > 0 {
+			nw, writeErr := dest.Write(buf[:nr])
+			if nw > 0 {
+				written += int64(nw)
+				c.bytes.Add(int64(nw))
+			}
+			if writeErr != nil {
+				return written, fmt.Errorf("storage: local copier write dest file: %w", writeErr)
+			}
+			if nw != nr {
+				return written, fmt.Errorf("storage: local copier write dest file: %w", io.ErrShortWrite)
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if err := ctx.Err(); err != nil {
+					return written, fmt.Errorf("storage: local copier copy file: %w", err)
+				}
+				return written, nil
+			}
+			return written, fmt.Errorf("storage: local copier read src file: %w", readErr)
+		}
+	}
+}
+
+func (c *localCopier) copied() int64 { return c.bytes.Load() }
+
+func (c *localCopier) reset() { c.bytes.Store(0) }

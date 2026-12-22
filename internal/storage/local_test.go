@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -312,5 +314,151 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 
 		err := cli.cleanEmptyPrefix(ctx, filepath.Join(file, "nested"))
 		assert.Error(t, err)
+	})
+}
+
+func TestLocalCopier_Copy(t *testing.T) {
+	newPair := func() *localCopier {
+		return newLocalCopier(
+			newLocalClient(Config{Bucket: "src"}),
+			newLocalClient(Config{Bucket: "dest"}),
+		)
+	}
+
+	t.Run("CopiesMultiChunkFilePreservesModesAndTracksBytes", func(t *testing.T) {
+		root := t.TempDir()
+		srcDir := filepath.Join(root, "src_dir")
+		require.NoError(t, os.MkdirAll(srcDir, 0o755))
+		require.NoError(t, os.Chmod(srcDir, 0o700))
+
+		srcKey := filepath.Join(srcDir, "payload.bin")
+		payload := bytes.Repeat([]byte("abcd1234"), (_localCopyBufSize*2+137)/8+1)
+		require.NoError(t, os.WriteFile(srcKey, payload, 0o600))
+		require.NoError(t, os.Chmod(srcKey, 0o640))
+
+		destKey := filepath.Join(root, "dest_dir", "nested", "payload.bin")
+		cp := newPair()
+
+		err := cp.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: srcKey, Length: int64(len(payload))},
+			DestKey: destKey,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(payload)), cp.copied())
+
+		got, err := os.ReadFile(destKey)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+
+		destFileInfo, err := os.Stat(destKey)
+		require.NoError(t, err)
+		assert.Equal(t, fs.FileMode(0o640), destFileInfo.Mode().Perm())
+
+		destDirInfo, err := os.Stat(filepath.Dir(destKey))
+		require.NoError(t, err)
+		assert.Equal(t, fs.FileMode(0o700), destDirInfo.Mode().Perm())
+
+		cp.reset()
+		assert.Zero(t, cp.copied())
+	})
+
+	t.Run("MissingSourceWrapsErrObjectNotFound", func(t *testing.T) {
+		root := t.TempDir()
+		missing := filepath.Join(root, "absent", "file.bin")
+		destKey := filepath.Join(root, "dest", "file.bin")
+		cp := newPair()
+
+		err := cp.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: missing, Length: 10},
+			DestKey: destKey,
+		})
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.ErrorIs(t, err, fs.ErrNotExist)
+		assert.NoDirExists(t, filepath.Dir(destKey))
+		assert.Zero(t, cp.copied())
+	})
+
+	t.Run("SameSourceAndDestRejectedWithoutTruncatingSource", func(t *testing.T) {
+		root := t.TempDir()
+		key := filepath.Join(root, "same.bin")
+		payload := []byte("do not truncate me")
+		require.NoError(t, os.WriteFile(key, payload, 0o644))
+		cp := newPair()
+
+		err := cp.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: key, Length: int64(len(payload))},
+			DestKey: key,
+		})
+		require.Error(t, err)
+		assert.Zero(t, cp.copied())
+
+		got, readErr := os.ReadFile(key)
+		require.NoError(t, readErr)
+		assert.Equal(t, payload, got)
+	})
+
+	t.Run("HonorsPreCanceledContext", func(t *testing.T) {
+		root := t.TempDir()
+		srcKey := filepath.Join(root, "src.bin")
+		require.NoError(t, os.WriteFile(srcKey, []byte("hello"), 0o644))
+		destKey := filepath.Join(root, "dest", "dst.bin")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		cp := newPair()
+		err := cp.copy(ctx, CopyAttr{
+			Src:     ObjectAttr{Key: srcKey, Length: 5},
+			DestKey: destKey,
+		})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.NoFileExists(t, destKey)
+		assert.Zero(t, cp.copied())
+	})
+
+	t.Run("RollsBackBytesAndRemovesPartialDestOnMidCopyCancel", func(t *testing.T) {
+		root := t.TempDir()
+		fifoPath := filepath.Join(root, "src", "stream.fifo")
+		require.NoError(t, os.MkdirAll(filepath.Dir(fifoPath), 0o755))
+		require.NoError(t, syscall.Mkfifo(fifoPath, 0o600))
+		destPath := filepath.Join(root, "dest", "stream.out")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		cp := newPair()
+		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		writerDone := make(chan error, 1)
+		go func() {
+			w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+			if err != nil {
+				writerDone <- err
+				return
+			}
+			defer w.Close()
+
+			if _, err := w.Write(chunk); err != nil {
+				writerDone <- err
+				return
+			}
+			for cp.copied() == 0 {
+				if ctx.Err() != nil {
+					writerDone <- ctx.Err()
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			writerDone <- nil
+		}()
+
+		err := cp.copy(ctx, CopyAttr{
+			Src:     ObjectAttr{Key: fifoPath, Length: int64(len(chunk) * 2)},
+			DestKey: destPath,
+		})
+		require.NoError(t, <-writerDone)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, cp.copied())
+		assert.NoFileExists(t, destPath)
 	})
 }

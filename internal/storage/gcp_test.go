@@ -153,3 +153,145 @@ func TestMinioClientObjectNotFound(t *testing.T) {
 		})
 	})
 }
+
+func TestUnwrapMinioClient(t *testing.T) {
+	raw, err := newInternalMinio(
+		Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: "bkt"},
+		&minio.Options{Region: "auto", Creds: credentials.NewStaticV2("ak", "sk", "")},
+	)
+	require.NoError(t, err)
+
+	got, ok := unwrapMinioClient(raw)
+	assert.True(t, ok)
+	assert.Same(t, raw, got)
+
+	wrapped := &gcpClient{Client: raw}
+	got, ok = unwrapMinioClient(wrapped)
+	assert.True(t, ok)
+	assert.Same(t, raw, got)
+
+	var nilMinio *minioClient
+	_, ok = unwrapMinioClient(nilMinio)
+	assert.False(t, ok)
+
+	var nilGCP *gcpClient
+	_, ok = unwrapMinioClient(nilGCP)
+	assert.False(t, ok)
+
+	_, ok = unwrapMinioClient(&gcpClient{Client: &localClient{}})
+	assert.False(t, ok)
+
+	_, ok = unwrapMinioClient(&localClient{})
+	assert.False(t, ok)
+}
+
+func TestMinioCopier_Copy(t *testing.T) {
+	const copyResultXML = `<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"deadbeef"</ETag></CopyObjectResult>`
+
+	newWrappedGCPClient := func(t *testing.T, bucket string, tr http.RoundTripper) Client {
+		t.Helper()
+		cli, err := newInternalMinio(
+			Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: bucket},
+			&minio.Options{
+				Region:    "auto",
+				Creds:     credentials.NewStaticV2("", "", ""),
+				Transport: tr,
+			},
+		)
+		require.NoError(t, err)
+		return &gcpClient{Client: cli}
+	}
+
+	t.Run("CopiesAcrossGCPWrappedClientsAndTracksBytes", func(t *testing.T) {
+		var gotMethod, gotPath, gotCopySource, gotAuth string
+		destTransport := &gcpTransport{
+			tokenSrc: &stubTokenSource{
+				tokens: []*oauth2.Token{{AccessToken: "gcp-token", Expiry: time.Now().Add(time.Hour)}},
+			},
+			backend: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				gotCopySource = r.Header.Get("X-Goog-Copy-Source")
+				gotAuth = r.Header.Get("Authorization")
+				return xmlResponse(http.StatusOK, copyResultXML), nil
+			}),
+		}
+
+		srcWrap := newWrappedGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("unexpected request on src client")
+		}))
+		destWrap := newWrappedGCPClient(t, "dest-bucket", destTransport)
+
+		src, ok := unwrapMinioClient(srcWrap)
+		require.True(t, ok)
+		dest, ok := unwrapMinioClient(destWrap)
+		require.True(t, ok)
+
+		cp := newMinioCopier(src, dest)
+		err := cp.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: "src/file.bin", Length: 512},
+			DestKey: "dest/file.bin",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, http.MethodPut, gotMethod)
+		assert.Equal(t, "/dest-bucket/dest/file.bin", gotPath)
+		assert.Contains(t, gotCopySource, "src-bucket/src/file.bin")
+		assert.Equal(t, "Bearer gcp-token", gotAuth)
+		assert.EqualValues(t, 512, cp.copied())
+
+		cp.reset()
+		assert.Zero(t, cp.copied())
+	})
+
+	t.Run("RetriesEmbedded200ErrorAndTransient503", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts atomic.Int32
+			tr := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				switch attempts.Add(1) {
+				case 1:
+					return xmlResponse(http.StatusOK, `<Error><Code>InternalError</Code><Message>embedded 200 failure</Message></Error>`), nil
+				case 2:
+					return xmlResponse(http.StatusServiceUnavailable, `<Error><Code>SlowDown</Code><Message>slow down</Message></Error>`), nil
+				default:
+					return xmlResponse(http.StatusOK, copyResultXML), nil
+				}
+			})
+
+			src, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+			require.True(t, ok)
+			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+			require.True(t, ok)
+
+			cp := newMinioCopier(src, dest)
+			err := cp.copy(t.Context(), CopyAttr{
+				Src:     ObjectAttr{Key: "src/key", Length: 256},
+				DestKey: "dest/key",
+			})
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, attempts.Load(), int32(3))
+			assert.EqualValues(t, 256, cp.copied())
+		})
+	})
+
+	t.Run("MissingSourceFailsFastWithErrObjectNotFound", func(t *testing.T) {
+		var attempts atomic.Int32
+		tr := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return xmlResponse(http.StatusNotFound, `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`), nil
+		})
+
+		src, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+		require.True(t, ok)
+		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+		require.True(t, ok)
+
+		cp := newMinioCopier(src, dest)
+		err := cp.copy(t.Context(), CopyAttr{
+			Src:     ObjectAttr{Key: "missing", Length: 128},
+			DestKey: "dest/key",
+		})
+		assert.ErrorIs(t, err, ErrObjectNotFound)
+		assert.EqualValues(t, 1, attempts.Load())
+		assert.Zero(t, cp.copied())
+	})
+}
