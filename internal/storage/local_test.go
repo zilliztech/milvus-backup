@@ -14,6 +14,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestLocalClient_CRUD(t *testing.T) {
@@ -317,11 +318,13 @@ func TestLocalClient_DeletePrefix(t *testing.T) {
 	})
 }
 
-func TestLocalCopier_Copy(t *testing.T) {
-	newPair := func() *localCopier {
+func TestLocalCopier_Execute(t *testing.T) {
+	newCopier := func(attrs ...CopyAttr) *localCopier {
 		return newLocalCopier(
 			newLocalClient(Config{Bucket: "src"}),
 			newLocalClient(Config{Bucket: "dest"}),
+			staticCopyAttrs(attrs...),
+			semaphore.NewWeighted(2),
 		)
 	}
 
@@ -337,14 +340,13 @@ func TestLocalCopier_Copy(t *testing.T) {
 		require.NoError(t, os.Chmod(srcKey, 0o640))
 
 		destKey := filepath.Join(root, "dest_dir", "nested", "payload.bin")
-		cp := newPair()
+		cp := newCopier(
+			CopyAttr{Src: ObjectAttr{Key: filepath.Join(srcDir, "placeholder") + "/", Length: 0}, DestKey: filepath.Join(root, "dest_dir", "placeholder") + "/"},
+			CopyAttr{Src: ObjectAttr{Key: srcKey, Length: int64(len(payload))}, DestKey: destKey},
+		)
 
-		err := cp.copy(t.Context(), CopyAttr{
-			Src:     ObjectAttr{Key: srcKey, Length: int64(len(payload))},
-			DestKey: destKey,
-		})
-		require.NoError(t, err)
-		assert.Equal(t, int64(len(payload)), cp.copied())
+		require.NoError(t, cp.Execute(t.Context()))
+		assert.Equal(t, int64(len(payload)), cp.doneSize())
 
 		got, err := os.ReadFile(destKey)
 		require.NoError(t, err)
@@ -358,24 +360,25 @@ func TestLocalCopier_Copy(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, fs.FileMode(0o700), destDirInfo.Mode().Perm())
 
-		cp.reset()
-		assert.Zero(t, cp.copied())
+		// Re-executing resets doneSize instead of double counting.
+		require.NoError(t, cp.Execute(t.Context()))
+		assert.Equal(t, int64(len(payload)), cp.doneSize())
 	})
 
 	t.Run("MissingSourceWrapsErrObjectNotFound", func(t *testing.T) {
 		root := t.TempDir()
 		missing := filepath.Join(root, "absent", "file.bin")
 		destKey := filepath.Join(root, "dest", "file.bin")
-		cp := newPair()
-
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newCopier(CopyAttr{
 			Src:     ObjectAttr{Key: missing, Length: 10},
 			DestKey: destKey,
 		})
+
+		err := cp.Execute(t.Context())
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 		assert.ErrorIs(t, err, fs.ErrNotExist)
 		assert.NoDirExists(t, filepath.Dir(destKey))
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, cp.doneSize())
 	})
 
 	t.Run("SameSourceAndDestRejectedWithoutTruncatingSource", func(t *testing.T) {
@@ -383,14 +386,14 @@ func TestLocalCopier_Copy(t *testing.T) {
 		key := filepath.Join(root, "same.bin")
 		payload := []byte("do not truncate me")
 		require.NoError(t, os.WriteFile(key, payload, 0o644))
-		cp := newPair()
-
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newCopier(CopyAttr{
 			Src:     ObjectAttr{Key: key, Length: int64(len(payload))},
 			DestKey: key,
 		})
+
+		err := cp.Execute(t.Context())
 		require.Error(t, err)
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, cp.doneSize())
 
 		got, readErr := os.ReadFile(key)
 		require.NoError(t, readErr)
@@ -406,14 +409,14 @@ func TestLocalCopier_Copy(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		cp := newPair()
-		err := cp.copy(ctx, CopyAttr{
+		cp := newCopier(CopyAttr{
 			Src:     ObjectAttr{Key: srcKey, Length: 5},
 			DestKey: destKey,
 		})
+		err := cp.Execute(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.NoFileExists(t, destKey)
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, cp.doneSize())
 	})
 
 	t.Run("RollsBackBytesAndRemovesPartialDestOnMidCopyCancel", func(t *testing.T) {
@@ -426,8 +429,11 @@ func TestLocalCopier_Copy(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		cp := newPair()
 		chunk := bytes.Repeat([]byte("a"), 64*1024)
+		cp := newCopier(CopyAttr{
+			Src:     ObjectAttr{Key: fifoPath, Length: int64(len(chunk) * 2)},
+			DestKey: destPath,
+		})
 		writerDone := make(chan error, 1)
 		go func() {
 			w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
@@ -441,7 +447,7 @@ func TestLocalCopier_Copy(t *testing.T) {
 				writerDone <- err
 				return
 			}
-			for cp.copied() == 0 {
+			for cp.doneSize() == 0 {
 				if ctx.Err() != nil {
 					writerDone <- ctx.Err()
 					return
@@ -452,13 +458,10 @@ func TestLocalCopier_Copy(t *testing.T) {
 			writerDone <- nil
 		}()
 
-		err := cp.copy(ctx, CopyAttr{
-			Src:     ObjectAttr{Key: fifoPath, Length: int64(len(chunk) * 2)},
-			DestKey: destPath,
-		})
+		err := cp.Execute(ctx)
 		require.NoError(t, <-writerDone)
 		assert.ErrorIs(t, err, context.Canceled)
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, cp.doneSize())
 		assert.NoFileExists(t, destPath)
 	})
 }

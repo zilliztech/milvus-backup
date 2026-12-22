@@ -15,6 +15,8 @@ import (
 	"cloud.google.com/go/storage"
 	"go.uber.org/zap"
 	"golang.org/x/oauth2/google"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 
@@ -242,7 +244,7 @@ func getProjectID(byts []byte) (string, error) {
 	return projectID, nil
 }
 
-var _ copier = (*gcpNativeCopier)(nil)
+var _ copierV2 = (*gcpNativeCopier)(nil)
 
 // gcpNativeCopier copies objects within Google Cloud Storage using the native
 // objects.rewrite API (CopierFrom), reporting incremental progress after each
@@ -251,14 +253,19 @@ type gcpNativeCopier struct {
 	src  *gcpNativeClient
 	dest *gcpNativeClient
 
+	attrIter iter.Seq2[CopyAttr, error]
+	sem      *semaphore.Weighted
+
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newGCPNativeCopier(src, dest *gcpNativeClient) *gcpNativeCopier {
+func newGCPNativeCopier(src, dest *gcpNativeClient, attrIter iter.Seq2[CopyAttr, error], sem *semaphore.Weighted) *gcpNativeCopier {
 	return &gcpNativeCopier{
-		src:  src,
-		dest: dest,
+		src:      src,
+		dest:     dest,
+		attrIter: attrIter,
+		sem:      sem,
 		logger: log.L().With(
 			zap.String("src", src.cfg.Bucket),
 			zap.String("dest", dest.cfg.Bucket),
@@ -267,7 +274,45 @@ func newGCPNativeCopier(src, dest *gcpNativeClient) *gcpNativeCopier {
 	}
 }
 
-func (g *gcpNativeCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (g *gcpNativeCopier) Execute(ctx context.Context) error {
+	g.bytes.Store(0)
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var iterErr error
+	for attr, err := range g.attrIter {
+		if err != nil {
+			iterErr = fmt.Errorf("storage: gcp native copier iter object: %w", err)
+			cancel()
+			break
+		}
+		if attr.Src.IsDirPlaceholder() {
+			continue
+		}
+
+		if err := g.sem.Acquire(subCtx, 1); err != nil {
+			break
+		}
+
+		eg.Go(func() error {
+			defer g.sem.Release(1)
+			return g.copyOne(subCtx, attr)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if iterErr != nil {
+		return iterErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	return ctx.Err()
+}
+
+func (g *gcpNativeCopier) copyOne(ctx context.Context, copyAttr CopyAttr) error {
 	g.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
 
 	srcObj := g.dest.client.Bucket(g.src.cfg.Bucket).Object(copyAttr.Src.Key)
@@ -302,6 +347,4 @@ func (g *gcpNativeCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
 	return nil
 }
 
-func (g *gcpNativeCopier) copied() int64 { return g.bytes.Load() }
-
-func (g *gcpNativeCopier) reset() { g.bytes.Store(0) }
+func (g *gcpNativeCopier) doneSize() int64 { return g.bytes.Load() }

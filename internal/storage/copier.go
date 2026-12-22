@@ -10,6 +10,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 type CopyAttr struct {
@@ -40,6 +41,11 @@ type copier interface {
 	copy(ctx context.Context, copyAttr CopyAttr) error
 	copied() int64
 	reset()
+}
+
+type copierV2 interface {
+	task.Executor
+	doneSize() int64
 }
 
 // directCopier copies data with the destination storage's native COPY API,

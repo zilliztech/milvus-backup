@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -144,4 +145,14 @@ func TestStreamingCopier_Copy(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Zero(t, sc.copied())
 	})
+}
+
+func staticCopyAttrs(attrs ...CopyAttr) iter.Seq2[CopyAttr, error] {
+	return func(yield func(CopyAttr, error) bool) {
+		for _, attr := range attrs {
+			if !yield(attr, nil) {
+				return
+			}
+		}
+	}
 }

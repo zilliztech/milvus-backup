@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"golang.org/x/sync/semaphore"
 )
 
 type stubTokenSource struct {
@@ -185,7 +186,7 @@ func TestUnwrapMinioClient(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestMinioCopier_Copy(t *testing.T) {
+func TestMinioCopier_Execute(t *testing.T) {
 	const copyResultXML = `<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"deadbeef"</ETag></CopyObjectResult>`
 
 	newWrappedGCPClient := func(t *testing.T, bucket string, tr http.RoundTripper) Client {
@@ -227,20 +228,16 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(destWrap)
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, staticCopyAttrs(CopyAttr{
 			Src:     ObjectAttr{Key: "src/file.bin", Length: 512},
 			DestKey: "dest/file.bin",
-		})
-		require.NoError(t, err)
+		}), semaphore.NewWeighted(2))
+		require.NoError(t, cp.Execute(t.Context()))
 		assert.Equal(t, http.MethodPut, gotMethod)
 		assert.Equal(t, "/dest-bucket/dest/file.bin", gotPath)
 		assert.Contains(t, gotCopySource, "src-bucket/src/file.bin")
 		assert.Equal(t, "Bearer gcp-token", gotAuth)
-		assert.EqualValues(t, 512, cp.copied())
-
-		cp.reset()
-		assert.Zero(t, cp.copied())
+		assert.EqualValues(t, 512, cp.doneSize())
 	})
 
 	t.Run("RetriesEmbedded200ErrorAndTransient503", func(t *testing.T) {
@@ -262,14 +259,13 @@ func TestMinioCopier_Copy(t *testing.T) {
 			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 			require.True(t, ok)
 
-			cp := newMinioCopier(src, dest)
-			err := cp.copy(t.Context(), CopyAttr{
+			cp := newMinioCopier(src, dest, staticCopyAttrs(CopyAttr{
 				Src:     ObjectAttr{Key: "src/key", Length: 256},
 				DestKey: "dest/key",
-			})
-			require.NoError(t, err)
+			}), semaphore.NewWeighted(2))
+			require.NoError(t, cp.Execute(t.Context()))
 			assert.GreaterOrEqual(t, attempts.Load(), int32(3))
-			assert.EqualValues(t, 256, cp.copied())
+			assert.EqualValues(t, 256, cp.doneSize())
 		})
 	})
 
@@ -285,13 +281,13 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, staticCopyAttrs(CopyAttr{
 			Src:     ObjectAttr{Key: "missing", Length: 128},
 			DestKey: "dest/key",
-		})
+		}), semaphore.NewWeighted(2))
+		err := cp.Execute(t.Context())
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 		assert.EqualValues(t, 1, attempts.Load())
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, cp.doneSize())
 	})
 }

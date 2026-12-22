@@ -9,6 +9,8 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -207,7 +209,7 @@ func (m *minioClient) CreateBucket(ctx context.Context) error {
 	return nil
 }
 
-var _ copier = (*minioCopier)(nil)
+var _ copierV2 = (*minioCopier)(nil)
 
 // unwrapMinioClient extracts the underlying *minioClient from either a direct
 // *minioClient or the *gcpClient wrapper that hides non-Client methods.
@@ -232,14 +234,19 @@ type minioCopier struct {
 	src  *minioClient
 	dest *minioClient
 
+	attrIter iter.Seq2[CopyAttr, error]
+	sem      *semaphore.Weighted
+
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newMinioCopier(src, dest *minioClient) *minioCopier {
+func newMinioCopier(src, dest *minioClient, attrIter iter.Seq2[CopyAttr, error], sem *semaphore.Weighted) *minioCopier {
 	return &minioCopier{
-		src:  src,
-		dest: dest,
+		src:      src,
+		dest:     dest,
+		attrIter: attrIter,
+		sem:      sem,
 		logger: log.L().With(
 			zap.String("src", src.cfg.Bucket),
 			zap.String("dest", dest.cfg.Bucket),
@@ -248,7 +255,45 @@ func newMinioCopier(src, dest *minioClient) *minioCopier {
 	}
 }
 
-func (m *minioCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (m *minioCopier) Execute(ctx context.Context) error {
+	m.bytes.Store(0)
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var iterErr error
+	for attr, err := range m.attrIter {
+		if err != nil {
+			iterErr = fmt.Errorf("storage: %s copier iter object: %w", m.dest.cfg.Provider, err)
+			cancel()
+			break
+		}
+		if attr.Src.IsDirPlaceholder() {
+			continue
+		}
+
+		if err := m.sem.Acquire(subCtx, 1); err != nil {
+			break
+		}
+
+		eg.Go(func() error {
+			defer m.sem.Release(1)
+			return m.copyOne(subCtx, attr)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if iterErr != nil {
+		return iterErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	return ctx.Err()
+}
+
+func (m *minioCopier) copyOne(ctx context.Context, copyAttr CopyAttr) error {
 	m.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
 
 	dst := minio.CopyDestOptions{Bucket: m.dest.cfg.Bucket, Object: copyAttr.DestKey}
@@ -279,6 +324,4 @@ func (m *minioCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
 	return nil
 }
 
-func (m *minioCopier) copied() int64 { return m.bytes.Load() }
-
-func (m *minioCopier) reset() { m.bytes.Store(0) }
+func (m *minioCopier) doneSize() int64 { return m.bytes.Load() }

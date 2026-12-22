@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
@@ -277,7 +279,7 @@ func (l *localClient) CreateBucket(_ context.Context) error {
 	return nil
 }
 
-var _ copier = (*localCopier)(nil)
+var _ copierV2 = (*localCopier)(nil)
 
 const _localCopyBufSize = 1 << 20 // 1 MiB
 
@@ -289,15 +291,20 @@ var localCopyBufPool = sync.Pool{
 }
 
 // localCopier copies files directly on the local filesystem while honoring
-// context cancellation, preserving directory and file permission modes, and
-// rolling back partial files and byte counts on failure.
+// context cancellation and sem concurrency, preserving directory and file
+// permission modes, and rolling back partial files and byte counts on failure.
 type localCopier struct {
+	attrIter iter.Seq2[CopyAttr, error]
+	sem      *semaphore.Weighted
+
 	bytes  atomic.Int64
 	logger *zap.Logger
 }
 
-func newLocalCopier(src, dest *localClient) *localCopier {
+func newLocalCopier(src, dest *localClient, attrIter iter.Seq2[CopyAttr, error], sem *semaphore.Weighted) *localCopier {
 	return &localCopier{
+		attrIter: attrIter,
+		sem:      sem,
 		logger: log.L().With(
 			zap.String("src", src.config.Bucket),
 			zap.String("dest", dest.config.Bucket),
@@ -306,7 +313,45 @@ func newLocalCopier(src, dest *localClient) *localCopier {
 	}
 }
 
-func (c *localCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
+func (c *localCopier) Execute(ctx context.Context) error {
+	c.bytes.Store(0)
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var iterErr error
+	for attr, err := range c.attrIter {
+		if err != nil {
+			iterErr = fmt.Errorf("storage: local copier iter object: %w", err)
+			cancel()
+			break
+		}
+		if attr.Src.IsDirPlaceholder() {
+			continue
+		}
+
+		if err := c.sem.Acquire(subCtx, 1); err != nil {
+			break
+		}
+
+		eg.Go(func() error {
+			defer c.sem.Release(1)
+			return c.copyOne(subCtx, attr)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if iterErr != nil {
+		return iterErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	return ctx.Err()
+}
+
+func (c *localCopier) copyOne(ctx context.Context, copyAttr CopyAttr) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("storage: local copier: %w", err)
 	}
@@ -399,6 +444,4 @@ func (c *localCopier) copyData(ctx context.Context, dest io.Writer, src io.Reade
 	}
 }
 
-func (c *localCopier) copied() int64 { return c.bytes.Load() }
-
-func (c *localCopier) reset() { c.bytes.Store(0) }
+func (c *localCopier) doneSize() int64 { return c.bytes.Load() }
