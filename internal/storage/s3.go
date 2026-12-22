@@ -39,19 +39,6 @@ import (
 )
 
 const (
-	_MiB = 1 << 20
-	_GiB = 1 << 30
-	_TiB = 1 << 40
-)
-
-const (
-	// s3 doc say min part size is 5MB, but we use 10MB to avoid too many parts
-	_minPartSize      int64 = 10 * _MiB
-	_maxMultiCopySize int64 = 5 * _TiB
-	_maxParts         int64 = 10000
-
-	_maxCopyPartParallelism = 10
-
 	// aborting an unfinished multipart upload runs on a context detached from the
 	// caller's, so it needs its own bound to avoid hanging the copy path
 	_abortTimeout = 30 * time.Second
@@ -780,36 +767,4 @@ func (c *s3Client) CreateBucket(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-type part struct {
-	Index  int
-	Offset int64
-	Size   int64
-}
-
-func splitIntoParts(totalSize int64) ([]part, error) {
-	if totalSize <= _minPartSize {
-		return nil, fmt.Errorf("storage: total size %d is not greater than min part size %d", totalSize, _minPartSize)
-	}
-
-	if totalSize > _maxMultiCopySize {
-		return nil, fmt.Errorf("storage: total size %d is greater than max copy size %d", totalSize, _maxMultiCopySize)
-	}
-
-	ceilDiv := func(a, b int64) int64 { return (a + b - 1) / b }
-	partSize := max(_minPartSize, ceilDiv(totalSize, _maxParts))
-
-	var parts []part
-	var offset int64
-	index := 1
-	for offset < totalSize {
-		remaining := totalSize - offset
-		size := min(remaining, partSize)
-		parts = append(parts, part{Index: index, Offset: offset, Size: size})
-		offset += size
-		index++
-	}
-
-	return parts, nil
 }
