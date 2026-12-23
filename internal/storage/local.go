@@ -332,7 +332,7 @@ func (c *localCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ..
 	// Keep input order to preserve directory and disk locality on local filesystems.
 	var acquireErr error
 	for _, attr := range attrs {
-		if attr.Src.IsEmpty() && strings.HasSuffix(attr.Src.Key, "/") {
+		if attr.Src.IsDirPlaceholder() {
 			continue
 		}
 		if err := c.sem.Acquire(subCtx, 1); err != nil {
@@ -375,7 +375,7 @@ func (c *localCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix stri
 			cancel()
 			break
 		}
-		if src.IsEmpty() && strings.HasSuffix(src.Key, "/") {
+		if src.IsDirPlaceholder() {
 			continue
 		}
 		if err := c.sem.Acquire(subCtx, 1); err != nil {

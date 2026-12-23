@@ -46,6 +46,17 @@ func seqFailingAfter(objs []storage.ObjectAttr, err error) iter.Seq2[storage.Obj
 	}
 }
 
+func TestObjectAttr_IsDirPlaceholder(t *testing.T) {
+	dir := storage.ObjectAttr{Key: "a/b/", Length: 0}
+	assert.True(t, dir.IsDirPlaceholder())
+
+	nonEmptySlash := storage.ObjectAttr{Key: "a/b/", Length: 1}
+	assert.False(t, nonEmptySlash.IsDirPlaceholder())
+
+	emptyFile := storage.ObjectAttr{Key: "a/b", Length: 0}
+	assert.False(t, emptyFile.IsDirPlaceholder())
+}
+
 func TestExist(t *testing.T) {
 	t.Run("Exist", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)

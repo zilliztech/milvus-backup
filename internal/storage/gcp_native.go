@@ -291,7 +291,7 @@ func (g *gcpNativeCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opt
 
 	var acquireErr error
 	for _, attr := range shuffled {
-		if attr.Src.IsEmpty() && strings.HasSuffix(attr.Src.Key, "/") {
+		if attr.Src.IsDirPlaceholder() {
 			continue
 		}
 		if err := g.sem.Acquire(subCtx, 1); err != nil {
@@ -334,7 +334,7 @@ func (g *gcpNativeCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix 
 			cancel()
 			break
 		}
-		if src.IsEmpty() && strings.HasSuffix(src.Key, "/") {
+		if src.IsDirPlaceholder() {
 			continue
 		}
 		if err := g.sem.Acquire(subCtx, 1); err != nil {

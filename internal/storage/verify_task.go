@@ -87,7 +87,7 @@ func ExpectedDestObjects(ctx context.Context, src Client, srcPrefix, destPrefix 
 		if err != nil {
 			return nil, fmt.Errorf("storage: expected dest objects list prefix: %w", err)
 		}
-		if attr.Length == 0 && strings.HasSuffix(attr.Key, "/") {
+		if attr.IsDirPlaceholder() {
 			continue
 		}
 		destKey := strings.Replace(attr.Key, srcPrefix, destPrefix, 1)
