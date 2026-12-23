@@ -130,7 +130,7 @@ func TestGCPNativeObjectNotFound(t *testing.T) {
 	})
 }
 
-func TestGCPNativeCopier_Copy(t *testing.T) {
+func TestGCPNativeCopier(t *testing.T) {
 	newStubPair := func(t *testing.T, tr roundTripperFunc) *gcpNativeCopier {
 		t.Helper()
 		client, err := gcs.NewClient(
@@ -144,7 +144,7 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 
 		src := &gcpNativeClient{client: client, cfg: Config{Bucket: "src-bkt"}}
 		dest := &gcpNativeClient{client: client, cfg: Config{Bucket: "dest-bkt"}}
-		return newGCPNativeCopier(src, dest)
+		return newGCPNativeCopier(src, dest, 2)
 	}
 
 	jsonResp := func(status int, body string) *http.Response {
@@ -156,11 +156,11 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 	}
 
 	t.Run("MultiStepRewriteTracksIncrementalProgress", func(t *testing.T) {
-		var cp *gcpNativeCopier
 		var calls atomic.Int32
+		var copied atomic.Int64
 		var midCopied int64
 
-		cp = newStubPair(t, func(r *http.Request) (*http.Response, error) {
+		cp := newStubPair(t, func(r *http.Request) (*http.Response, error) {
 			assert.Equal(t, http.MethodPost, r.Method)
 			assert.Contains(t, r.URL.EscapedPath(), "/b/src-bkt/o/src%2Fobj/rewriteTo/b/dest-bkt/o/dst%2Fobj")
 
@@ -170,24 +170,21 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 				return jsonResp(http.StatusOK, `{"kind":"storage#rewriteResponse","totalBytesRewritten":"400","objectSize":"1000","done":false,"rewriteToken":"tok-1"}`), nil
 			case 2:
 				assert.Equal(t, "tok-1", r.URL.Query().Get("rewriteToken"))
-				midCopied = cp.copied()
+				midCopied = copied.Load()
 				return jsonResp(http.StatusOK, `{"kind":"storage#rewriteResponse","totalBytesRewritten":"1000","objectSize":"1000","done":true,"resource":{"bucket":"dest-bkt","name":"dst/obj","size":"1000"}}`), nil
 			default:
 				return jsonResp(http.StatusInternalServerError, `{"error":{"code":500,"message":"unexpected call"}}`), nil
 			}
 		})
 
-		err := cp.copy(t.Context(), CopyAttr{
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "src/obj", Length: 1000},
 			DestKey: "dst/obj",
-		})
+		}}, WithCopied(&copied))
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, calls.Load())
 		assert.EqualValues(t, 400, midCopied)
-		assert.EqualValues(t, 1000, cp.copied())
-
-		cp.reset()
-		assert.Zero(t, cp.copied())
+		assert.EqualValues(t, 1000, copied.Load())
 	})
 
 	t.Run("SingleStepRewriteWithoutReportedBytesReconcilesLength", func(t *testing.T) {
@@ -195,12 +192,27 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 			return jsonResp(http.StatusOK, `{"kind":"storage#rewriteResponse","done":true,"resource":{"bucket":"dest-bkt","name":"dst/obj"}}`), nil
 		})
 
-		err := cp.copy(t.Context(), CopyAttr{
+		var copied atomic.Int64
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "src/obj", Length: 256},
 			DestKey: "dst/obj",
-		})
+		}}, WithCopied(&copied))
 		require.NoError(t, err)
-		assert.EqualValues(t, 256, cp.copied())
+		assert.EqualValues(t, 256, copied.Load())
+	})
+
+	t.Run("CopyPrefixListsAndRewritesObjects", func(t *testing.T) {
+		cp := newStubPair(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet {
+				return jsonResp(http.StatusOK, `{"kind":"storage#objects","items":[{"name":"src/dir/","size":"0"},{"name":"src/file.bin","size":"300"}]}`), nil
+			}
+			assert.Contains(t, r.URL.EscapedPath(), "/b/src-bkt/o/src%2Ffile.bin/rewriteTo/b/dest-bkt/o/dst%2Ffile.bin")
+			return jsonResp(http.StatusOK, `{"kind":"storage#rewriteResponse","done":true,"resource":{"bucket":"dest-bkt","name":"dst/file.bin"}}`), nil
+		})
+
+		var copied atomic.Int64
+		require.NoError(t, cp.CopyPrefix(t.Context(), "src/", "dst/", WithCopied(&copied)))
+		assert.EqualValues(t, 300, copied.Load())
 	})
 
 	t.Run("RetriesTransientStepFailureWithoutDoubleCounting", func(t *testing.T) {
@@ -222,13 +234,14 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 				}
 			})
 
-			err := cp.copy(t.Context(), CopyAttr{
+			var copied atomic.Int64
+			err := cp.CopyObjects(t.Context(), []CopyAttr{{
 				Src:     ObjectAttr{Key: "src/obj", Length: 1000},
 				DestKey: "dst/obj",
-			})
+			}}, WithCopied(&copied))
 			require.NoError(t, err)
 			assert.EqualValues(t, 3, calls.Load())
-			assert.EqualValues(t, 1000, cp.copied())
+			assert.EqualValues(t, 1000, copied.Load())
 		})
 	})
 
@@ -244,13 +257,14 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 			}
 		})
 
-		err := cp.copy(t.Context(), CopyAttr{
+		var copied atomic.Int64
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "src/obj", Length: 1000},
 			DestKey: "dst/obj",
-		})
+		}}, WithCopied(&copied))
 		require.Error(t, err)
 		assert.EqualValues(t, 2, calls.Load())
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, copied.Load())
 	})
 
 	t.Run("MissingSourceWrapsErrObjectNotFound", func(t *testing.T) {
@@ -260,12 +274,13 @@ func TestGCPNativeCopier_Copy(t *testing.T) {
 			return jsonResp(http.StatusNotFound, `{"error":{"code":404,"message":"No such object"}}`), nil
 		})
 
-		err := cp.copy(t.Context(), CopyAttr{
+		var copied atomic.Int64
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "missing", Length: 100},
 			DestKey: "dst/obj",
-		})
+		}}, WithCopied(&copied))
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 		assert.EqualValues(t, 1, calls.Load())
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, copied.Load())
 	})
 }
