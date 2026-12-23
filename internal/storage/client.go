@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"strings"
 
 	aws "github.com/aws/aws-sdk-go-v2/aws"
 	"golang.org/x/oauth2"
@@ -39,7 +40,8 @@ type ObjectAttr struct {
 	Length int64
 }
 
-func (o *ObjectAttr) IsEmpty() bool { return o.Length == 0 }
+func (o *ObjectAttr) IsEmpty() bool          { return o.Length == 0 }
+func (o *ObjectAttr) IsDirPlaceholder() bool { return o.IsEmpty() && strings.HasSuffix(o.Key, "/") }
 
 type Config struct {
 	Provider string

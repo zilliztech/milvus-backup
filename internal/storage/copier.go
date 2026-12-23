@@ -129,7 +129,7 @@ func (sc *streamCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts 
 
 	var acquireErr error
 	for _, attr := range shuffled {
-		if attr.Src.IsEmpty() && strings.HasSuffix(attr.Src.Key, "/") {
+		if attr.Src.IsDirPlaceholder() {
 			continue
 		}
 		if err := sc.sem.Acquire(subCtx, 1); err != nil {
@@ -172,7 +172,7 @@ func (sc *streamCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix st
 			cancel()
 			break
 		}
-		if src.IsEmpty() && strings.HasSuffix(src.Key, "/") {
+		if src.IsDirPlaceholder() {
 			continue
 		}
 		if err := sc.sem.Acquire(subCtx, 1); err != nil {

@@ -78,7 +78,7 @@ func (c *CopyPrefixTask) Execute(ctx context.Context) error {
 			loopErr = fmt.Errorf("storage: copy prefix iter object: %w", err)
 			break
 		}
-		if attr.IsEmpty() && strings.HasSuffix(attr.Key, "/") {
+		if attr.IsDirPlaceholder() {
 			continue
 		}
 
