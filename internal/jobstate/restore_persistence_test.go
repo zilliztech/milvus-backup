@@ -501,7 +501,7 @@ func TestColdCleanupNeverPublishesResumableProgress(t *testing.T) {
 			cold := newStoreWithBackend(config, mem)
 			// Pause between loading the resource records and admitting Cleanup.
 			// Concurrent readers must already see Pending, never an ordinary Failed task.
-			_, err := cold.loadRestore("job", true)
+			_, err := cold.loadRestore("job", loadForCleanup)
 			require.NoError(t, err)
 			status, err := cold.GetRestoreTask("job")
 			require.NoError(t, err)

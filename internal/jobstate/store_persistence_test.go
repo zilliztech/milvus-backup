@@ -85,7 +85,7 @@ func TestS3PersistenceBackend(t *testing.T) {
 	var saved []byte
 	denied := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/state/restore/"+"job", r.URL.Path)
+		assert.Contains(t, []string{"/state/restore/job", "/state/restore/" + restoreStateKey("job")}, r.URL.Path)
 		if denied {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
@@ -131,6 +131,28 @@ func TestS3PersistenceBackend(t *testing.T) {
 	require.NoError(t, store.Delete(t.Context(), "job"))
 	_, err = store.Load(t.Context(), "job")
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
+
+	t.Run("EncryptedRunningCheckpoint", func(t *testing.T) {
+		config := encryptionConfig()
+		config.SaveOnProgress.Val = true
+		config.Storage = c.Storage
+		newStore := func() *Store {
+			s := NewStore()
+			s.ConfigurePersistence(config)
+			return s
+		}
+		_, jobs := progressFixture(t, newStore(), 1)
+		jobs[0].Bind("remote-import-id")
+		assert.NotContains(t, string(saved), "remote-import-id")
+		tr, _, err := newStore().StartResume("job")
+		require.NoError(t, err)
+		for _, coll := range tr.Snapshot().Colls {
+			require.Len(t, coll.Jobs, 1)
+			assert.Equal(t, "remote-import-id", coll.Jobs[0].ID)
+		}
+		assert.Equal(t, RestoreStateSuccess, tr.Finish(nil).State)
+		assert.Empty(t, saved)
+	})
 }
 
 func TestPersistenceRejectsInvalidKeys(t *testing.T) {

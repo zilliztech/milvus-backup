@@ -64,6 +64,7 @@ Backup.Concurrency.Collections	8
 Backup.Concurrency.Segments	512
 Backup.PauseGC	false
 Restore.Persistence.Enabled	false
+Restore.Persistence.SaveOnProgress	false
 Restore.Persistence.Storage.Provider	local
 Restore.Persistence.Storage.Address	localhost
 Restore.Persistence.Storage.Port	9000

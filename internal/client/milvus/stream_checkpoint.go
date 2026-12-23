@@ -14,6 +14,7 @@ import (
 // StreamCheckpoint belongs to the restore, not to a connection. It retains
 // the original split, stamped messages in source-channel order.
 type StreamCheckpoint struct {
+	onChange    func()
 	flushBounds map[string]uint64
 	mu          sync.Mutex
 	lastTick    uint64
@@ -37,7 +38,21 @@ func (s *StreamCheckpoint) Sent(key string) bool {
 	return s.operations[key]
 }
 
+// SetSaveHook installs the restore store callback before workers start.
+func (s *StreamCheckpoint) SetSaveHook(fn func()) { s.onChange = fn }
+
 func (s *StreamCheckpoint) record(key string, tick uint64, messages map[string][]*commonpb.ImmutableMessage, forward bool) error {
+	if err := s.recordMessages(key, tick, messages, forward); err != nil {
+		return err
+	}
+	// Snapshot takes mu, so notify only after the mutation releases it.
+	if s.onChange != nil {
+		s.onChange()
+	}
+	return nil
+}
+
+func (s *StreamCheckpoint) recordMessages(key string, tick uint64, messages map[string][]*commonpb.ImmutableMessage, forward bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ch, msgs := range messages {
@@ -61,7 +76,6 @@ func (s *StreamCheckpoint) record(key string, tick uint64, messages map[string][
 
 func (s *StreamCheckpoint) confirm(ch string, tick uint64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	msgs := s.pending[ch]
 	n := 0
 	for _, msg := range msgs {
@@ -74,6 +88,10 @@ func (s *StreamCheckpoint) confirm(ch string, tick uint64) {
 	}
 	clear(msgs[:n])
 	s.pending[ch] = msgs[n:]
+	s.mu.Unlock()
+	if n > 0 && s.onChange != nil {
+		s.onChange()
+	}
 }
 
 func (s *StreamCheckpoint) replay() (uint64, map[string][]*commonpb.ImmutableMessage) {

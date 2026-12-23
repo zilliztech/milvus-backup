@@ -295,6 +295,7 @@ func TestLoad_RestorePersistence(t *testing.T) {
 
 		p := c.Restore.Persistence
 		assert.False(t, p.Enabled.Val)
+		assert.False(t, p.SaveOnProgress.Val)
 		assert.Equal(t, ProviderLocal, p.Storage.Provider.Val)
 		assert.Equal(t, "restore-state", p.Storage.RootPath.Val)
 		assert.Equal(t, "a-bucket", p.Storage.BucketName.Val)
@@ -308,6 +309,7 @@ func TestLoad_RestorePersistence(t *testing.T) {
 		file := writeYAML(t, `restore:
   persistence:
     enabled: true
+    saveOnProgress: true
     storage:
       provider: local
       rootPath: /state/from-yaml
@@ -321,6 +323,7 @@ func TestLoad_RestorePersistence(t *testing.T) {
 
 		p := c.Restore.Persistence
 		assert.True(t, p.Enabled.Val)
+		assert.True(t, p.SaveOnProgress.Val)
 		assert.Equal(t, ProviderLocal, p.Storage.Provider.Val)
 		assert.Equal(t, "/state/override", p.Storage.RootPath.Val)
 		assert.True(t, p.Encryption.Enabled.Val)

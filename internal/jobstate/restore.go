@@ -125,6 +125,7 @@ type RestoreJobStatus struct {
 }
 
 type restoreTask struct {
+	writer            *progressWriter
 	persistence       restorePersistence
 	enableResume      bool // Fixed at registration.
 	plan              *restoreplan.Plan
@@ -181,9 +182,10 @@ func (t *restoreTask) snapshotLocked() RestoreStatus {
 // the plan's shape: the binlog plans register a DDL half and one job per
 // import, the snapshot plan registers its single restore job, a meta_only
 // collection is its DDL half alone. All halves are guarded by the node's own
-// lock; trackers write through it and never touch the task's lock.
+// lock. Release it before taking a task-wide checkpoint.
 type restoreCollTask struct {
-	mu sync.RWMutex
+	writer *progressWriter
+	mu     sync.RWMutex
 
 	target    collref.Name
 	totalSize int64
@@ -193,10 +195,19 @@ type restoreCollTask struct {
 	jobs []*restoreJob
 }
 
+func (t *restoreCollTask) unlockAndSave() {
+	t.mu.Unlock()
+	t.writer.checkpoint()
+}
+
 func (t *restoreCollTask) snapshot() RestoreCollStatus {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
+	return t.snapshotLocked()
+}
+
+func (t *restoreCollTask) snapshotLocked() RestoreCollStatus {
 	status := RestoreCollStatus{
 		StartTime: t.startTime,
 		TotalSize: t.totalSize,
@@ -312,9 +323,11 @@ func (t *restoreTask) finishLocked(state RestoreState, err error) {
 		}
 	case RestoreStateSuccess:
 		t.errorMessage = ""
-		t.releasePlanLocked()
 	}
 	t.persistTerminalLocked()
+	if state == RestoreStateSuccess {
+		t.releasePlanLocked()
+	}
 }
 
 func (t *restoreTask) releasePlanLocked() {
@@ -349,6 +362,7 @@ func (t *RestoreTracker) NewCollTracker(collRef collref.Name, totalSize int64) *
 	defer t.task.mu.Unlock()
 
 	t.task.collTask[collRef] = &restoreCollTask{
+		writer:    t.task.writer,
 		target:    collRef,
 		totalSize: totalSize,
 		startTime: time.Now(),
@@ -448,7 +462,7 @@ func (t *RestoreCollDDLTracker) SetExecuting() { t.setState(RestoreDDLExecuting)
 
 func (t *RestoreCollDDLTracker) SetSuccess() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 
 	t.coll.ddl.errorMessage = ""
 	t.coll.ddl.state = RestoreDDLSuccess
@@ -457,7 +471,7 @@ func (t *RestoreCollDDLTracker) SetSuccess() {
 
 func (t *RestoreCollDDLTracker) SetFail(err error) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 
 	t.coll.ddl.state = RestoreDDLFail
 	t.coll.ddl.errorMessage = err.Error()
@@ -481,9 +495,8 @@ func (t *RestoreJobTracker) Current() (string, bool) {
 // The id is informational — progress and settlement address the half directly.
 func (t *RestoreJobTracker) Bind(id string) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
-
-	if t.job.id != id {
+	changed := t.job.id != id
+	if changed {
 		t.job.progress = 0
 		t.job.twoPCProgress = import2PCProgress{}
 	}
@@ -491,6 +504,10 @@ func (t *RestoreJobTracker) Bind(id string) {
 	t.job.errorMessage = ""
 	t.job.endTime = time.Time{}
 	t.job.state = RestoreJobRunning
+	t.coll.mu.Unlock()
+	if changed {
+		t.coll.writer.checkpoint()
+	}
 }
 
 // SetRunning marks the job in flight without a server-side id: the secondary
@@ -512,7 +529,7 @@ func (t *RestoreJobTracker) SetProgress(progress int32) {
 
 func (t *RestoreJobTracker) SetCompleted() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 
 	t.job.errorMessage = ""
 	t.job.state = RestoreJobCompleted
@@ -522,7 +539,7 @@ func (t *RestoreJobTracker) SetCompleted() {
 
 func (t *RestoreJobTracker) SetFailed(err error) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 
 	t.job.state = RestoreJobFailed
 	t.job.errorMessage = err.Error()
@@ -564,7 +581,7 @@ func (t *RestoreCollDDLTracker) DDLProgress() (nextStep int, collectionID int64)
 
 func (t *RestoreCollDDLTracker) SetDDLProgress(nextStep int, collectionID int64) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.coll.ddl.step, t.coll.ddl.collectionID = nextStep, collectionID
 }
 
@@ -576,7 +593,7 @@ func (t *RestoreCollDDLTracker) CreateTargetPrepared() bool {
 
 func (t *RestoreCollDDLTracker) MarkCreateTargetPrepared() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.coll.ddl.createTargetPrepared = true
 }
 
@@ -588,7 +605,7 @@ func (t *RestoreJobTracker) SnapshotTargetPrepared() bool {
 
 func (t *RestoreJobTracker) MarkSnapshotTargetPrepared() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.job.snapshotRestore.targetPrepared = true
 }
 
@@ -600,14 +617,14 @@ func (t *RestoreJobTracker) SnapshotDataRestored() bool {
 
 func (t *RestoreJobTracker) MarkSnapshotDataRestored() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.job.snapshotRestore.targetPrepared, t.job.snapshotRestore.dataRestored = true, true
 }
 
 // MarkCommitRequested records that a manual commit may have reached Milvus.
 func (t *RestoreJobTracker) MarkCommitRequested() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.job.twoPCProgress.commitRequested = true
 }
 
@@ -619,7 +636,7 @@ func (t *RestoreJobTracker) CommitRequested() bool {
 
 func (t *RestoreJobTracker) MarkPrimaryCompleted() {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.job.twoPCProgress.primaryCompleted = true
 	t.job.twoPCProgress.commitRequested = true
 }
@@ -632,7 +649,7 @@ func (t *RestoreJobTracker) PrimaryCompleted() bool {
 
 func (t *RestoreJobTracker) MarkMirrorCompleted(endpoint string) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	job := t.job
 	if job.twoPCProgress.completedMirrors == nil {
 		job.twoPCProgress.completedMirrors = make(map[string]bool)
@@ -655,6 +672,6 @@ func (t *RestoreJobTracker) StagingDir() string {
 
 func (t *RestoreJobTracker) SetStagingDir(dir string) {
 	t.coll.mu.Lock()
-	defer t.coll.mu.Unlock()
+	defer t.coll.unlockAndSave()
 	t.job.binlogImport.stagingDir = dir
 }

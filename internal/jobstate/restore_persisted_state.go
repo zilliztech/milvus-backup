@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
 	"strings"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 const restorePersistedStateVersion = 3
 const markerAvailable = "available"
 const markerStain = "stain"
+const markerRunning = "running"
+const markerCompleted = "completed"
 
 // This DTO deliberately omits runtime trackers, locks, clients and semaphores.
 // Protobufs are kept as binary, including unknown fields and oneofs.
@@ -67,9 +70,26 @@ type binlogPersistedState struct {
 }
 type snapshotProgress struct{ TargetPrepared, DataRestored bool }
 
-// Called only after workers have stopped, while holding the task lock.
+// The caller stabilizes the plan and task header. Snapshot each collection
+// once so its public status and replay details refer to the same transition.
 func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) ([]byte, error) {
-	out := restorePersistedState{Version: restorePersistedStateVersion, Marker: marker, Location: location, Status: t.snapshotLocked(), Collections: make(map[collref.Name]collectionPersistedState)}
+	status := RestoreStatus{
+		EnableResume: t.enableResume,
+		ID:           t.id,
+		State:        t.state,
+		ErrorMessage: t.errorMessage,
+		StartTime:    t.startTime,
+		EndTime:      t.endTime,
+		Colls:        make(map[collref.Name]RestoreCollStatus, len(t.collTask)),
+	}
+	// Admission saves before transitioning the live task to Executing.
+	if marker == markerRunning {
+		status.State, status.ErrorMessage, status.EndTime = RestoreStateExecuting, "", time.Time{}
+	}
+	out := restorePersistedState{
+		Version: restorePersistedStateVersion, Marker: marker, Location: location, Status: status,
+		Collections: make(map[collref.Name]collectionPersistedState, len(t.collTask)),
+	}
 	if t.plan == nil {
 		return nil, fmt.Errorf("restore persisted state: missing plan")
 	}
@@ -104,6 +124,7 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 	out.Plan = &plan
 	for name, coll := range t.collTask {
 		coll.mu.RLock()
+		out.Status.Colls[name] = coll.snapshotLocked()
 		saved := collectionPersistedState{}
 		if d := coll.ddl; d != nil {
 			saved.DDL = &ddlPersistedState{d.step, d.collectionID, d.createTargetPrepared, d.state, d.errorMessage, d.endTime}
@@ -118,7 +139,7 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 				EndTime:          j.endTime,
 				CommitRequested:  j.twoPCProgress.commitRequested,
 				PrimaryCompleted: j.twoPCProgress.primaryCompleted,
-				CompletedMirrors: j.twoPCProgress.completedMirrors,
+				CompletedMirrors: maps.Clone(j.twoPCProgress.completedMirrors),
 			}
 			if b := j.binlogImport; b != nil {
 				v.Binlog = &binlogPersistedState{b.batch, b.stagingDir}
@@ -142,7 +163,11 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	if in.Version != restorePersistedStateVersion {
 		return nil, fmt.Errorf("restore persisted state: unsupported version %d", in.Version)
 	}
-	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || (in.Marker != markerAvailable && in.Marker != markerStain) || (in.Status.State != RestoreStateFail && in.Status.State != RestoreStateFailedCleanupPending) {
+	valid := (in.Marker == markerAvailable && in.Status.State == RestoreStateFail) ||
+		(in.Marker == markerStain && (in.Status.State == RestoreStateFail || in.Status.State == RestoreStateFailedCleanupPending)) ||
+		(in.Marker == markerRunning && in.Status.State == RestoreStateExecuting) ||
+		(in.Marker == markerCompleted && in.Status.State == RestoreStateSuccess)
+	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || !valid {
 		return nil, fmt.Errorf("restore persisted state: invalid identity, plan, marker or state")
 	}
 	if len(in.Metadata) != len(in.Plan.Collections) {
@@ -156,7 +181,7 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	if in.Marker == markerStain && !cleanup {
 		return nil, fmt.Errorf("%w: saved restore progress is no longer usable; the previous attempt may have changed the target, so this persisted state cannot be resumed", ErrRestoreConflict)
 	}
-	if cleanup {
+	if cleanup && in.Marker != markerCompleted {
 		t.state = RestoreStateFailedCleanupPending
 	}
 	for i, b := range in.Metadata {
@@ -213,6 +238,9 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 		return nil, err
 	}
 
+	if in.Marker == markerCompleted {
+		t.releasePlanLocked()
+	}
 	return t, nil
 }
 

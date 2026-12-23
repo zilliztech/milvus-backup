@@ -17,6 +17,7 @@ type SecondaryProgress struct {
 }
 
 type SecondaryCollectionProgress struct {
+	writer *progressWriter
 	// BinlogImports uses the same phase and batch indices as the published plan.
 	BinlogImports  [][]SecondaryImportProgress
 	SnapshotImport SecondaryImportProgress
@@ -24,8 +25,9 @@ type SecondaryCollectionProgress struct {
 }
 
 type SecondaryImportProgress struct {
-	JobID int64
-	State SecondaryImportState
+	writer *progressWriter
+	JobID  int64
+	State  SecondaryImportState
 }
 
 type SecondaryImportState uint8
@@ -65,9 +67,11 @@ func NewSecondaryProgress(plan *restoreplan.Secondary) *SecondaryProgress {
 // SaveSecondaryPlan publishes the plan and its matching progress together.
 func (t *RestoreTracker) SaveSecondaryPlan(plan *restoreplan.Plan, progress *SecondaryProgress) {
 	t.task.mu.Lock()
-	defer t.task.mu.Unlock()
 	t.task.plan = plan
 	t.task.secondaryProgress = progress
+	t.task.writer.attachSecondary()
+	t.task.mu.Unlock()
+	t.task.writer.checkpoint()
 }
 
 // SecondaryProgress returns the existing progress for an admitted Resume or Cleanup.
@@ -75,4 +79,31 @@ func (t *RestoreTracker) SecondaryProgress() *SecondaryProgress {
 	t.task.mu.RLock()
 	defer t.task.mu.RUnlock()
 	return t.task.secondaryProgress
+}
+
+func (w *progressWriter) attachSecondary() {
+	if w == nil || w.task.secondaryProgress == nil {
+		return
+	}
+	p := w.task.secondaryProgress
+	if p.StreamCheckpoint != nil {
+		p.StreamCheckpoint.SetSaveHook(w.checkpoint)
+	}
+	for _, c := range p.Collections {
+		c.writer = w
+		c.SnapshotImport.writer = w
+		for _, phase := range c.BinlogImports {
+			for i := range phase {
+				phase[i].writer = w
+			}
+		}
+	}
+}
+
+func (c *SecondaryCollectionProgress) SetStagingDir(dir string) {
+	c.writer.update(func() { c.StagingDir = dir })
+}
+
+func (op *SecondaryImportProgress) Set(id int64, state SecondaryImportState) {
+	op.writer.update(func() { op.JobID = id; op.State = state })
 }
