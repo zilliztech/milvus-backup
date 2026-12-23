@@ -179,6 +179,21 @@ func (t *restoreTask) snapshotSecondary(out *restorePersistedState) error {
 	return err
 }
 
+func validRestoreMarker(marker string, state RestoreState) bool {
+	switch marker {
+	case markerAvailable:
+		return state == RestoreStateFail
+	case markerStain:
+		return state == RestoreStateFail || state == RestoreStateFailedCleanupPending
+	case markerRunning:
+		return state == RestoreStateExecuting
+	case markerCompleted:
+		return state == RestoreStateSuccess
+	default:
+		return false
+	}
+}
+
 func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	var in restorePersistedState
 	if err := json.Unmarshal(data, &in); err != nil {
@@ -187,11 +202,7 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	if in.Version != restorePersistedStateVersion {
 		return nil, fmt.Errorf("restore persisted state: unsupported version %d", in.Version)
 	}
-	valid := (in.Marker == markerAvailable && in.Status.State == RestoreStateFail) ||
-		(in.Marker == markerStain && (in.Status.State == RestoreStateFail || in.Status.State == RestoreStateFailedCleanupPending)) ||
-		(in.Marker == markerRunning && in.Status.State == RestoreStateExecuting) ||
-		(in.Marker == markerCompleted && in.Status.State == RestoreStateSuccess)
-	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || !valid {
+	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || !validRestoreMarker(in.Marker, in.Status.State) {
 		return nil, fmt.Errorf("restore persisted state: invalid identity, plan, marker or state")
 	}
 	if len(in.Metadata) != len(in.Plan.Collections) {
