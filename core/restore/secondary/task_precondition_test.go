@@ -558,8 +558,7 @@ func TestCheckFormatSupport(t *testing.T) {
 		assert.ErrorContains(t, err, "storage config")
 	})
 
-	// Both sides on one backend: the target reads the bundle with its own
-	// credential, so no spec is sent and the uri names only the bucket.
+	// The secondary imports from another bucket on the same MinIO endpoint.
 	t.Run("SnapshotResolvesTheSource", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
@@ -575,8 +574,8 @@ func TestCheckFormatSupport(t *testing.T) {
 		task.args.BackupStorage = backupStorage
 
 		require.NoError(t, task.checkFormatSupport(context.Background()))
-		assert.Equal(t, "s3://backup-bucket/backup/mybackup", task.snapSource.DirURI)
-		assert.Empty(t, task.snapSource.ExternalSpec)
+		assert.Equal(t, "minio://minio:9000/backup-bucket/backup/mybackup", task.snapSource.DirURI)
+		assert.Contains(t, task.snapSource.ExternalSpec, `"access_key_id":"ak"`)
 	})
 
 	// The import path reads the bundle itself, so a backup on another service

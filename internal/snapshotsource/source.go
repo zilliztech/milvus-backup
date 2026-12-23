@@ -77,7 +77,18 @@ func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir str
 			storage.SnapshotStoreDescription(milvusCfg), storage.SnapshotStoreDescription(backupCfg))
 	}
 
-	uri, err := storage.SnapshotStoreURI(milvusCfg, backupCfg, backupDir)
+	// RestoreExternalSnapshot can copy across buckets on one backend with
+	// instance credentials. Import without a spec only reads the instance bucket.
+	useInstance := storage.SameBackend(milvusCfg, backupCfg) && (!crossServiceOK || milvusCfg.Bucket == backupCfg.Bucket)
+	var uri string
+	var err error
+	if useInstance {
+		uri, err = storage.SnapshotStoreURI(milvusCfg, backupCfg, backupDir)
+	} else {
+		// With extfs.cloud_provider Milvus derives an omitted endpoint from
+		// the region. That cannot work for a private endpoint such as MinIO.
+		uri, err = storage.SnapshotURI(backupCfg, backupDir)
+	}
 	if err != nil {
 		return Source{}, err
 	}
@@ -98,9 +109,7 @@ func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir str
 		return Source{}, fmt.Errorf("snapshot source: a source sas token applies only to a snapshot copy that crosses azure storage accounts")
 	}
 
-	// With no spec Milvus reads with its own credential, which is what to rely on when both
-	// sides are the same backend — it keeps the access key off the wire.
-	if storage.SameBackend(milvusCfg, backupCfg) {
+	if useInstance {
 		return source, nil
 	}
 

@@ -532,11 +532,9 @@ func TestTask_CheckCollExist(t *testing.T) {
 		{name: "ExistsDefault", has: true, ok: false},
 		{name: "ExistsSkipCreate", has: true, skipCreate: true, ok: true},
 		{name: "ExistsDropExist", has: true, dropExist: true, ok: true},
-		{name: "ExistsSkipAndDrop", has: true, skipCreate: true, dropExist: true, ok: false},
 		{name: "AbsentDefault", has: false, ok: true},
 		{name: "AbsentSkipCreate", has: false, skipCreate: true, ok: false},
 		{name: "AbsentDropExist", has: false, dropExist: true, ok: true},
-		{name: "AbsentSkipAndDrop", has: false, skipCreate: true, dropExist: true, ok: false},
 	}
 
 	for _, tc := range testCases {

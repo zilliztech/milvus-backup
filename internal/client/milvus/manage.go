@@ -3,11 +3,14 @@ package milvus
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 
 	"github.com/imroc/req/v3"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"go.uber.org/zap"
 
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
@@ -70,8 +73,26 @@ type ManageImpl struct {
 	cli *req.Client
 }
 
-func NewManage(base string) *ManageImpl {
+func NewManage(c *cfg.MilvusConfig, override string) *ManageImpl {
+	base := c.Management.Endpoint.Val
+	if override != "" {
+		base = override
+	}
 	cli := req.C().SetBaseURL(base)
+	// AdminAuth is optional and accepts only root Basic auth. Retry once
+	// after a 401, never sending credentials to a request-supplied GC
+	// address, a redirect target, or an endpoint with the gate disabled.
+	if password := c.Password.Val; base == c.Management.Endpoint.Val && c.User.Val == util.UserRoot && password != "" {
+		cli.SetRedirectPolicy(req.NoRedirectPolicy()).
+			SetCommonRetryCount(1).
+			SetCommonRetryFixedInterval(0).
+			SetCommonRetryCondition(func(resp *req.Response, err error) bool {
+				return err == nil && resp.StatusCode == http.StatusUnauthorized
+			}).
+			SetCommonRetryHook(func(resp *req.Response, _ error) {
+				resp.Request.SetBasicAuth(util.UserRoot, password).SetHeader("X-Milvus-Admin-Request", "true")
+			})
+	}
 	return &ManageImpl{cli: cli}
 }
 
@@ -91,12 +112,12 @@ func (m *ManageImpl) GetEZK(ctx context.Context, dbName string) (string, error) 
 		return "", fmt.Errorf("client: get ezk: %w", err)
 	}
 
-	if resp.IsErrorState() {
-		return "", fmt.Errorf("client: get ezk: %v", resp)
+	if !resp.IsSuccessState() {
+		return "", fmt.Errorf("client: get ezk: HTTP %d", resp.StatusCode)
 	}
 
-	if result.Msg != "OK" {
-		return "", fmt.Errorf("client: get ezk: %v", result)
+	if result.Msg != "OK" || result.EZK == "" {
+		return "", fmt.Errorf("client: get ezk: invalid or empty response")
 	}
 
 	return result.EZK, nil
@@ -115,7 +136,7 @@ func (m *ManageImpl) PauseGC(ctx context.Context, opts ...Option[pauseGCOption])
 		return "", fmt.Errorf("client: pause gc: %w", err)
 	}
 
-	if resp.IsErrorState() {
+	if !resp.IsSuccessState() {
 		return "", fmt.Errorf("client: pause gc: %v", resp)
 	}
 
@@ -139,7 +160,7 @@ func (m *ManageImpl) ResumeGC(ctx context.Context, opts ...Option[resumeGCOpt]) 
 	}
 	log.Debug("resume gc resp", zap.String("resp", resp.String()))
 
-	if resp.IsErrorState() {
+	if !resp.IsSuccessState() {
 		return fmt.Errorf("client: resume gc: %v", resp)
 	}
 

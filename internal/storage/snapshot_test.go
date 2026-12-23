@@ -30,6 +30,7 @@ func TestSnapshotURI(t *testing.T) {
 		{"GCPNoEndpointUsesS3SchemeWithRegion", Config{Provider: cfg.ProviderGCP, Bucket: "backup-bucket", Region: "us-west1"}, "s3://backup-bucket/backup/mybackup", ""},
 		{"GCPNativeUsesGcsScheme", Config{Provider: cfg.ProviderGCPNative, Bucket: "backup-bucket"}, "gcs://backup-bucket/backup/mybackup", ""},
 		{"NeedsAnEndpointOrARegion", Config{Provider: cfg.ProviderS3, Bucket: "backup-bucket"}, "", "region"},
+		{"MinioNeedsAnEndpoint", Config{Provider: cfg.ProviderMinio, Bucket: "backup-bucket", Region: "us-east-1"}, "", "endpoint"},
 		{
 			name: "AzureNamesTheAccountEndpoint",
 			cfg: Config{
@@ -148,6 +149,8 @@ func TestSnapshotStoreURI(t *testing.T) {
 func TestSnapshotExternalSpec(t *testing.T) {
 	saPath := filepath.Join(t.TempDir(), "service-account.json")
 	require.NoError(t, os.WriteFile(saPath, []byte(`{"type":"service_account","project_id":"snapshot-project"}`), 0o600))
+	invalidSA := filepath.Join(t.TempDir(), "invalid.json")
+	require.NoError(t, os.WriteFile(invalidSA, []byte("invalid"), 0o600))
 
 	tests := []struct {
 		name     string
@@ -190,6 +193,11 @@ func TestSnapshotExternalSpec(t *testing.T) {
 				Credential: Credential{Type: GCPCredJSON, GCPCredJSON: saPath},
 			},
 			wantJSON: `{"extfs":{"cloud_provider":"gcpnative","credential_json":"{\"type\":\"service_account\",\"project_id\":\"snapshot-project\"}","use_ssl":"false"}}`,
+		},
+		{
+			name:    "InvalidGCPCredentialJSON",
+			cfg:     Config{Provider: cfg.ProviderGCPNative, Credential: Credential{Type: GCPCredJSON, GCPCredJSON: invalidSA}},
+			wantErr: "valid GCP credential JSON",
 		},
 		{
 			name: "AzureCarriesTheSourceSAS",

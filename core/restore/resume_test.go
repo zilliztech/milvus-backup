@@ -15,6 +15,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -269,6 +271,53 @@ func TestCleanupFromStoredStaging(t *testing.T) {
 	assert.NoFileExists(t, failedFile)
 	assert.Empty(t, failed.StagingDir())
 	assert.Equal(t, jobstate.RestoreStateFailedCleaned, tr.Snapshot().State)
+}
+
+func TestResumeMixedImportSnapAfterEmptyCollectionDDLFailure(t *testing.T) {
+	task, cli, endpoint := newSnapshotImportTask(t, true)
+	task.args.Params = resumeTestConfig(t, cli)
+	task.args.Params.Restore.Concurrency.Collections.Val = 1
+	task.args.Option.SkipCreateCollection = true
+	task.args.Option.DropExistIndex = true
+	persist := task.args.Params.Restore.Persistence
+	persist.Enabled.Val = true
+	persist.Storage.Provider.Val, persist.Storage.RootPath.Val = "local", t.TempDir()
+	task.args.Store.ConfigurePersistence(persist)
+	data := addImportBundle(t, task, "data", true, datapb.SegmentLevel_L1)
+	empty := addImportBundle(t, task, "empty", true, datapb.SegmentLevel_L0)
+	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
+	for _, tgt := range task.collTargets {
+		name := tgt.target.CollName()
+		cli.EXPECT().HasCollection(mock.Anything, "db", name).Return(true, nil).Once()
+		// Data binds the collection and verifies field IDs. The empty collection
+		// binds once on each attempt and never needs to verify field IDs.
+		cli.EXPECT().DescribeCollection(mock.Anything, "db", name).Return(&milvuspb.DescribeCollectionResponse{
+			Status: &commonpb.Status{}, CollectionID: tgt.collBackup.GetCollectionId(),
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id"}}},
+		}, nil).Twice()
+	}
+	cli.EXPECT().ListIndex(mock.Anything, "db", "data").Return(nil, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, "db", "empty").Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
+	cli.EXPECT().DropIndex(mock.Anything, "db", "empty", "idx").Return(assert.AnError).Once()
+	require.True(t, task.tracker.Start())
+	require.NoError(t, task.prepare(t.Context()))
+	err := task.plan.Execute(t.Context())
+	require.ErrorIs(t, err, assert.AnError)
+	failed := task.tracker.Finish(err)
+	require.Equal(t, jobstate.RestoreDDLFail, failed.Colls[empty.target].DDL.State)
+	require.Empty(t, failed.Colls[empty.target].Jobs)
+	require.Len(t, failed.Colls[data.target].Jobs, 1)
+	require.Equal(t, 1, endpoint.count("create"))
+
+	cli.EXPECT().ListIndex(mock.Anything, "db", "empty").Return(nil, nil).Once()
+	cold := jobstate.NewStore()
+	cold.ConfigurePersistence(persist)
+	require.NoError(t, Resume(t.Context(), cold, task.args.TaskID))
+	done := waitForResumedTask(t, cold, task.args.TaskID)
+	require.Equal(t, jobstate.RestoreStateSuccess, done.State, done.ErrorMessage)
+	assert.Equal(t, jobstate.RestoreDDLSuccess, done.Colls[empty.target].DDL.State)
+	assert.Empty(t, done.Colls[empty.target].Jobs)
+	assert.Equal(t, failed.Colls[data.target].Jobs[0].ID, done.Colls[data.target].Jobs[0].ID)
 }
 
 func TestRebuiltImportSnapUsesOriginalJob(t *testing.T) {

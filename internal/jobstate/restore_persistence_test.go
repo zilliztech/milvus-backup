@@ -327,6 +327,23 @@ func TestDecodeRestoreValidation(t *testing.T) {
 			wantErr: "missing snapshot import DDL",
 		},
 		{
+			name: "EmptySnapshotImportWithJob",
+			mutateTask: func(task *restoreTask) {
+				task.plan.Strategy = restoreplan.StrategyImportSnap
+				task.plan.Collections[0].HasData = false
+			},
+			wantErr: "empty snapshot",
+		},
+		{
+			name: "NonemptySnapshotImportWithoutJob",
+			mutateTask: func(task *restoreTask) {
+				task.plan.Strategy = restoreplan.StrategyImportSnap
+				task.plan.Collections[0].HasData = true
+				task.collTask[target].jobs = nil
+			},
+			wantErr: "snapshot requires one job",
+		},
+		{
 			name: "UnnamedNonL0Batch",
 			mutateTask: func(task *restoreTask) {
 				batch := task.collTask[target].jobs[0].binlogImport.batch

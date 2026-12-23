@@ -295,14 +295,21 @@ func (t *restoreTask) validateCollections() error {
 					return fmt.Errorf("restore persisted state: empty partition name for non-L0 batch in %s", coll.Target)
 				}
 			}
-		case restoreplan.StrategyRestoreSnap, restoreplan.StrategyImportSnap:
-			if t.plan.Strategy == restoreplan.StrategyImportSnap && progress.ddl == nil {
+		case restoreplan.StrategyImportSnap:
+			if progress.ddl == nil {
 				return fmt.Errorf("restore persisted state: missing snapshot import DDL")
 			}
+			if !coll.HasData && len(progress.jobs) != 0 {
+				return fmt.Errorf("restore persisted state: empty snapshot cannot have an import job")
+			}
+			if coll.HasData && len(progress.jobs) != 1 {
+				return fmt.Errorf("restore persisted state: snapshot requires one job")
+			}
+		case restoreplan.StrategyRestoreSnap:
 			if len(progress.jobs) != 1 {
 				return fmt.Errorf("restore persisted state: snapshot requires one job")
 			}
-			if t.plan.Strategy == restoreplan.StrategyRestoreSnap && progress.jobs[0].snapshotRestore == nil {
+			if progress.jobs[0].snapshotRestore == nil {
 				return fmt.Errorf("restore persisted state: missing snapshot checkpoint")
 			}
 		default:

@@ -210,8 +210,8 @@ func (ddlt *collDDLTask) checkFieldIDs(ctx context.Context) error {
 }
 
 // backupHasData reports whether the collection carries rows whose columns are
-// addressed by field id. Older snapshot metadata does not enumerate segments,
-// so a bundle counts as data.
+// addressed by field id. Backup metadata alone cannot prove a bundle empty.
+// Snapshot import preflight makes verified empty bundles DDL-only.
 func backupHasData(coll *backuppb.CollectionBackupInfo) bool {
 	if coll.GetSnapshotBackup() != nil || len(coll.GetL0Segments()) != 0 || coll.GetSize() > 0 {
 		return true

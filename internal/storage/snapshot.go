@@ -77,6 +77,9 @@ func SnapshotURI(storeCfg Config, key string) (string, error) {
 
 	// No endpoint to name, so Milvus has to derive one, and every provider it can derive for
 	// needs the region to do it.
+	if storeCfg.Provider == cfg.ProviderMinio {
+		return "", fmt.Errorf("storage: snapshot uri for minio needs an endpoint")
+	}
 	if storeCfg.Region == "" {
 		return "", fmt.Errorf("storage: snapshot uri for %s needs an endpoint or a region", storeCfg.Provider)
 	}
@@ -147,6 +150,9 @@ func SnapshotExternalSpec(storeCfg Config) (string, error) {
 		if storeCfg.Credential.Token != "" {
 			return "", fmt.Errorf("storage: snapshot external spec cannot carry a session token")
 		}
+		if strings.TrimSpace(storeCfg.Credential.AK) == "" || strings.TrimSpace(storeCfg.Credential.SK) == "" {
+			return "", fmt.Errorf("storage: snapshot external spec requires both access key ID and secret access key")
+		}
 		extfs["access_key_id"] = storeCfg.Credential.AK
 		extfs["access_key_value"] = storeCfg.Credential.SK
 	case IAM:
@@ -158,6 +164,9 @@ func SnapshotExternalSpec(storeCfg Config) (string, error) {
 		data, err := os.ReadFile(storeCfg.Credential.GCPCredJSON)
 		if err != nil {
 			return "", fmt.Errorf("storage: read gcp credential file: %w", err)
+		}
+		if !json.Valid(data) {
+			return "", fmt.Errorf("storage: snapshot external spec requires valid GCP credential JSON")
 		}
 		extfs["credential_json"] = string(data)
 	default:

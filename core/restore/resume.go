@@ -55,7 +55,7 @@ func (t *Task) savedPlan(plan tasklet.Tasklet) *restoreplan.Plan {
 		coll := restoreplan.Collection{
 			Target:   target.target,
 			Metadata: collectionMetadata(target.collBackup),
-			HasData:  backupHasData(target.collBackup),
+			HasData:  target.hasData(),
 			EZK:      t.mappedEZK(target.dbBackup),
 			Override: target.collOverride,
 		}
@@ -161,11 +161,14 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 		case StrategyRestoreSnap:
 			snap.colls = append(snap.colls, t.newRestoreSnapCollTask(target, collTracker.TrackerForSingleJob()))
 		case StrategyImportSnap:
-			node, err := t.newImportSnapCollTask(target, collTracker, collTracker.TrackerForSingleJob())
+			var job *jobstate.RestoreJobTracker
+			if saved.HasData {
+				job = collTracker.TrackerForSingleJob()
+			}
+			node, err := t.newImportSnapCollTask(target, collTracker, job)
 			if err != nil {
 				return err
 			}
-			node.ddl.savedHasData = saved.HasData
 			imp.colls = append(imp.colls, node)
 		default:
 			ddl := newCollDDLTask(t.args.TaskID, t.args.Option, target.collOverride, target.collBackup, target.target, t.grpc, collTracker.DDL())

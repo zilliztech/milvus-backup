@@ -23,10 +23,15 @@ import (
 // of it, the (possibly renamed) target it lands on, and that target's
 // overrides.
 type collTarget struct {
-	dbBackup     *backuppb.DatabaseBackupInfo
-	collBackup   *backuppb.CollectionBackupInfo
-	target       collref.Name
-	collOverride CollOverride
+	dbBackup      *backuppb.DatabaseBackupInfo
+	collBackup    *backuppb.CollectionBackupInfo
+	target        collref.Name
+	collOverride  CollOverride
+	emptySnapshot bool // Verified against the bundle's segment manifests during preflight.
+}
+
+func (tgt collTarget) hasData() bool {
+	return !tgt.emptySnapshot && backupHasData(tgt.collBackup)
 }
 
 type Strategy = restoreplan.Strategy
@@ -550,7 +555,7 @@ func (t *Task) newImportSnapPlanChecked(targets []collTarget) (tasklet.Tasklet, 
 // importSnapPlan restores every collection of a snapshot backup through the
 // target's import api: each collection's node creates the schema, partitions and
 // indexes through the ordinary DDL task, then submits one snapshot import job
-// covering the whole bundle. Where the restore api hands the whole restore to
+// if the bundle has data segments. Where the restore api hands the whole restore to
 // Milvus, this path keeps the DDL on our side — shard overrides, skip_params and
 // the index options all work — and trades the server-side copy for a row rewrite
 // that folds the snapshot's L0 deletes and reads a source on another storage
@@ -566,7 +571,11 @@ func newImportSnapPlan(t *Task, targets []collTarget) (*importSnapPlan, error) {
 	colls := make([]*collImportSnapTask, 0, len(targets))
 	for _, tgt := range targets {
 		collTracker := t.tracker.NewCollTracker(tgt.target, tgt.collBackup.GetSize())
-		coll, err := t.newImportSnapCollTask(tgt, collTracker, collTracker.NewJob(tgt.collBackup.GetSize()))
+		var job *jobstate.RestoreJobTracker
+		if !tgt.emptySnapshot {
+			job = collTracker.NewJob(tgt.collBackup.GetSize())
+		}
+		coll, err := t.newImportSnapCollTask(tgt, collTracker, job)
 		if err != nil {
 			return nil, err
 		}
@@ -591,17 +600,25 @@ func (p *importSnapPlan) Execute(ctx context.Context) error {
 }
 
 // newImportSnapCollTask expands one target into its node: the DDL half, built
-// like every other plan's, and the single snapshot import job behind it. The
+// like every other plan's, and the optional snapshot import job behind it. The
 // bundle's metadata path resolves against where the backup is read from, so a
 // relocated backup imports from wherever it sits now.
 func (t *Task) newImportSnapCollTask(tgt collTarget, collTracker *jobstate.RestoreCollTracker, job *jobstate.RestoreJobTracker) (*collImportSnapTask, error) {
-	ddl := newCollDDLTask(t.args.TaskID, t.args.Option, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL())
+	// A DDL-only collection has no rows whose field IDs must be reproduced.
+	// Keep that exemption local to this collection, including on resume.
+	opt := *t.args.Option
+	opt.MetaOnly = job == nil
+	ddl := newCollDDLTask(t.args.TaskID, &opt, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL())
 
 	src := collref.New(tgt.collBackup.GetDbName(), tgt.collBackup.GetCollectionName())
 	logger := log.With(
 		zap.String("restore_task_id", t.args.TaskID),
 		zap.String("backup_coll", src.String()),
 		zap.String("target_coll", tgt.target.String()))
+
+	if job == nil {
+		return &collImportSnapTask{ddl: ddl, logger: logger}, nil
+	}
 
 	metadataURI, err := t.snapshotSource.MetadataURI(tgt.collBackup.GetSnapshotBackup().GetMetadataPath())
 	if err != nil {

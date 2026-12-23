@@ -184,11 +184,7 @@ func (t *Task) initClients(ctx context.Context) error {
 	}
 	t.restful = restfulCli
 
-	manageAddr := t.params.Milvus.Management.Endpoint.Val
-	if t.option.ManageAddr != "" {
-		manageAddr = t.option.ManageAddr
-	}
-	t.manage = milvus.NewManage(manageAddr)
+	t.manage = milvus.NewManage(&t.params.Milvus, t.option.ManageAddr)
 
 	// etcd is read only by the index extra, dynamic field, and schema version
 	// steps, all of which run after every collection has been copied. Probe it

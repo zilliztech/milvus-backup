@@ -43,7 +43,10 @@ milvus:
   rest:
     endpoint: ""
 
-  # The Milvus internal management endpoint, serving GC pause/resume.
+  # The Milvus management endpoint serves GC pause/resume and EZK backup.
+  # With adminAuthEnabled, set milvus.user to root and supply milvus.password.
+  # Use a trusted endpoint. Credentials are sent after HTTP 401 at this URL
+  # only, never to a different GC address supplied in a backup request.
   management:
     endpoint: http://localhost:9091
 
@@ -128,8 +131,9 @@ backup:
     # it differs from address/port above: a container port mapping, a private
     # link, or an internal DNS name gives one store two endpoints. Snapshot
     # URIs handed to Milvus must name the endpoint Milvus resolves. Left
-    # empty, a backup kept in the same backend as Milvus omits the endpoint
-    # from those URIs entirely and lets Milvus use its own storage config.
+    # empty, import_snap uses address/port for a different bucket even on
+    # the same backend. Within the instance bucket it can omit the endpoint
+    # and let Milvus use its own storage config.
     # milvusAddress: ""
     # milvusPort: 0
 

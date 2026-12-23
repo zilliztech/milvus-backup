@@ -38,22 +38,58 @@ func extfs(t *testing.T, spec string) map[string]string {
 }
 
 func TestNew(t *testing.T) {
-	// Milvus falls back to its own credential when no spec is given, which is what to rely
-	// on when both sides are the same backend — it keeps the key off the wire. The uri
-	// omits the endpoint for the same reason: it is Milvus's own store, which it resolves
-	// through its own storage config.
-	t.Run("SameBackendSendsNoSpec", func(t *testing.T) {
+	t.Run("SameBackend", func(t *testing.T) {
 		milvusCfg := storage.Config{
 			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
 			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},
 		}
+		source, err := New(t.Context(), milvusCfg, milvusCfg, "backup/mybackup/", true, SourceKeyURI)
+		require.NoError(t, err)
+		assert.Equal(t, "s3://milvus-bucket/backup/mybackup", source.DirURI)
+		assert.Empty(t, source.ExternalSpec)
+
 		backupCfg := milvusCfg
 		backupCfg.Bucket = "backup-bucket"
-
-		source, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
+		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
 		require.NoError(t, err)
 		assert.Equal(t, "s3://backup-bucket/backup/mybackup", source.DirURI)
 		assert.Empty(t, source.ExternalSpec)
+
+		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+		require.NoError(t, err)
+		assert.True(t, source.SameService)
+		assert.Equal(t, "minio://minio:9000/backup-bucket/backup/mybackup", source.DirURI)
+		spec := extfs(t, source.ExternalSpec)
+		assert.Equal(t, "minio", spec["cloud_provider"])
+		assert.Equal(t, "ak", spec["access_key_id"])
+		assert.Equal(t, "sk", spec["access_key_value"])
+		assert.Equal(t, "false", spec["use_ssl"])
+
+		backupCfg.MilvusEndpoint = "internal:9000"
+		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+		require.NoError(t, err)
+		assert.Equal(t, "minio://internal:9000/backup-bucket/backup/mybackup", source.DirURI)
+
+		backupCfg.Credential.Token = "temporary"
+		_, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+		assert.ErrorContains(t, err, "session token")
+
+		backupCfg.Credential = storage.Credential{Type: storage.Static, AK: "ak"}
+		_, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+		assert.ErrorContains(t, err, "snapshot external spec")
+	})
+
+	t.Run("CrossBucketImportWithRegionalS3", func(t *testing.T) {
+		milvusCfg := storage.Config{
+			Provider: cfg.ProviderS3, Region: "us-east-1", Bucket: "milvus-bucket",
+			Credential: storage.Credential{Type: storage.IAM},
+		}
+		backupCfg := milvusCfg
+		backupCfg.Bucket = "backup-bucket"
+		source, err := New(t.Context(), milvusCfg, backupCfg, "backup/", true, SourceKeyURI)
+		require.NoError(t, err)
+		assert.Equal(t, "s3://backup-bucket/backup", source.DirURI)
+		assert.Equal(t, "us-east-1", extfs(t, source.ExternalSpec)["region"])
 	})
 
 	// Two s3 configs that are not one backend — different regions, different

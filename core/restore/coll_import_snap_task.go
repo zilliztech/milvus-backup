@@ -16,9 +16,8 @@ import (
 
 // collImportSnapTask restores one collection of a snapshot backup through the
 // target's import api: the DDL task creates the schema, partitions and indexes,
-// then one import task reads the whole bundle. It mirrors collBinlogTask's
-// shape — a DDL head and its data tasks — with a single job on the data side,
-// because the import api expands the snapshot's partitions and segments itself.
+// then one import task reads the whole bundle if it has data segments.
+// The import api expands the snapshot's partitions and segments itself.
 type collImportSnapTask struct {
 	ddl *collDDLTask
 	imp tasklet.Tasklet
@@ -41,6 +40,9 @@ func (ct *collImportSnapTask) execute(ctx context.Context) error {
 		return fmt.Errorf("restore_collection: restore collection ddl: %w", err)
 	}
 
+	if ct.imp == nil {
+		return nil
+	}
 	if err := ct.imp.Execute(ctx); err != nil {
 		return fmt.Errorf("restore_collection: import snapshot: %w", err)
 	}

@@ -469,10 +469,6 @@ func (t *Task) checkCollExist(ctx context.Context, target collref.Name) error {
 		return fmt.Errorf("restore: check collection %w", err)
 	}
 
-	if t.args.Option.SkipCreateCollection && t.args.Option.DropExistCollection {
-		return fmt.Errorf("restore: skip create and drop exist collection can not be true at the same time collection %s", target.String())
-	}
-
 	// collection not exist and not create collection
 	if !has && t.args.Option.SkipCreateCollection {
 		return fmt.Errorf("restore: collection not exist, database %s collection %s", target.DBName(), target.CollName())
@@ -571,18 +567,27 @@ func (t *Task) executePlan(ctx context.Context, saved *restoreplan.Plan) error {
 }
 
 func (t *Task) prepare(ctx context.Context) error {
+	if t.args.Option.SkipCreateCollection && t.args.Option.DropExistCollection {
+		return errors.New("restore: skip_create_collection and drop_exist_collection cannot both be enabled")
+	}
+
 	// The server is only known once the client is connected, so this cannot be part of
 	// NewTask. Checking it once here beats one identical failure per collection.
 	if t.format == meta.FormatSnapshot && !t.grpc.HasFeature(milvus.Snapshot) {
 		return fmt.Errorf("restore: a snapshot format backup needs a milvus 3.0 or newer server")
 	}
 
+	importSnap := t.format == meta.FormatSnapshot && snapshotStrategy(t.args.Option) == StrategyImportSnap
+	if importSnap && !t.args.Option.MetaOnly {
+		if err := t.checkSnapshotImports(ctx); err != nil {
+			return err
+		}
+	}
+
 	// Two-phase commit belongs to import jobs. meta_only runs DDL only and
 	// never submits an import job; snapshot's restore api has no import job
 	// either, while its import path has the same replication contract as binlog.
-	usesImportJobs := !t.args.Option.MetaOnly &&
-		(t.format == meta.FormatBinlog ||
-			(t.format == meta.FormatSnapshot && snapshotStrategy(t.args.Option) == StrategyImportSnap))
+	usesImportJobs := !t.args.Option.MetaOnly && (t.format == meta.FormatBinlog || importSnap)
 	if usesImportJobs {
 		if err := t.checkImport2PCSetup(ctx); err != nil {
 			return err
@@ -654,7 +659,7 @@ func (t *Task) checkFieldIDsReproducible(colls []collTarget, plan tasklet.Taskle
 
 	var errs []error
 	for _, tgt := range colls {
-		if !backupHasData(tgt.collBackup) {
+		if !tgt.hasData() {
 			continue
 		}
 		if err := fieldid.CheckLegacy(tgt.collBackup.GetSchema()); err != nil {

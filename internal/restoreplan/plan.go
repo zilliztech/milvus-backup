@@ -110,7 +110,7 @@ type Plan struct {
 }
 
 type Collection struct {
-	HasData  bool // Retain the field ID verification requirement after segment metadata is omitted.
+	HasData  bool // Retain field ID checks and whether a snapshot import job is required.
 	Target   collref.Name
 	Metadata *backuppb.CollectionBackupInfo
 	EZK      string
