@@ -272,7 +272,7 @@ func (a *azureClient) multiPartCopy(ctx context.Context, srcCli *azureClient, i 
 	for _, p := range parts {
 		g.Go(func() error {
 			// Block ID must be base64 encoded and all block IDs must have the same length
-			blockID := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("block-%08d", p.Index)))
+			blockID := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%08d", p.Index))
 
 			a.logger.Debug("stage block from url",
 				zap.String("dest_key", i.DestKey),
