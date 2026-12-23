@@ -55,12 +55,24 @@ pull_request_rules:
         remove:
           - do-not-merge/missing-related-issue
 
+  - name: Add kind/improvement label when requested in PR body
+    conditions:
+      - base~=^(main|v0\.5)$
+      - body~=(^|\s)/kind\s+improvement(\s|$)
+    actions:
+      label:
+        add:
+          - kind/improvement
+        remove:
+          - do-not-merge/missing-related-issue
+
   - name: Blocking PR if missing a related issue or PR doesn't have kind/improvement label
     conditions:
       - base~=^(main|v0\.5)$
       - and:
         - -body~=\#[0-9]{1,6}(\s+|$)
         - -body~=https://github.com/zilliztech/milvus-backup/issues/[0-9]{1,6}(\s+|$)
+        - -body~=(^|\s)/kind\s+improvement(\s|$)
       - -label=kind/improvement
       - -title~=\[automated\]
       - author!=dependabot[bot]
@@ -108,6 +120,23 @@ pull_request_rules:
       label:
         remove:
           - ci-passed
+
+  - name: Auto squash merge when CI, DCO, and review approval pass
+    conditions:
+      - base~=^(main|v0\.5)$
+      - -draft
+      - -conflict
+      - label=ci-passed
+      - label=dco-passed
+      - -label~=^do-not-merge/
+      - "#approved-reviews-by>=1"
+      - "#changes-requested-reviews-by=0"
+    actions:
+      merge:
+        method: squash
+        commit_message_format:
+          title: pr-title
+          body: pr-body
 
   - name: Backport merged PR to v0.5 when labeled
     conditions:
