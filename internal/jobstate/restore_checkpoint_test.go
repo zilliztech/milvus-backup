@@ -133,6 +133,8 @@ type blockedProgressBackend struct {
 	PersistenceBackend
 	started, release chan struct{}
 	once             sync.Once
+	saves            int
+	failSecond       bool
 }
 
 func (b *blockedProgressBackend) Save(ctx context.Context, key string, data []byte) error {
@@ -143,7 +145,73 @@ func (b *blockedProgressBackend) Save(ctx context.Context, key string, data []by
 		case <-ctx.Done():
 		}
 	})
+	b.saves++
+	// Exhaust all three attempts for the first queued snapshot.
+	if b.failSecond && b.saves >= 2 && b.saves <= 4 {
+		return assert.AnError
+	}
 	return b.PersistenceBackend.Save(ctx, key, data)
+}
+
+func TestQueuedProgressCheckpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failSecond bool
+		wantSaves  int
+	}{
+		{"Coalesce", false, 2},
+		{"RetryFailedSnapshot", true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := newMemPersistenceBackend()
+			store := newStoreWithBackend(progressConfig(), mem)
+			tr, jobs := progressFixture(t, store, 32)
+			b := &blockedProgressBackend{PersistenceBackend: mem, started: make(chan struct{}), release: make(chan struct{}), failSecond: tc.failSecond}
+			store.persistence.backend = b
+			w := tr.task.writer
+			initial := w.version.Load()
+			var wg sync.WaitGroup
+			wg.Go(func() { jobs[0].Bind("0") })
+			<-b.started
+			for i := 1; i < len(jobs); i++ {
+				wg.Go(func() { jobs[i].Bind(fmt.Sprint(i)) })
+			}
+			assert.Eventually(t, func() bool {
+				return w.version.Load() == initial+uint64(len(jobs))
+			}, 5*time.Second, time.Millisecond)
+			close(b.release)
+			wg.Wait()
+			assert.Equal(t, tc.wantSaves, b.saves)
+
+			cold := newStoreWithBackend(progressConfig(), mem)
+			status, err := cold.GetRestoreTask("job")
+			require.NoError(t, err)
+			saved := status.Colls[collref.New("db", "coll")].Jobs
+			require.Len(t, saved, len(jobs))
+			for i, job := range saved {
+				assert.Equal(t, fmt.Sprint(i), job.ID)
+			}
+		})
+	}
+}
+
+func TestQueuedCheckpointAfterFinish(t *testing.T) {
+	mem := newMemPersistenceBackend()
+	tr, jobs := progressFixture(t, newStoreWithBackend(progressConfig(), mem), 1)
+	w := tr.task.writer
+	initial := w.version.Load()
+	w.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		jobs[0].SetCompleted()
+	}()
+	assert.Eventually(t, func() bool { return w.version.Load() > initial }, 5*time.Second, time.Millisecond)
+	tr.Finish(nil)
+	w.mu.Unlock()
+	<-done
+	_, err := mem.Load(t.Context(), restoreStateKey("job"))
+	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 }
 
 func TestConcurrentProgressCheckpoint(t *testing.T) {

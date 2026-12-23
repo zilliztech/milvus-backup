@@ -1,11 +1,16 @@
 package jobstate
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // progressWriter is shared by the trackers of one resumable restore.
 type progressWriter struct {
-	mu   sync.Mutex
-	task *restoreTask
+	mu           sync.Mutex
+	task         *restoreTask
+	version      atomic.Uint64
+	savedVersion uint64 // guarded by mu
 }
 
 // Called under Store.mu when registering or loading a task.
@@ -22,28 +27,47 @@ func (s *Store) attachPersistenceLocked(t *restoreTask) {
 	t.writer.attachSecondary()
 }
 
-func (w *progressWriter) checkpoint() { w.update(nil) }
-
-// Secondary workers write disjoint entries, but each snapshot reads all
-// entries. Serialize those writes with capture and publication. Ordinary
-// trackers already protect their mutations with the collection lock.
-func (w *progressWriter) update(change func()) {
-	if w != nil {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		w.task.mu.RLock()
-		defer w.task.mu.RUnlock()
-	}
-	if change != nil {
-		change()
-	}
+// Trackers publish their changes before requesting a checkpoint. A writer
+// ahead of us in the queue may already have saved our update.
+func (w *progressWriter) checkpoint() {
 	if w == nil {
 		return
 	}
+	version := w.version.Add(1)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if version > w.savedVersion {
+		w.saveLocked(nil)
+	}
+}
+
+// Secondary entries share the snapshot lock. Apply each change even when
+// another writer has already covered all queued checkpoint requests.
+func (w *progressWriter) update(change func()) {
+	if w == nil {
+		change()
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.saveLocked(change)
+}
+
+func (w *progressWriter) saveLocked(change func()) {
 	t := w.task
-	if t.state == RestoreStateExecuting && t.plan != nil {
-		// Like terminal persistence, failures are logged by the store and
-		// never change the execution result. The next checkpoint retries.
-		_ = t.saveLocked(markerRunning)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if change != nil {
+		change()
+		w.version.Add(1)
+	}
+	if t.state != RestoreStateExecuting || t.plan == nil {
+		return
+	}
+	// Capture the watermark before encoding. Requests arriving during I/O
+	// still need a save, and a failed write must not suppress queued retries.
+	version := w.version.Load()
+	if err := t.saveLocked(markerRunning); err == nil {
+		w.savedVersion = version
 	}
 }
