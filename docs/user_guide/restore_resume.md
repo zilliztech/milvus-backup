@@ -86,6 +86,19 @@ A new process reports a saved `running` record as an interrupted failed task. Re
 
 Progress saves are best effort. A failed write is logged and the restore continues. The next critical update attempts another full save. After a crash, the saved record may lag behind Milvus. Verify the target before retrying if a write failed. If Milvus accepted an import before the process could save its ID, a retry can duplicate data. After success the process attempts to write `completed` before deleting the record. If only deletion fails, Resume is blocked and Cleanup retries the deletion. If both operations fail, an older checkpoint can remain. Do not resume a restore that already succeeded.
 
+### Checkpoint size and binlog batching
+
+Each save rewrites the full checkpoint, including collection metadata, binlog paths and per-job state. The binlog contents stay in backup storage. Longer paths, more jobs and pending secondary messages increase the record size. More jobs also trigger more writes as they start and finish.
+
+For binlog restores, **batch segments into fewer import jobs** when the target supports Import V2. The default `auto` strategy selects [merged segment restore](mul_seg_restore.md) on those targets. You can also select `--strategy merged_seg` explicitly. Avoid `per_seg` for large restores when batching is available. It submits one job per segment. Set `restore.maxSegmentsPerImportJob` (default `256`) within the target's `dataCoord.import.maxImportFileNumPerReq` limit. Choose the strategy before starting the restore because Resume reuses the saved batches.
+
+For example, a synthetic one-collection plan with 10,000 short insert paths (`insert/0` through `insert/9999`) produced the following initial, unencrypted JSON sizes before any jobs ran. The example omits schema metadata and delta paths. Actual batches may be smaller due to partition boundaries and other grouping constraints.
+
+| Segments per job | Import jobs | Checkpoint size |
+| --- | ---: | ---: |
+| 1 | 10,000 | 4.1 MiB |
+| Up to 256 | 40 | 461 KiB |
+
 ### Storage configuration
 
 Server and CLI use the same `--config` and `--set` loader. The Store receives persistence configuration at startup and owns one shared, task-independent key/value backend. Restore-specific persisted state encoding, keys and recovery rules remain in the Store’s restore logic. Restore tasks pass only their ID and Resume setting; they do not keep separate persistence configurations or clients. Cold loads and lifecycle operations use the shared backend, while saving, deletion and the pre-Resume marker remain serialized under each task lock.
