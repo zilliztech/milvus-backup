@@ -303,7 +303,8 @@ func TestCheckpointPolicy(t *testing.T) {
 	})
 }
 
-func TestSecondaryCheckpointConcurrentImports(t *testing.T) {
+func secondaryCheckpointFixture(t *testing.T) (*Store, *RestoreTracker, *SecondaryCollectionProgress, PersistenceBackend) {
+	t.Helper()
 	mem := newMemPersistenceBackend()
 	store := newStoreWithBackend(progressConfig(), mem)
 	tr, err := store.AddRestoreTask("job", true)
@@ -314,12 +315,49 @@ func TestSecondaryCheckpointConcurrentImports(t *testing.T) {
 	coll.NewJob(1)
 	plan := &restoreplan.Secondary{
 		Backup:      &backuppb.BackupInfo{CollectionBackups: []*backuppb.CollectionBackupInfo{{CollectionId: 1, DbName: "db", CollectionName: "coll"}}},
-		Collections: map[int64]*restoreplan.SecondaryCollection{1: {StageBinlogs: true, Phases: [3][]restoreplan.SecondaryImport{make([]restoreplan.SecondaryImport, 8)}}},
+		Collections: map[int64]*restoreplan.SecondaryCollection{1: {StageBinlogs: true, Phases: [3][]restoreplan.SecondaryImport{make([]restoreplan.SecondaryImport, 32)}}},
 	}
 	progress := NewSecondaryProgress(plan)
 	progress.StreamCheckpoint = milvus.NewStreamCheckpoint(map[string]uint64{"ch": 10})
 	tr.SaveSecondaryPlan(&restoreplan.Plan{Secondary: plan}, progress)
-	c := progress.Collections[1]
+	return store, tr, progress.Collections[1], mem
+}
+
+func TestQueuedSecondaryCheckpoints(t *testing.T) {
+	store, tr, c, mem := secondaryCheckpointFixture(t)
+	b := &blockedProgressBackend{PersistenceBackend: mem, started: make(chan struct{}), release: make(chan struct{})}
+	store.persistence.backend = b
+	w := tr.task.writer
+	initial := w.version.Load()
+	ops := c.BinlogImports[0]
+	var wg sync.WaitGroup
+	wg.Go(func() { ops[0].Set(1, SecondaryImportCompleted) })
+	<-b.started
+	for i := 1; i < len(ops); i++ {
+		wg.Go(func() { ops[i].Set(int64(i+1), SecondaryImportCompleted) })
+	}
+	wg.Go(func() { c.SetStagingDir(SecondaryStagingDir("job", "db", "coll")) })
+	assert.Eventually(t, func() bool {
+		return w.version.Load() == initial+uint64(len(ops))+1
+	}, 5*time.Second, time.Millisecond)
+	close(b.release)
+	wg.Wait()
+	assert.Equal(t, 2, b.saves)
+
+	cold := newStoreWithBackend(progressConfig(), mem)
+	owner, _, err := cold.StartResume("job")
+	require.NoError(t, err)
+	saved := owner.SecondaryProgress().Collections[1]
+	assert.Equal(t, SecondaryStagingDir("job", "db", "coll"), saved.StagingDir)
+	require.Len(t, saved.BinlogImports[0], len(ops))
+	for i, op := range saved.BinlogImports[0] {
+		assert.EqualValues(t, i+1, op.JobID)
+		assert.Equal(t, SecondaryImportCompleted, op.State)
+	}
+}
+
+func TestSecondaryCheckpointConcurrentImports(t *testing.T) {
+	_, _, c, mem := secondaryCheckpointFixture(t)
 	c.SetStagingDir(SecondaryStagingDir("job", "db", "coll"))
 	var wg sync.WaitGroup
 	for i := range c.BinlogImports[0] {

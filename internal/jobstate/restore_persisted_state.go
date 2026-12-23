@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,9 +116,7 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 		if t.secondaryProgress == nil || t.secondaryProgress.StreamCheckpoint == nil {
 			return nil, fmt.Errorf("restore persisted state: missing secondary progress")
 		}
-		out.SecondaryCollections = t.secondaryProgress.Collections
-		out.Stream, err = t.secondaryProgress.StreamCheckpoint.Snapshot()
-		if err != nil {
+		if err := t.snapshotSecondary(&out); err != nil {
 			return nil, err
 		}
 	}
@@ -153,6 +152,31 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 		coll.mu.RUnlock()
 	}
 	return json.Marshal(out)
+}
+
+// Capture the stream and its matching import entries together. Detach the
+// mutable entries so workers can continue during JSON encoding and storage I/O.
+func (t *restoreTask) snapshotSecondary(out *restorePersistedState) error {
+	p := t.secondaryProgress
+	if w := t.writer; w != nil {
+		w.secondaryMu.RLock()
+		defer w.secondaryMu.RUnlock()
+		out.SecondaryCollections = make(map[int64]*SecondaryCollectionProgress, len(p.Collections))
+		for id, c := range p.Collections {
+			snapshot := *c
+			snapshot.BinlogImports = slices.Clone(c.BinlogImports)
+			for i, phase := range c.BinlogImports {
+				snapshot.BinlogImports[i] = slices.Clone(phase)
+			}
+			out.SecondaryCollections[id] = &snapshot
+		}
+	} else {
+		// Without progress saves, workers have already stopped.
+		out.SecondaryCollections = p.Collections
+	}
+	stream, err := p.StreamCheckpoint.Snapshot()
+	out.Stream = stream
+	return err
 }
 
 func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {

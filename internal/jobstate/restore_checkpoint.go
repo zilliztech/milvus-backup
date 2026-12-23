@@ -8,6 +8,7 @@ import (
 // progressWriter is shared by the trackers of one resumable restore.
 type progressWriter struct {
 	mu           sync.Mutex
+	secondaryMu  sync.RWMutex
 	task         *restoreTask
 	version      atomic.Uint64
 	savedVersion uint64 // guarded by mu
@@ -33,34 +34,16 @@ func (w *progressWriter) checkpoint() {
 	if w == nil {
 		return
 	}
-	version := w.version.Add(1)
+	request := w.version.Add(1)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if version > w.savedVersion {
-		w.saveLocked(nil)
-	}
-}
-
-// Secondary entries share the snapshot lock. Apply each change even when
-// another writer has already covered all queued checkpoint requests.
-func (w *progressWriter) update(change func()) {
-	if w == nil {
-		change()
+	if request <= w.savedVersion {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.saveLocked(change)
-}
 
-func (w *progressWriter) saveLocked(change func()) {
 	t := w.task
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if change != nil {
-		change()
-		w.version.Add(1)
-	}
 	if t.state != RestoreStateExecuting || t.plan == nil {
 		return
 	}
@@ -70,4 +53,17 @@ func (w *progressWriter) saveLocked(change func()) {
 	if err := t.saveLocked(markerRunning); err == nil {
 		w.savedVersion = version
 	}
+}
+
+// Publish secondary progress before joining the checkpoint queue. Never
+// hold secondaryMu while waiting for a writer that needs it for capture.
+func (w *progressWriter) update(change func()) {
+	if w == nil {
+		change()
+		return
+	}
+	w.secondaryMu.Lock()
+	change()
+	w.secondaryMu.Unlock()
+	w.checkpoint()
 }
