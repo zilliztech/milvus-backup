@@ -37,16 +37,25 @@ func TestStreamCheckpointPersistence(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestCheckpointHookReadsUpdatedSnapshot(t *testing.T) {
+func TestCheckpointSavesOnRecordOnly(t *testing.T) {
 	cp := NewStreamCheckpoint(map[string]uint64{"a": 100})
-	var sizes []int
+	var saves []*StreamCheckpointSnapshot
 	cp.SetSaveHook(func() {
 		snap, err := cp.Snapshot()
 		require.NoError(t, err)
-		sizes = append(sizes, len(snap.Pending["a"]))
+		saves = append(saves, snap)
 	})
 	require.NoError(t, cp.record("import/42", 20, map[string][]*commonpb.ImmutableMessage{"a": {newMsg(20)}}, false))
 	cp.confirm("a", 10)
 	cp.confirm("a", 20)
-	assert.Equal(t, []int{1, 0}, sizes)
+	require.Len(t, saves, 1)
+	assert.Len(t, saves[0].Pending["a"], 1)
+	restored, err := RestoreStreamCheckpoint(saves[0])
+	require.NoError(t, err)
+	assert.NoError(t, restored.ValidatePosition("a", 20))
+
+	require.NoError(t, cp.record("commit/42", 30, map[string][]*commonpb.ImmutableMessage{"a": {newMsg(30)}}, false))
+	require.Len(t, saves, 2)
+	assert.Equal(t, uint64(20), saves[1].Confirmed["a"])
+	assert.Len(t, saves[1].Pending["a"], 1)
 }
