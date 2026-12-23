@@ -39,6 +39,22 @@ func (s *stubStreamClient) UploadObject(_ context.Context, i UploadObjectInput) 
 	return s.uploadFn(i)
 }
 
+func TestCopyMode_String(t *testing.T) {
+	var zero CopyOpt
+	assert.Nil(t, zero)
+	assert.Equal(t, CopyModeAuto, CopierOpt{}.Mode)
+	assert.Equal(t, "auto", CopyModeAuto.String())
+	assert.Equal(t, "direct", CopyModeDirect.String())
+	assert.Equal(t, "streaming", CopyModeStreaming.String())
+}
+
+func TestWithCopied(t *testing.T) {
+	var counter atomic.Int64
+	var opts CopyOptions
+	WithCopied(&counter)(&opts)
+	assert.Same(t, &counter, opts.Copied)
+}
+
 func TestTrackReader_Read(t *testing.T) {
 	t.Run("ReadGTZero", func(t *testing.T) {
 		var total atomic.Int64

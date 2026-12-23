@@ -17,6 +17,66 @@ type CopyAttr struct {
 	DestKey string
 }
 
+// CopyMode selects how bytes move between a Copier's source and destination.
+//
+//go:generate stringer -type=CopyMode -linecomment
+type CopyMode uint8
+
+const (
+	// CopyModeAuto uses a backend-native copy when both endpoints sit on the
+	// same backend, and streams through this process otherwise.
+	CopyModeAuto CopyMode = iota // auto
+	// CopyModeDirect requires a backend-native copy without streaming bytes
+	// through this process.
+	CopyModeDirect // direct
+	// CopyModeStreaming downloads from the source and uploads to the
+	// destination through this process.
+	CopyModeStreaming // streaming
+)
+
+// CopierOpt configures a Copier between a source and destination Client.
+type CopierOpt struct {
+	// Mode selects how bytes move between Src and Dest. The zero value is
+	// CopyModeAuto.
+	Mode CopyMode
+
+	// Concurrency bounds in-flight leaf I/O operations across all CopyObjects
+	// and CopyPrefix calls sharing this Copier. Non-positive values use the
+	// default concurrency.
+	Concurrency int
+
+	// MultipartThreshold is the object size in bytes above which backends with
+	// server-side multipart copy split an object into parts. Non-positive
+	// values use the backend default.
+	MultipartThreshold int64
+}
+
+// CopyOptions holds per-call options for Copier.CopyObjects and Copier.CopyPrefix.
+type CopyOptions struct {
+	// Copied accumulates the net effective bytes copied by the call. Partial
+	// bytes from failed attempts or failed objects are subtracted before the
+	// error surfaces. Nil disables byte tracking for the call.
+	Copied *atomic.Int64
+}
+
+// CopyOpt configures a single CopyObjects or CopyPrefix call.
+type CopyOpt func(*CopyOptions)
+
+// WithCopied records a call's net copied bytes into dst.
+func WithCopied(dst *atomic.Int64) CopyOpt {
+	return func(o *CopyOptions) {
+		o.Copied = dst
+	}
+}
+
+// Copier transfers objects from a fixed source Client to a fixed destination
+// Client under a shared concurrency budget. Implementations must be safe for
+// concurrent use by multiple goroutines.
+type Copier interface {
+	CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error
+	CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error
+}
+
 type trackReader struct {
 	inner   io.Reader
 	total   *atomic.Int64
