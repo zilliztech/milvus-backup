@@ -23,7 +23,7 @@ We follow the standard fork-and-pull workflow against `zilliztech/milvus-backup`
    ```
 4. Open a pull request against `zilliztech/milvus-backup`.
 
-Reviewers and approvers listed in [OWNERS](OWNERS) review incoming pull requests via `/lgtm` and `/approve`. Once approved and all required checks (`DCO`, `CI summary`) pass without `do-not-merge/*` labels, `@sre-ci-robot` squash-merges the PR automatically.
+Code owners listed in [.github/CODEOWNERS](.github/CODEOWNERS) review incoming pull requests via GitHub Pull Request reviews. Once approved and all required checks (`DCO`, `CI summary`) pass without `do-not-merge/*` labels, Mergify squash-merges the PR automatically.
 
 ## Developer Certificate of Origin (DCO)
 
