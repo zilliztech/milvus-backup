@@ -227,20 +227,47 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(destWrap)
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, 2)
+		var copied atomic.Int64
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "src/file.bin", Length: 512},
 			DestKey: "dest/file.bin",
-		})
+		}}, WithCopied(&copied))
 		require.NoError(t, err)
 		assert.Equal(t, http.MethodPut, gotMethod)
 		assert.Equal(t, "/dest-bucket/dest/file.bin", gotPath)
 		assert.Contains(t, gotCopySource, "src-bucket/src/file.bin")
 		assert.Equal(t, "Bearer gcp-token", gotAuth)
-		assert.EqualValues(t, 512, cp.copied())
+		assert.EqualValues(t, 512, copied.Load())
+	})
 
-		cp.reset()
-		assert.Zero(t, cp.copied())
+	t.Run("CopyPrefixSkipsDirPlaceholderAndCopiesObjects", func(t *testing.T) {
+		listXML := `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>src-bucket</Name>
+  <Prefix>src/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>src/dir/</Key><Size>0</Size></Contents>
+  <Contents><Key>src/obj.bin</Key><Size>128</Size></Contents>
+</ListBucketResult>`
+		var copiedKeys []string
+		srcWrap := newWrappedGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return xmlResponse(http.StatusOK, listXML), nil
+		}))
+		destWrap := newWrappedGCPClient(t, "dest-bucket", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			copiedKeys = append(copiedKeys, r.URL.Path)
+			return xmlResponse(http.StatusOK, copyResultXML), nil
+		}))
+
+		src, ok := unwrapMinioClient(srcWrap)
+		require.True(t, ok)
+		dest, ok := unwrapMinioClient(destWrap)
+		require.True(t, ok)
+
+		var copied atomic.Int64
+		require.NoError(t, newMinioCopier(src, dest, 1).CopyPrefix(t.Context(), "src/", "dest/", WithCopied(&copied)))
+		assert.Equal(t, []string{"/dest-bucket/dest/obj.bin"}, copiedKeys)
+		assert.EqualValues(t, 128, copied.Load())
 	})
 
 	t.Run("RetriesEmbedded200ErrorAndTransient503", func(t *testing.T) {
@@ -262,14 +289,15 @@ func TestMinioCopier_Copy(t *testing.T) {
 			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 			require.True(t, ok)
 
-			cp := newMinioCopier(src, dest)
-			err := cp.copy(t.Context(), CopyAttr{
+			cp := newMinioCopier(src, dest, 2)
+			var copied atomic.Int64
+			err := cp.CopyObjects(t.Context(), []CopyAttr{{
 				Src:     ObjectAttr{Key: "src/key", Length: 256},
 				DestKey: "dest/key",
-			})
+			}}, WithCopied(&copied))
 			require.NoError(t, err)
 			assert.GreaterOrEqual(t, attempts.Load(), int32(3))
-			assert.EqualValues(t, 256, cp.copied())
+			assert.EqualValues(t, 256, copied.Load())
 		})
 	})
 
@@ -285,13 +313,14 @@ func TestMinioCopier_Copy(t *testing.T) {
 		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
 		require.True(t, ok)
 
-		cp := newMinioCopier(src, dest)
-		err := cp.copy(t.Context(), CopyAttr{
+		cp := newMinioCopier(src, dest, 2)
+		var copied atomic.Int64
+		err := cp.CopyObjects(t.Context(), []CopyAttr{{
 			Src:     ObjectAttr{Key: "missing", Length: 128},
 			DestKey: "dest/key",
-		})
+		}}, WithCopied(&copied))
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 		assert.EqualValues(t, 1, attempts.Load())
-		assert.Zero(t, cp.copied())
+		assert.Zero(t, copied.Load())
 	})
 }
