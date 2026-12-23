@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -23,8 +25,10 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/samber/lo"
+	"github.com/samber/lo/mutable"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -100,7 +104,90 @@ type azureClient struct {
 	// So we need to use AD auth to generate SAS token and use SAS token to copy object.
 	sasCli *service.Client
 
+	sasMu     sync.Mutex
+	sasToken  string
+	sasExpiry time.Time
+	// Optional clock override for tests; nil uses time.Now.
+	now func() time.Time
+
 	logger *zap.Logger
+}
+
+// sourceSAS returns the raw SAS query string authorizing read access to this
+// client's container for server-side copy. An explicit Config.SourceSAS is
+// honored as-is; otherwise a container-scoped read SAS is minted once and
+// cached on the client until shortly before expiry so high-concurrency copies
+// do not trigger per-object GetUserDelegationCredential storms under IAM auth.
+func (a *azureClient) sourceSAS(ctx context.Context) (string, error) {
+	if token := strings.TrimPrefix(strings.TrimSpace(a.cfg.SourceSAS), "?"); token != "" {
+		return token, nil
+	}
+
+	a.sasMu.Lock()
+	defer a.sasMu.Unlock()
+
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	if a.sasToken != "" && now.Add(_azureSASRefreshBefore).Before(a.sasExpiry) {
+		return a.sasToken, nil
+	}
+
+	token, expiry, err := a.mintContainerReadSAS(ctx, now)
+	if err != nil {
+		return "", err
+	}
+	a.sasToken = token
+	a.sasExpiry = expiry
+	return token, nil
+}
+
+func (a *azureClient) mintContainerReadSAS(ctx context.Context, now time.Time) (string, time.Time, error) {
+	// Anchor in UTC: azblob/sas formats timestamps with a literal "Z" layout
+	// without converting local times, which would shift st/se/skt into the
+	// future on positive-offset hosts.
+	start := now.UTC().Add(-10 * time.Second)
+	expiry := start.Add(_sourceSASTTL)
+	values := sas.BlobSignatureValues{
+		Protocol:      sas.ProtocolHTTPS,
+		StartTime:     start,
+		ExpiryTime:    expiry,
+		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
+		ContainerName: a.cfg.Bucket,
+	}
+
+	switch a.cfg.Credential.Type {
+	case Static:
+		cred, err := azblob.NewSharedKeyCredential(a.cfg.Credential.AK, a.cfg.Credential.SK)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("storage: azure create shared key credential: %w", err)
+		}
+		qp, err := values.SignWithSharedKey(cred)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("storage: azure sign sas with shared key: %w", err)
+		}
+		return qp.Encode(), expiry, nil
+	case IAM:
+		if a.sasCli == nil {
+			return "", time.Time{}, errors.New("storage: azure service client is not initialized for user delegation sas")
+		}
+		info := service.KeyInfo{
+			Start:  new(start.Format(sas.TimeFormat)),
+			Expiry: new(expiry.Format(sas.TimeFormat)),
+		}
+		udc, err := a.sasCli.GetUserDelegationCredential(ctx, info, nil)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("storage: azure get user delegation credential: %w", err)
+		}
+		qp, err := values.SignWithUserDelegation(udc)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("storage: azure sign with user delegation: %w", err)
+		}
+		return qp.Encode(), expiry, nil
+	default:
+		return "", time.Time{}, fmt.Errorf("storage: azure unsupported credential type for sas: %s", a.cfg.Credential.Type)
+	}
 }
 
 func (a *azureClient) getSAS(ctx context.Context, srcCli *azureClient) (*sas.QueryParameters, error) {
@@ -186,7 +273,18 @@ func (a *azureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
 	return a.copyObject(ctx, srcCli, i)
 }
 
-const _azureMaxSyncCopySize int64 = 256 * _MiB
+const (
+	// Azure Blob Storage copy limits (REST API 2020-10-02+): Copy Blob From URL
+	// is synchronous up to 256 MiB; Put Block From URL stages blocks from 1 B
+	// up to 4000 MiB and Put Block List commits up to 50,000 blocks (~190.7 TiB).
+	_azureMaxSyncCopySize  int64 = blockblob.MaxUploadBlobBytes
+	_azureMinBlockSize     int64 = 1
+	_azureMaxBlockSize     int64 = blockblob.MaxStageBlockBytes
+	_azureMaxBlocks        int64 = blockblob.MaxBlocks
+	_azureMaxObjectSize    int64 = _azureMaxBlockSize * _azureMaxBlocks
+	_azureDefaultCopyBlock int64 = 64 * _MiB
+	_azureSASRefreshBefore       = 1 * time.Hour
+)
 
 func (a *azureClient) multipartCopyThreshold() int64 {
 	if a.cfg.MultipartCopyThresholdMiB > 0 {
@@ -511,4 +609,407 @@ func (a *azureClient) CreateBucket(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+var _ Copier = (*azureCopier)(nil)
+
+// azureCopier performs server-side Azure Blob copies (*azureClient -> *azureClient)
+// under a two-level semaphore hierarchy: objSem bounds concurrently open
+// objects (and active block-staging sessions), while ioSem bounds individual
+// leaf Azure RPCs (CopyFromURL, StageBlockFromURL, CommitBlockList).
+type azureCopier struct {
+	src  *azureClient
+	dest *azureClient
+
+	objSem *semaphore.Weighted
+	ioSem  *semaphore.Weighted
+
+	multipartThreshold int64
+	// Optional override for tests; zero uses _azureDefaultCopyBlock.
+	blockSize int64
+
+	logger *zap.Logger
+}
+
+func newAzureCopier(src, dest *azureClient, opt CopierOpt) *azureCopier {
+	concurrency := opt.Concurrency
+	if concurrency <= 0 {
+		concurrency = _defaultCopyConcurrency
+	}
+	threshold := opt.MultipartThreshold
+	if threshold <= 0 || threshold > _azureMaxSyncCopySize {
+		threshold = _azureMaxSyncCopySize
+	}
+	return &azureCopier{
+		src:                src,
+		dest:               dest,
+		objSem:             semaphore.NewWeighted(int64(concurrency)),
+		ioSem:              semaphore.NewWeighted(int64(concurrency)),
+		multipartThreshold: threshold,
+		logger: log.L().With(
+			zap.String("src", src.cfg.Bucket),
+			zap.String("dest", dest.cfg.Bucket),
+			zap.String("copier", "azure"),
+		),
+	}
+}
+
+func (c *azureCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
+	var o CopyOptions
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+
+	shuffled := slices.Clone(attrs)
+	mutable.Shuffle(shuffled)
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var acquireErr error
+	for _, attr := range shuffled {
+		if attr.Src.IsDirPlaceholder() {
+			continue
+		}
+		if err := c.objSem.Acquire(subCtx, 1); err != nil {
+			acquireErr = err
+			cancel()
+			break
+		}
+		eg.Go(func() error {
+			defer c.objSem.Release(1)
+			return c.copyObject(subCtx, attr, o.Copied)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if waitErr != nil {
+		return waitErr
+	}
+	if acquireErr != nil {
+		return fmt.Errorf("storage: azure copier acquire object semaphore: %w", acquireErr)
+	}
+	return nil
+}
+
+func (c *azureCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
+	var o CopyOptions
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var iterErr, acquireErr error
+	for src, err := range c.src.NewObjectIter(subCtx, srcPrefix, true) {
+		if err != nil {
+			iterErr = fmt.Errorf("storage: azure copier iter object: %w", err)
+			cancel()
+			break
+		}
+		if src.IsDirPlaceholder() {
+			continue
+		}
+		if err := c.objSem.Acquire(subCtx, 1); err != nil {
+			acquireErr = err
+			cancel()
+			break
+		}
+		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
+		eg.Go(func() error {
+			defer c.objSem.Release(1)
+			return c.copyObject(subCtx, attr, o.Copied)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+		return waitErr
+	}
+	if iterErr != nil {
+		return iterErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	if acquireErr != nil {
+		return fmt.Errorf("storage: azure copier acquire object semaphore: %w", acquireErr)
+	}
+	return nil
+}
+
+func (c *azureCopier) withIO(ctx context.Context, fn func(context.Context) error) error {
+	if err := c.ioSem.Acquire(ctx, 1); err != nil {
+		return fmt.Errorf("storage: azure copier acquire io semaphore: %w", err)
+	}
+	defer c.ioSem.Release(1)
+	return fn(ctx)
+}
+
+func (c *azureCopier) shouldMultipart(attr CopyAttr) bool {
+	if attr.Src.Length <= _azureMinBlockSize {
+		return false
+	}
+	return attr.Src.Length >= c.multipartThreshold || attr.Src.Length > _azureMaxSyncCopySize
+}
+
+func (c *azureCopier) sourceBlobURL(ctx context.Context, key string) (string, error) {
+	token, err := c.src.sourceSAS(ctx)
+	if err != nil {
+		return "", err
+	}
+	endpoint := strings.TrimSuffix(c.src.cfg.Endpoint, ":443")
+	u := url.URL{
+		Scheme:   "https",
+		Host:     fmt.Sprintf("%s.blob.%s", c.src.cfg.Credential.AzureAccountName, endpoint),
+		Path:     "/" + c.src.cfg.Bucket + "/" + key,
+		RawQuery: token,
+	}
+	return u.String(), nil
+}
+
+func (c *azureCopier) copyObject(ctx context.Context, attr CopyAttr, copied *atomic.Int64) error {
+	if c.shouldMultipart(attr) {
+		return c.copyBlocks(ctx, attr, copied)
+	}
+	return c.copySingle(ctx, attr, copied)
+}
+
+func (c *azureCopier) copySingle(ctx context.Context, attr CopyAttr, copied *atomic.Int64) error {
+	c.logger.Debug("copy object by single part", zap.String("src_key", attr.Src.Key), zap.String("dest_key", attr.DestKey))
+
+	srcURL, err := c.sourceBlobURL(ctx, attr.Src.Key)
+	if err != nil {
+		return err
+	}
+
+	blobCli := c.dest.cli.ServiceClient().NewContainerClient(c.dest.cfg.Bucket).NewBlockBlobClient(attr.DestKey)
+	err = c.withIO(ctx, func(ctx context.Context) error {
+		if _, err := blobCli.CopyFromURL(ctx, srcURL, nil); err != nil {
+			if bloberror.HasCode(err, bloberror.PendingCopyOperation) {
+				if abortErr := abortPendingCopy(ctx, blobCli); abortErr != nil {
+					return fmt.Errorf("storage: azure copy from %s/%s to %s/%s: %w (abort pending copy: %w)",
+						c.src.cfg.Bucket, attr.Src.Key, c.dest.cfg.Bucket, attr.DestKey, err, abortErr)
+				}
+				if _, retryErr := blobCli.CopyFromURL(ctx, srcURL, nil); retryErr != nil {
+					return wrapObjectErr(
+						fmt.Sprintf("azure copy from %s/%s to %s/%s", c.src.cfg.Bucket, attr.Src.Key, c.dest.cfg.Bucket, attr.DestKey),
+						retryErr,
+						isAzureCopySourceNotFound(retryErr),
+					)
+				}
+				return nil
+			}
+			return wrapObjectErr(
+				fmt.Sprintf("azure copy from %s/%s to %s/%s", c.src.cfg.Bucket, attr.Src.Key, c.dest.cfg.Bucket, attr.DestKey),
+				err,
+				isAzureCopySourceNotFound(err),
+			)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if copied != nil {
+		copied.Add(attr.Src.Length)
+	}
+	return nil
+}
+
+func abortPendingCopy(ctx context.Context, blobCli *blockblob.Client) error {
+	props, err := blobCli.BlobClient().GetProperties(ctx, nil)
+	if err != nil {
+		if bloberror.HasCode(err, bloberror.BlobNotFound) {
+			return nil
+		}
+		return fmt.Errorf("get properties: %w", err)
+	}
+	if props.CopyID == nil {
+		return nil
+	}
+	if _, err := blobCli.AbortCopyFromURL(ctx, *props.CopyID, nil); err != nil {
+		if bloberror.HasCode(err, bloberror.NoPendingCopyOperation) {
+			return nil
+		}
+		return fmt.Errorf("abort copy %s: %w", *props.CopyID, err)
+	}
+	return nil
+}
+
+func (c *azureCopier) copyBlocks(ctx context.Context, attr CopyAttr, copied *atomic.Int64) (retErr error) {
+	c.logger.Debug("copy object by blocks", zap.String("src_key", attr.Src.Key), zap.String("dest_key", attr.DestKey))
+
+	blocks, err := c.splitBlocks(attr.Src.Length)
+	if err != nil {
+		return err
+	}
+
+	srcURL, err := c.sourceBlobURL(ctx, attr.Src.Key)
+	if err != nil {
+		return err
+	}
+
+	// Azure uncommitted blocks are invisible until CommitBlockList and expire
+	// automatically after 7 days (there is no abort API), so failure cleanup
+	// only needs to roll back reported progress after in-flight blocks drain.
+	var reported atomic.Int64
+	defer func() {
+		if retErr != nil {
+			if n := reported.Load(); n > 0 && copied != nil {
+				copied.Add(-n)
+			}
+		}
+	}()
+
+	blobCli := c.dest.cli.ServiceClient().NewContainerClient(c.dest.cfg.Bucket).NewBlockBlobClient(attr.DestKey)
+	blockIDs := make([]string, len(blocks))
+
+	blockParentCtx, blockCancel := context.WithCancel(ctx)
+	defer blockCancel()
+	blockEG, blockCtx := errgroup.WithContext(blockParentCtx)
+
+	var acquireErr error
+	for idx, b := range blocks {
+		if err := c.ioSem.Acquire(blockCtx, 1); err != nil {
+			acquireErr = err
+			blockCancel()
+			break
+		}
+		blockID := azureBlockID(b.Index)
+		blockIDs[idx] = blockID
+		blockEG.Go(func() error {
+			defer c.ioSem.Release(1)
+
+			if err := c.stageBlock(blockCtx, blobCli, attr, srcURL, blockID, b); err != nil {
+				return err
+			}
+			reported.Add(b.Size)
+			if copied != nil {
+				copied.Add(b.Size)
+			}
+			return nil
+		})
+	}
+
+	// Wait runs while holding 1 objSem and 0 ioSem permits, so block workers
+	// can always make progress even when Concurrency == 1, and every in-flight
+	// StageBlockFromURL finishes before deferred byte rollback runs.
+	waitErr := blockEG.Wait()
+	if waitErr != nil {
+		return waitErr
+	}
+	if acquireErr != nil {
+		return fmt.Errorf("storage: azure copier acquire io semaphore: %w", acquireErr)
+	}
+
+	return c.withIO(ctx, func(ctx context.Context) error {
+		if _, err := blobCli.CommitBlockList(ctx, blockIDs, nil); err != nil {
+			return fmt.Errorf("storage: azure commit block list %s/%s: %w", c.dest.cfg.Bucket, attr.DestKey, err)
+		}
+		return nil
+	})
+}
+
+func (c *azureCopier) stageBlock(ctx context.Context, blobCli *blockblob.Client, attr CopyAttr, srcURL, blockID string, b azureBlock) error {
+	c.logger.Debug("stage block from url",
+		zap.String("dest_key", attr.DestKey),
+		zap.String("block_id", blockID),
+		zap.Int("index", b.Index),
+		zap.Int64("offset", b.Offset),
+		zap.Int64("size", b.Size))
+
+	_, err := blobCli.StageBlockFromURL(ctx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
+		Range: azblob.HTTPRange{Offset: b.Offset, Count: b.Size},
+	})
+	if err != nil {
+		return wrapObjectErr(
+			fmt.Sprintf("azure stage block %d from %s/%s to %s/%s", b.Index, c.src.cfg.Bucket, attr.Src.Key, c.dest.cfg.Bucket, attr.DestKey),
+			err,
+			isAzureCopySourceNotFound(err),
+		)
+	}
+	return nil
+}
+
+// isAzureCopySourceNotFound reports whether a CopyFromURL or StageBlockFromURL
+// failure means the source blob does not exist. Azure returns CannotVerifyCopySource
+// for both 404 (missing source) and 403 (bad SAS/firewall), so status 404 is
+// required and a non-BlobNotFound x-ms-copy-source-error-code (such as
+// ContainerNotFound) is rejected.
+func isAzureCopySourceNotFound(err error) bool {
+	if bloberror.HasCode(err, bloberror.BlobNotFound) {
+		return true
+	}
+	azErr, ok := errors.AsType[*azcore.ResponseError](err)
+	if !ok || azErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	if !bloberror.HasCode(err, bloberror.CannotVerifyCopySource) {
+		return false
+	}
+	if azErr.RawResponse != nil {
+		if srcCode := azErr.RawResponse.Header.Get("x-ms-copy-source-error-code"); srcCode != "" && srcCode != string(bloberror.BlobNotFound) {
+			return false
+		}
+	}
+	return true
+}
+
+type azureBlock struct {
+	Index  int
+	Offset int64
+	Size   int64
+}
+
+func azureBlockID(index int) string {
+	// Block IDs for a blob must be base64-encoded strings of identical length.
+	return base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%08d", index))
+}
+
+// splitBlocks partitions totalSize into Azure Block Blob blocks (<= 50,000
+// blocks, every block in [1 B, 4000 MiB], total <= 50,000 * 4000 MiB).
+// c.blockSize sets the target block size (defaulting to 64 MiB); when
+// totalSize is below 2*blockSize (for example when a caller lowers
+// MultipartThreshold), blockSize shrinks toward totalSize/2 down to 1 B so
+// block copy still splits into multiple blocks, while scaling up above the
+// target size when needed to stay within 50,000 blocks.
+func (c *azureCopier) splitBlocks(totalSize int64) ([]azureBlock, error) {
+	if totalSize <= 0 {
+		return nil, fmt.Errorf("storage: azure block copy total size %d must be positive", totalSize)
+	}
+	if totalSize > _azureMaxObjectSize {
+		return nil, fmt.Errorf("storage: azure block copy total size %d exceeds max object size %d", totalSize, _azureMaxObjectSize)
+	}
+
+	desiredBlockSize := c.blockSize
+	if desiredBlockSize <= 0 {
+		desiredBlockSize = _azureDefaultCopyBlock
+	}
+	blockSize := min(max(desiredBlockSize, _azureMinBlockSize), _azureMaxBlockSize)
+	if totalSize == _azureMinBlockSize {
+		return []azureBlock{{Index: 0, Offset: 0, Size: totalSize}}, nil
+	}
+	blockSize = max(_azureMinBlockSize, min(blockSize, totalSize/2))
+	minForMaxBlocks := (totalSize + _azureMaxBlocks - 1) / _azureMaxBlocks
+	blockSize = max(blockSize, minForMaxBlocks)
+
+	numBlocks := int((totalSize + blockSize - 1) / blockSize)
+	blocks := make([]azureBlock, 0, numBlocks)
+	var offset int64
+	for index := 0; offset < totalSize; index++ {
+		size := min(totalSize-offset, blockSize)
+		blocks = append(blocks, azureBlock{Index: index, Offset: offset, Size: size})
+		offset += size
+	}
+
+	return blocks, nil
 }
