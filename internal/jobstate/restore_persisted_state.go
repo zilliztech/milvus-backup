@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +23,8 @@ import (
 const restorePersistedStateVersion = 3
 const markerAvailable = "available"
 const markerStain = "stain"
+const markerRunning = "running"
+const markerCompleted = "completed"
 
 // This DTO deliberately omits runtime trackers, locks, clients and semaphores.
 // Protobufs are kept as binary, including unknown fields and oneofs.
@@ -67,9 +71,26 @@ type binlogPersistedState struct {
 }
 type snapshotProgress struct{ TargetPrepared, DataRestored bool }
 
-// Called only after workers have stopped, while holding the task lock.
+// The caller stabilizes the plan and task header. Snapshot each collection
+// once so its public status and replay details refer to the same transition.
 func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) ([]byte, error) {
-	out := restorePersistedState{Version: restorePersistedStateVersion, Marker: marker, Location: location, Status: t.snapshotLocked(), Collections: make(map[collref.Name]collectionPersistedState)}
+	status := RestoreStatus{
+		EnableResume: t.enableResume,
+		ID:           t.id,
+		State:        t.state,
+		ErrorMessage: t.errorMessage,
+		StartTime:    t.startTime,
+		EndTime:      t.endTime,
+		Colls:        make(map[collref.Name]RestoreCollStatus, len(t.collTask)),
+	}
+	// Admission saves before transitioning the live task to Executing.
+	if marker == markerRunning {
+		status.State, status.ErrorMessage, status.EndTime = RestoreStateExecuting, "", time.Time{}
+	}
+	out := restorePersistedState{
+		Version: restorePersistedStateVersion, Marker: marker, Location: location, Status: status,
+		Collections: make(map[collref.Name]collectionPersistedState, len(t.collTask)),
+	}
 	if t.plan == nil {
 		return nil, fmt.Errorf("restore persisted state: missing plan")
 	}
@@ -95,15 +116,14 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 		if t.secondaryProgress == nil || t.secondaryProgress.StreamCheckpoint == nil {
 			return nil, fmt.Errorf("restore persisted state: missing secondary progress")
 		}
-		out.SecondaryCollections = t.secondaryProgress.Collections
-		out.Stream, err = t.secondaryProgress.StreamCheckpoint.Snapshot()
-		if err != nil {
+		if err := t.snapshotSecondary(&out); err != nil {
 			return nil, err
 		}
 	}
 	out.Plan = &plan
 	for name, coll := range t.collTask {
 		coll.mu.RLock()
+		out.Status.Colls[name] = coll.snapshotLocked()
 		saved := collectionPersistedState{}
 		if d := coll.ddl; d != nil {
 			saved.DDL = &ddlPersistedState{d.step, d.collectionID, d.createTargetPrepared, d.state, d.errorMessage, d.endTime}
@@ -118,7 +138,7 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 				EndTime:          j.endTime,
 				CommitRequested:  j.twoPCProgress.commitRequested,
 				PrimaryCompleted: j.twoPCProgress.primaryCompleted,
-				CompletedMirrors: j.twoPCProgress.completedMirrors,
+				CompletedMirrors: maps.Clone(j.twoPCProgress.completedMirrors),
 			}
 			if b := j.binlogImport; b != nil {
 				v.Binlog = &binlogPersistedState{b.batch, b.stagingDir}
@@ -134,6 +154,46 @@ func (t *restoreTask) encodeLocked(marker string, location persistenceLocation) 
 	return json.Marshal(out)
 }
 
+// Capture the stream and its matching import entries together. Detach the
+// mutable entries so workers can continue during JSON encoding and storage I/O.
+func (t *restoreTask) snapshotSecondary(out *restorePersistedState) error {
+	p := t.secondaryProgress
+	if w := t.writer; w != nil {
+		w.secondaryMu.RLock()
+		defer w.secondaryMu.RUnlock()
+		out.SecondaryCollections = make(map[int64]*SecondaryCollectionProgress, len(p.Collections))
+		for id, c := range p.Collections {
+			snapshot := *c
+			snapshot.BinlogImports = slices.Clone(c.BinlogImports)
+			for i, phase := range c.BinlogImports {
+				snapshot.BinlogImports[i] = slices.Clone(phase)
+			}
+			out.SecondaryCollections[id] = &snapshot
+		}
+	} else {
+		// Without progress saves, workers have already stopped.
+		out.SecondaryCollections = p.Collections
+	}
+	stream, err := p.StreamCheckpoint.Snapshot()
+	out.Stream = stream
+	return err
+}
+
+func validRestoreMarker(marker string, state RestoreState) bool {
+	switch marker {
+	case markerAvailable:
+		return state == RestoreStateFail
+	case markerStain:
+		return state == RestoreStateFail || state == RestoreStateFailedCleanupPending
+	case markerRunning:
+		return state == RestoreStateExecuting
+	case markerCompleted:
+		return state == RestoreStateSuccess
+	default:
+		return false
+	}
+}
+
 func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	var in restorePersistedState
 	if err := json.Unmarshal(data, &in); err != nil {
@@ -142,7 +202,7 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	if in.Version != restorePersistedStateVersion {
 		return nil, fmt.Errorf("restore persisted state: unsupported version %d", in.Version)
 	}
-	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || (in.Marker != markerAvailable && in.Marker != markerStain) || (in.Status.State != RestoreStateFail && in.Status.State != RestoreStateFailedCleanupPending) {
+	if in.Status.ID != id || !in.Status.EnableResume || in.Plan == nil || !validRestoreMarker(in.Marker, in.Status.State) {
 		return nil, fmt.Errorf("restore persisted state: invalid identity, plan, marker or state")
 	}
 	if len(in.Metadata) != len(in.Plan.Collections) {
@@ -156,7 +216,7 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 	if in.Marker == markerStain && !cleanup {
 		return nil, fmt.Errorf("%w: saved restore progress is no longer usable; the previous attempt may have changed the target, so this persisted state cannot be resumed", ErrRestoreConflict)
 	}
-	if cleanup {
+	if cleanup && in.Marker != markerCompleted {
 		t.state = RestoreStateFailedCleanupPending
 	}
 	for i, b := range in.Metadata {
@@ -213,6 +273,9 @@ func decodeRestore(id string, data []byte, cleanup bool) (*restoreTask, error) {
 		return nil, err
 	}
 
+	if in.Marker == markerCompleted {
+		t.releasePlanLocked()
+	}
 	return t, nil
 }
 

@@ -32,10 +32,18 @@ func restoreStateKey(taskID string) string {
 	return hex.EncodeToString(sum[:]) + ".json"
 }
 
+type restoreLoadMode int
+
+const (
+	loadForGet restoreLoadMode = iota
+	loadForResume
+	loadForCleanup
+)
+
 // loadRestore uses memory first. Cold loads use the startup configuration
 // and are serialized with registration, never with execution. Cleanup loads
 // resource records as Pending before publishing them to concurrent callers.
-func (s *Store) loadRestore(id string, cleanup bool) (*RestoreTracker, error) {
+func (s *Store) loadRestore(id string, mode restoreLoadMode) (*RestoreTracker, error) {
 	s.mu.RLock()
 	task := s.restoreTask[id]
 	s.mu.RUnlock()
@@ -69,7 +77,7 @@ func (s *Store) loadRestore(id string, cleanup bool) (*RestoreTracker, error) {
 		}
 		return nil, fmt.Errorf("%w: load: %w", ErrPersistence, err)
 	}
-	task, err = decodeRestore(id, b, cleanup)
+	task, err = decodeRestore(id, b, mode == loadForCleanup)
 	if err != nil {
 		logger.Warn("restore persistence operation failed", zap.Error(err))
 		if errors.Is(err, ErrRestoreConflict) {
@@ -77,16 +85,24 @@ func (s *Store) loadRestore(id string, cleanup bool) (*RestoreTracker, error) {
 		}
 		return nil, fmt.Errorf("%w: %w", ErrPersistence, err)
 	}
+	if task.state == RestoreStateExecuting {
+		task.state = RestoreStateFail
+		task.errorMessage = "restore interrupted; verify the previous process has stopped before resuming"
+		// Another process may still advance or delete this checkpoint.
+		if mode == loadForGet {
+			return &RestoreTracker{task: task}, nil
+		}
+	}
 	// Loaded tasks use the same system backend as newly registered tasks.
-	task.persistence = s
 	s.mu.Lock()
+	s.attachPersistenceLocked(task)
 	s.restoreTask[id] = task
 	s.mu.Unlock()
 	logger.Info("restore persistence operation succeeded")
 	return &RestoreTracker{task: task}, nil
 }
 
-// All persistence runs under the task mutex and only after workers quiesce.
+// Progress saves are serialized per task. Terminal saves run after workers stop.
 // Bounded synchronous retries cannot outlive this attempt and overwrite the next.
 func restorePersistenceOperation(op func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -138,7 +154,7 @@ func (s *Store) saveRestoreState(id string, encode func(persistenceLocation) ([]
 		logger.Warn("restore persistence operation failed", zap.Error(err))
 		return err
 	}
-	logger.Info("restore persistence operation succeeded")
+	logger.Debug("restore persistence operation succeeded")
 	return nil
 }
 
@@ -181,6 +197,10 @@ func (t *restoreTask) deleteLocked() error {
 
 func (t *restoreTask) persistTerminalLocked() {
 	if t.state == RestoreStateSuccess {
+		// Guard against a failed delete leaving a resumable running record.
+		if t.writer != nil && t.plan != nil {
+			_ = t.saveLocked(markerCompleted)
+		}
 		_ = t.deleteLocked()
 	} else if t.state == RestoreStateFail && t.plan != nil {
 		_ = t.saveLocked(markerAvailable)

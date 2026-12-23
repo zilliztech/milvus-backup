@@ -105,6 +105,9 @@ func (s *Store) InitializePersistence(ctx context.Context, c cfg.PersistenceConf
 	once := s.persistence.checkOnce
 	s.mu.RUnlock()
 	once.Do(func() {
+		if c.SaveOnProgress.Val && !c.Enabled.Val {
+			log.Warn("restore.persistence.saveOnProgress ignored because persistence is disabled")
+		}
 		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		if err := s.CheckPersistence(checkCtx); err != nil {

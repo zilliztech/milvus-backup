@@ -326,6 +326,14 @@ func TestCollDDLTask_checkFieldIDs(t *testing.T) {
 	})
 }
 
+func TestDDLResumeCompletesDoneStep(t *testing.T) {
+	ddl, _, tracker := newResumeDDLTask(t, &Option{EnableResume: true}, nil)
+	tracker.SetExecuting()
+	tracker.SetDDLProgress(int(ddlDone), 123)
+	require.NoError(t, ddl.Execute(t.Context()))
+	assert.Equal(t, jobstate.RestoreDDLSuccess, tracker.State())
+}
+
 func TestDDLResumeAtFailedIndex(t *testing.T) {
 	// DropExistCollection is enabled to prove resuming at ddlIndexes neither drops
 	// nor recreates the already-created collection.

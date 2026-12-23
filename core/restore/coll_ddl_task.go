@@ -74,6 +74,10 @@ func (ddlt *collDDLTask) Execute(ctx context.Context) error {
 	step, id := ddlt.tracker.DDLProgress()
 	ddlt.step, ddlt.collectionID = ddlStep(step), id
 	if ddlt.step == ddlDone {
+		// A checkpoint may have captured ddlDone just before SetSuccess.
+		if ddlt.tracker.State() != jobstate.RestoreDDLSuccess {
+			ddlt.tracker.SetSuccess()
+		}
 		return nil
 	}
 	ddlt.tracker.SetExecuting()

@@ -12,7 +12,7 @@ The running backup server supports Resume for binlog restores (gRPC, REST or two
 
 A synchronous restore returns the outcome of its own execution. If the job fails after registration, the response includes its task ID in `data.id`. A later Resume updates the state reported by `get_restore`.
 
-Send the original task ID to resume asynchronously. Persisted state loading, state checks and the required stain write finish before the request is accepted; failures in those steps return directly without starting execution. Acceptance does not wait for background restore completion. Poll the existing task ID for its current result; execution failures appear in the task error message. Only a failed, resumable job accepts the request. The plan, options, import batches and partition/L0 ordering are fixed. The in-memory store holds the resolved configuration, per-collection import batches and current progress. Resume creates new clients and tasks from those records. When persistence is enabled, failed attempts save them for cross-process recovery as described below.
+Send the original task ID to resume asynchronously. Persisted state loading, state checks and the required pre-execution write finish before the request is accepted; failures in those steps return directly without starting execution. Acceptance does not wait for background restore completion. Poll the existing task ID for its current result; execution failures appear in the task error message. Only a failed, resumable job accepts the request. The plan, options, import batches and partition/L0 ordering are fixed. The in-memory store holds the resolved configuration, per-collection import batches and current progress. Resume creates new clients and tasks from those records. When persistence is enabled, failed attempts save them for cross-process recovery as described below.
 
 ```sh
 curl -X POST http://localhost:8080/api/v1/resume_restore \
@@ -57,19 +57,53 @@ Persisted state (`PersistedState`) is the saved task progress used for Resume an
 
 Terminal saves are best effort: at most three attempts within a 15-second context deadline. A save failure does not change the restore's execution result. Best-effort persistence failures are logged and are not added to task responses or CLI result messages. The latest in-memory failed task remains usable. Without a successfully saved persisted state, recovery after process exit is not guaranteed.
 
-When persistence is enabled, before Resume makes any remote changes it must successfully replace the complete persisted state with a `stain` marker. This applies even when the task is already in memory. A failed write prevents execution and allows another same-process attempt. A normally failed attempt replaces the marker with a fresh `available` persisted state. Successful execution deletes the persisted state, best effort; successful task history remains only in memory.
+With persistence enabled and `saveOnProgress` off, before Resume makes any remote changes it must successfully replace the complete persisted state with a `stain` marker. This applies even when the task is already in memory. A failed write prevents execution and allows another same-process attempt. A normally failed attempt replaces the marker with a fresh `available` persisted state. Successful execution deletes the persisted state, best effort; successful task history remains only in memory.
 
-The marker applies only to persisted progress. If the task is already in memory, Resume uses that current progress and the task state, even when the stored persisted state is marked `stain`. If memory has no task, Get and Resume reject a `stain` persisted state as unusable and do not register it in memory. Cleanup can still read its resource records; it registers them as FailedCleanupPending before proceeding, so concurrent Resume cannot adopt them. Confirm that the previous process has exited before loading a task in another process. There is no distributed lease or protection against two processes executing the same task. Recovery after restart requires a failed attempt that finished saving its progress. Interrupting a running server or CLI (including SIGTERM or Ctrl-C) can leave no record on the first attempt, or a stain during Resume.
+The marker applies only to persisted progress. If the task is already in memory, Resume uses that current progress and the task state, even when the stored persisted state is marked `stain`. If memory has no task, Get and Resume reject a `stain` persisted state as unusable and do not register it in memory. Cleanup can still read its resource records; it registers them as FailedCleanupPending before proceeding, so concurrent Resume cannot adopt them. Confirm that the previous process has exited before loading a task in another process. There is no distributed lease or protection against two processes executing the same task. With the default policy, recovery after restart requires a failed attempt that finished saving its progress. Interrupting a running server or CLI (including SIGTERM or Ctrl-C) can leave no record on the first attempt, or a stain during Resume.
 
 Use a unique task ID for each new restore. Reusing an ID after restart can overwrite or delete the earlier task’s saved progress. Resume uses the credentials saved in the original plan, so expiring a token or rotating a password can prevent access to the original resources.
 
 Cleanup first changes memory to FailedCleanupPending, then must save that state with `stain` before deleting any staged files. If that write fails, Resume remains disabled in this process and Cleanup can be retried. Partial cleanup retains the remaining directories and saves them best effort. Missing files are harmless on retry. Once cleanup completes, it deletes the persisted state. If persisted state deletion fails, repeat Cleanup in the same process to retry record deletion only, including for successful tasks. A crash may leave unrecorded staging directories that this mechanism cannot discover.
 
+### Recovering an interrupted execution
+
+Enable both settings before starting a task with `enableResume`:
+
+```yaml
+restore:
+  persistence:
+    enabled: true
+    saveOnProgress: true
+```
+
+The default for `saveOnProgress` is false. It has no effect without persistence or on a task without Resume. Use a unique task ID. A new restore with a reused ID can overwrite an earlier checkpoint. Each execution uses the current process's persistence settings. Use a persistent volume or a shared storage backend accessible to the replacement process.
+
+The first `running` record is written once the plan is ready. Ordinary restore preparation, including RBAC and database setup, happens before that point. The process then rewrites the full record synchronously at DDL checkpoints, import submission and settlement, staging changes, snapshot milestones, two-phase commit transitions and before enqueueing new secondary stream messages. ACKs update the confirmed position in memory. The next checkpoint includes that position. Neither ACKs nor percentage changes trigger writes on their own. Large plans and slow storage can increase restore time substantially.
+
+**Before cross-process Resume or Cleanup, stop the previous owner and use a fresh process.** Only one process may operate on a task at a time. Shared storage provides no distributed lock. Get does not cache a `running` record read from storage, but it can cache a failed (`available`) record. For example, if server B queries a failed task and server A later resumes it successfully, B can still resume its old in-memory copy even after A deletes the record. Restart B or use a new CLI process before taking over. This also applies with `saveOnProgress` disabled.
+
+A new process reports a saved `running` record as an interrupted failed task. Resume it manually with the original ID. Resume writes a fresh `running` record before execution so another interruption is recoverable. There is no automatic takeover or lease. Older binaries reject the new markers. Turning the option off for a subsequent execution restores the pre-Resume `stain` behavior.
+
+Progress saves are best effort. A failed write is logged and the restore continues. The next critical update attempts another full save. After a crash, the saved record may lag behind Milvus. Verify the target before retrying if a write failed. If Milvus accepted an import before the process could save its ID, a retry can duplicate data. After success the process attempts to write `completed` before deleting the record. If only deletion fails, Resume is blocked and Cleanup retries the deletion. If both operations fail, an older checkpoint can remain. Do not resume a restore that already succeeded.
+
+### Checkpoint size and binlog batching
+
+Each save rewrites the full checkpoint, including collection metadata, binlog paths and per-job state. The binlog contents stay in backup storage. Longer paths, more jobs and pending secondary messages increase the record size. More jobs also trigger more writes as they start and finish.
+
+For binlog restores, **batch segments into fewer import jobs** when the target supports Import V2. The default `auto` strategy selects [merged segment restore](mul_seg_restore.md) on those targets. You can also select `--strategy merged_seg` explicitly. Avoid `per_seg` for large restores when batching is available. It submits one job per segment. Set `restore.maxSegmentsPerImportJob` (default `256`) within the target's `dataCoord.import.maxImportFileNumPerReq` limit. Choose the strategy before starting the restore because Resume reuses the saved batches.
+
+For example, a synthetic one-collection plan with 10,000 short insert paths (`insert/0` through `insert/9999`) produced the following initial, unencrypted JSON sizes before any jobs ran. The example omits schema metadata and delta paths. Actual batches may be smaller due to partition boundaries and other grouping constraints.
+
+| Segments per job | Import jobs | Checkpoint size |
+| --- | ---: | ---: |
+| 1 | 10,000 | 4.1 MiB |
+| Up to 256 | 40 | 461 KiB |
+
 ### Storage configuration
 
 Server and CLI use the same `--config` and `--set` loader. The Store receives persistence configuration at startup and owns one shared, task-independent key/value backend. Restore-specific persisted state encoding, keys and recovery rules remain in the Store’s restore logic. Restore tasks pass only their ID and Resume setting; they do not keep separate persistence configurations or clients. Cold loads and lifecycle operations use the shared backend, while saving, deletion and the pre-Resume marker remain serialized under each task lock.
 
-When persistence is enabled, Server and CLI startup check the configured backend by writing a unique probe, reading it back, comparing the bytes, and deleting it. The probe uses the same directory or object storage prefix as task records without touching existing persisted state records. The check has a 15-second context deadline; cleanup has a separate 5-second deadline so it can still run after cancellation. A cleanup failure can leave a probe object behind and is included in the warning. Failures are logged and do not block startup or disable later persistence attempts. Starting the server through the CLI checks the same configuration only once. A successful check does not guarantee later storage availability; the pre-Resume stain write remains mandatory.
+When persistence is enabled, Server and CLI startup check the configured backend by writing a unique probe, reading it back, comparing the bytes, and deleting it. The probe uses the same directory or object storage prefix as task records without touching existing persisted state records. The check has a 15-second context deadline; cleanup has a separate 5-second deadline so it can still run after cancellation. A cleanup failure can leave a probe object behind and is included in the warning. Failures are logged and do not block startup or disable later persistence attempts. Starting the server through the CLI checks the same configuration only once. A successful check does not guarantee later storage availability; the pre-Resume write remains mandatory.
 
 `restore.persistence.enabled` defaults to false. Setting `enableResume` on a task allows Resume within the same running server. To recover after a server restart or from a separate CLI process, enable persistence before starting the original resumable task. With persistence disabled, the Store skips all persisted state reads, writes and deletions, including for existing records.
 
@@ -160,7 +194,7 @@ Use the exact task ID, including its original case. `printf '%s'` adds no newlin
 jq '.Collections' "$state_file"
 ```
 
-`Marker` is `available` or `stain`, as described above. The record is saved recovery progress, not live progress; use Get for the latest in-memory state. A missing file does not by itself mean failure: persistence may be disabled, the task may not have saved a record yet, saving may have failed, or successful execution/Cleanup may have deleted it. Inspect records without editing their markers or contents; use Resume and Cleanup for task operations. The status-only command above omits the saved configuration, which can contain credentials; avoid sharing the full record without redaction.
+`Marker` is `available`, `stain`, `running` or `completed`, as described above. The record is saved recovery progress, not live progress; use Get for the latest in-memory state. A missing file does not by itself mean failure: persistence may be disabled, the task may not have saved a record yet, saving may have failed, or successful execution/Cleanup may have deleted it. Inspect records without editing their markers or contents; use Resume and Cleanup for task operations. The status-only command above omits the saved configuration, which can contain credentials; avoid sharing the full record without redaction.
 
 ### CLI
 

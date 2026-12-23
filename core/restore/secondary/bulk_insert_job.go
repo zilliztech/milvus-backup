@@ -60,8 +60,9 @@ func (j bulkInsertJob) start(ctx context.Context, op *jobstate.SecondaryImportPr
 	if op.State == jobstate.SecondaryImportCompleted {
 		return milvus.ImportStateCompleted, nil
 	}
-	if op.JobID == 0 {
-		op.JobID = rand.Int64N(1<<62) + 1
+	id := op.JobID
+	if id == 0 {
+		id = rand.Int64N(1<<62) + 1
 	} else if j.streamCheckpoint != nil && j.streamCheckpoint.Sent(importKey(op.JobID)) {
 		state, _, err := j.importProgress(ctx, strconv.FormatInt(op.JobID, 10))
 		if errors.Is(err, milvus.ErrImportJobNotFound) {
@@ -71,9 +72,9 @@ func (j bulkInsertJob) start(ctx context.Context, op *jobstate.SecondaryImportPr
 			return state, err
 		}
 		// Only a confirmed failure of the registered job authorizes replacement.
-		op.JobID = rand.Int64N(1<<62) + 1
+		id = rand.Int64N(1<<62) + 1
 	}
-	op.State = jobstate.SecondaryImportPending
+	op.Set(id, jobstate.SecondaryImportPending)
 	// The saved ID is Pending before submit; interruption before registration
 	// reuses this ID on the next Resume instead of allocating another one.
 	return "", j.submit(ctx, op.JobID)
@@ -85,11 +86,11 @@ func (j bulkInsertJob) wait(ctx context.Context, op *jobstate.SecondaryImportPro
 	}
 	err := j.check(ctx, op, state)
 	if err == nil {
-		op.State = jobstate.SecondaryImportCompleted
+		op.Set(op.JobID, jobstate.SecondaryImportCompleted)
 	} else if errors.Is(err, milvus.ErrRemoteJobFailed) {
 		// A failure while waiting ends this execution. A later explicit Resume
 		// can replace it; query errors never authorize a new job ID.
-		op.State = jobstate.SecondaryImportFailed
+		op.Set(op.JobID, jobstate.SecondaryImportFailed)
 	}
 	return err
 }
@@ -120,7 +121,7 @@ func (j bulkInsertJob) check(ctx context.Context, op *jobstate.SecondaryImportPr
 		return fmt.Errorf("secondary: unexpected bulk insert state %s", state)
 	}
 
-	op.State = jobstate.SecondaryImportCommitting
+	op.Set(op.JobID, jobstate.SecondaryImportCommitting)
 	return j.waitCompleted(ctx, jobID)
 }
 

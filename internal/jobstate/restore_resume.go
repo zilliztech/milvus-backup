@@ -23,12 +23,13 @@ func (t *RestoreTracker) Start() bool {
 // SavePlan publishes the complete collection plan before the first DDL or import.
 func (t *RestoreTracker) SavePlan(plan *restoreplan.Plan) {
 	t.task.mu.Lock()
-	defer t.task.mu.Unlock()
 	t.task.plan = plan
+	t.task.mu.Unlock()
+	t.task.writer.checkpoint()
 }
 
 func (s *Store) restoreTracker(id string) (*RestoreTracker, error) {
-	return s.loadRestore(id, false)
+	return s.loadRestore(id, loadForResume)
 }
 
 // StartResume takes exclusive ownership of a failed job and its immutable inputs.
@@ -43,7 +44,11 @@ func (s *Store) StartResume(id string) (*RestoreTracker, *restoreplan.Plan, erro
 	if !t.enableResume || t.state != RestoreStateFail || t.plan == nil {
 		return nil, nil, fmt.Errorf("%w: resume requires a failed resumable restore with a prepared plan", ErrRestoreConflict)
 	}
-	if err := t.saveLocked(markerStain); err != nil {
+	marker := markerStain
+	if t.writer != nil {
+		marker = markerRunning
+	}
+	if err := t.saveLocked(marker); err != nil {
 		return nil, nil, err
 	}
 	t.state = RestoreStateExecuting
@@ -53,7 +58,7 @@ func (s *Store) StartResume(id string) (*RestoreTracker, *restoreplan.Plan, erro
 }
 
 func (s *Store) StartCleanup(id string) (*RestoreTracker, *restoreplan.Plan, error) {
-	tr, err := s.loadRestore(id, true)
+	tr, err := s.loadRestore(id, loadForCleanup)
 	if err != nil {
 		return nil, nil, err
 	}

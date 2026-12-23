@@ -265,7 +265,7 @@ func (dmlt *collBinlogDMLTask) submitBatch(ctx context.Context, id int64, phase,
 	if dmlt.saved.StageBinlogs {
 		if dmlt.progress.StagingDir == "" {
 			// Register before copying so Cleanup can remove partial files.
-			dmlt.progress.StagingDir = jobstate.SecondaryStagingDir(dmlt.taskID, dmlt.collBackup.GetDbName(), dmlt.collBackup.GetCollectionName())
+			dmlt.progress.SetStagingDir(jobstate.SecondaryStagingDir(dmlt.taskID, dmlt.collBackup.GetDbName(), dmlt.collBackup.GetCollectionName()))
 		}
 		staged, err := dmlt.stageBatch(ctx, b, dmlt.progress.StagingDir)
 		if err != nil {
@@ -527,6 +527,6 @@ func (dmlt *collBinlogDMLTask) cleanTempDirs(ctx context.Context) error {
 	if err := storage.DeletePrefix(ctx, dmlt.milvusStorage, dmlt.destKey(dmlt.progress.StagingDir)); err != nil {
 		return fmt.Errorf("secondary: delete staged binlogs %s: %w", dmlt.progress.StagingDir, err)
 	}
-	dmlt.progress.StagingDir = ""
+	dmlt.progress.SetStagingDir("")
 	return nil
 }

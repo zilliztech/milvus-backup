@@ -163,6 +163,7 @@ restore:
     # Records can contain Milvus and storage credentials and are plaintext by default.
     # Choose a restricted directory or object storage location and review encryption before enabling.
     enabled: false
+    saveOnProgress: false # synchronously save resumable restores at critical steps
     storage: # same providers and authentication fields as backup.storage
       provider: local
       rootPath: restore-state # use a persistent volume for cross-process recovery

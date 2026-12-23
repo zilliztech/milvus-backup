@@ -43,14 +43,14 @@ func (m *Store) AddRestoreTask(id string, enableResume bool) (*RestoreTracker, e
 		return nil, fmt.Errorf("%w: task ID %q already exists", ErrRestoreConflict, id)
 	}
 	task := newRestoreTask(id, enableResume)
-	task.persistence = m
+	m.attachPersistenceLocked(task)
 	m.restoreTask[id] = task
 	return &RestoreTracker{task: task}, nil
 }
 
 // GetRestoreTask reads a snapshot of one restore job.
 func (m *Store) GetRestoreTask(taskID string) (RestoreStatus, error) {
-	tr, err := m.restoreTracker(taskID)
+	tr, err := m.loadRestore(taskID, loadForGet)
 	if err != nil {
 		return RestoreStatus{}, err
 	}
