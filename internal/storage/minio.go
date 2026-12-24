@@ -5,15 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
-	"strings"
 	"sync/atomic"
 
 	"github.com/minio/minio-go/v7"
-	"github.com/samber/lo/mutable"
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
@@ -234,117 +229,24 @@ func unwrapMinioClient(cli Client) (*minioClient, bool) {
 // minioCopier performs server-side single-part copies across minio-backed
 // clients (the GCS XML adapter, which has no multipart copy API).
 type minioCopier struct {
+	copyRunner
 	src    *minioClient
 	dest   *minioClient
-	sem    *semaphore.Weighted
 	logger *zap.Logger
 }
 
 func newMinioCopier(src, dest *minioClient, concurrency int) *minioCopier {
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
-	return &minioCopier{
+	m := &minioCopier{
 		src:  src,
 		dest: dest,
-		sem:  semaphore.NewWeighted(int64(concurrency)),
 		logger: log.L().With(
 			zap.String("src", src.cfg.Bucket),
 			zap.String("dest", dest.cfg.Bucket),
 			zap.String("copier", "minio"),
 		),
 	}
-}
-
-func (m *minioCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	shuffled := slices.Clone(attrs)
-	mutable.Shuffle(shuffled)
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var acquireErr error
-	for _, attr := range shuffled {
-		if attr.Src.IsDirPlaceholder() {
-			continue
-		}
-		if err := m.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		eg.Go(func() error {
-			defer m.sem.Release(1)
-			return m.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: minio copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
-}
-
-func (m *minioCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var iterErr, acquireErr error
-	for src, err := range m.src.NewObjectIter(subCtx, srcPrefix, true) {
-		if err != nil {
-			iterErr = fmt.Errorf("storage: minio copier iter object: %w", err)
-			cancel()
-			break
-		}
-		if src.IsDirPlaceholder() {
-			continue
-		}
-		if err := m.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
-		eg.Go(func() error {
-			defer m.sem.Release(1)
-			return m.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		return waitErr
-	}
-	if iterErr != nil {
-		return iterErr
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: minio copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
+	m.copyRunner = newCopyRunner(src, concurrency, true, "minio", m.copyOne)
+	return m
 }
 
 func (m *minioCopier) copyOne(ctx context.Context, copyAttr CopyAttr, copied *atomic.Int64) error {

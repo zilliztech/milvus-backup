@@ -58,32 +58,55 @@ func mintSourceSAS(ctx context.Context, storeCfg Config) (string, error) {
 	return mintSourceSASAt(ctx, storeCfg, time.Now())
 }
 
-func mintSourceSASAt(ctx context.Context, storeCfg Config, now time.Time) (string, error) {
-	// Shared-key signing is a local HMAC, so the start time absorbs clock skew
-	// the same way the user-delegation path in azure.go does. Anchor in UTC
-	// because azblob/sas formats timestamps with a literal "Z" layout without
-	// converting local times.
+// containerReadSASValues builds UTC-anchored container-scoped read+list SAS
+// signature values. Anchor in UTC because azblob/sas formats timestamps with a
+// literal "Z" layout without converting local times.
+func containerReadSASValues(bucket string, now time.Time) (sas.BlobSignatureValues, time.Time) {
 	start := now.UTC().Add(-10 * time.Second)
 	expiry := start.Add(_sourceSASTTL)
-	values := sas.BlobSignatureValues{
+	return sas.BlobSignatureValues{
 		Protocol:      sas.ProtocolHTTPS,
 		StartTime:     start,
 		ExpiryTime:    expiry,
 		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
-		ContainerName: storeCfg.Bucket,
+		ContainerName: bucket,
+	}, expiry
+}
+
+func signContainerReadSASWithSharedKey(cred Credential, values sas.BlobSignatureValues) (string, error) {
+	sharedKey, err := azblob.NewSharedKeyCredential(cred.AK, cred.SK)
+	if err != nil {
+		return "", fmt.Errorf("storage: new azure shared key credential: %w", err)
 	}
+	queryParams, err := values.SignWithSharedKey(sharedKey)
+	if err != nil {
+		return "", fmt.Errorf("storage: sign source sas: %w", err)
+	}
+	return queryParams.Encode(), nil
+}
+
+func signContainerReadSASWithUDC(ctx context.Context, svc *service.Client, values sas.BlobSignatureValues) (string, error) {
+	info := service.KeyInfo{
+		Start:  new(values.StartTime.Format(sas.TimeFormat)),
+		Expiry: new(values.ExpiryTime.Format(sas.TimeFormat)),
+	}
+	udc, err := svc.GetUserDelegationCredential(ctx, info, nil)
+	if err != nil {
+		return "", fmt.Errorf("storage: get user delegation credential: %w", err)
+	}
+	queryParams, err := values.SignWithUserDelegation(udc)
+	if err != nil {
+		return "", fmt.Errorf("storage: sign source sas: %w", err)
+	}
+	return queryParams.Encode(), nil
+}
+
+func mintSourceSASAt(ctx context.Context, storeCfg Config, now time.Time) (string, error) {
+	values, _ := containerReadSASValues(storeCfg.Bucket, now)
 
 	switch storeCfg.Credential.Type {
 	case Static:
-		cred, err := azblob.NewSharedKeyCredential(storeCfg.Credential.AK, storeCfg.Credential.SK)
-		if err != nil {
-			return "", fmt.Errorf("storage: new azure shared key credential: %w", err)
-		}
-		queryParams, err := values.SignWithSharedKey(cred)
-		if err != nil {
-			return "", fmt.Errorf("storage: sign source sas: %w", err)
-		}
-		return queryParams.Encode(), nil
+		return signContainerReadSASWithSharedKey(storeCfg.Credential, values)
 	case IAM:
 		// A user delegation SAS is the only kind an IAM identity can mint; it
 		// asks the service for a delegation key first, which is the one call
@@ -98,21 +121,7 @@ func mintSourceSASAt(ctx context.Context, storeCfg Config, now time.Time) (strin
 		if err != nil {
 			return "", fmt.Errorf("storage: new azure service client: %w", err)
 		}
-
-		info := service.KeyInfo{
-			Start:  new(start.Format(sas.TimeFormat)),
-			Expiry: new(expiry.Format(sas.TimeFormat)),
-		}
-		udc, err := svc.GetUserDelegationCredential(ctx, info, nil)
-		if err != nil {
-			return "", fmt.Errorf("storage: get user delegation credential: %w", err)
-		}
-
-		queryParams, err := values.SignWithUserDelegation(udc)
-		if err != nil {
-			return "", fmt.Errorf("storage: sign source sas: %w", err)
-		}
-		return queryParams.Encode(), nil
+		return signContainerReadSASWithUDC(ctx, svc, values)
 	default:
 		return "", fmt.Errorf("storage: minting a source sas needs a shared key or iam credential, not %s", storeCfg.Credential.Type)
 	}

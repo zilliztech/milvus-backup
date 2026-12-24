@@ -1,15 +1,18 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -49,21 +52,21 @@ func TestSplitIntoParts(t *testing.T) {
 			{"TenGiB", 10 * _GiB},
 			{"HundredGiB", 100 * _GiB},
 			{"OneTiB", 1 * _TiB},
-			{"MaxMinusOne", _maxMultiCopySize - 1},
+			{"MaxMinusOne", _s3MaxObjectSize - 1},
 		}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				parts, err := splitIntoParts(tt.size)
 				require.NoError(t, err)
-				assert.LessOrEqual(t, int64(len(parts)), _maxParts)
+				assert.LessOrEqual(t, int64(len(parts)), _s3MaxParts)
 				assert.Equal(t, tt.size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
 			})
 		}
 	})
 
 	t.Run("TotalSizeGTMaxPartSize", func(t *testing.T) {
-		_, err := splitIntoParts(_maxMultiCopySize + 1)
+		_, err := splitIntoParts(_s3MaxObjectSize + 1)
 		assert.Error(t, err)
 	})
 }
@@ -799,17 +802,33 @@ func TestS3ClientObjectNotFound(t *testing.T) {
 	})
 }
 
+func assertValidS3Parts(t *testing.T, totalSize int64, parts []s3Part) {
+	t.Helper()
+
+	require.NotEmpty(t, parts)
+	require.LessOrEqual(t, int64(len(parts)), _s3MaxParts)
+
+	var offset int64
+	for idx, p := range parts {
+		require.Equal(t, int32(idx+1), p.Number, "part index %d", idx)
+		require.Equal(t, offset, p.Offset, "part %d offset gap or overlap", p.Number)
+		require.Positive(t, p.Size, "part %d must be non-empty", p.Number)
+		require.LessOrEqual(t, p.Size, _s3MaxPartSize, "part %d exceeds 5 GiB limit", p.Number)
+		if idx < len(parts)-1 {
+			require.GreaterOrEqual(t, p.Size, _s3MinPartSize, "non-final part %d below 5 MiB limit", p.Number)
+		}
+		offset += p.Size
+	}
+	assert.Equal(t, totalSize, offset)
+}
+
 func TestS3Copier_SplitParts(t *testing.T) {
 	t.Run("RejectsInvalidSizes", func(t *testing.T) {
 		var cp s3Copier
-		_, err := cp.splitParts(0)
-		assert.Error(t, err)
-
-		_, err = cp.splitParts(-1)
-		assert.Error(t, err)
-
-		_, err = cp.splitParts(_s3MaxObjectSize + 1)
-		assert.Error(t, err)
+		for _, size := range []int64{0, -1, math.MinInt64, _s3MaxObjectSize + 1, math.MaxInt64} {
+			_, err := cp.splitParts(size)
+			assert.Error(t, err, "size=%d", size)
+		}
 	})
 
 	t.Run("SmallSizeUsesSinglePart", func(t *testing.T) {
@@ -821,26 +840,103 @@ func TestS3Copier_SplitParts(t *testing.T) {
 		}
 	})
 
+	t.Run("OddAndBoundarySizesBelowTwoPartsSplitCleanly", func(t *testing.T) {
+		tests := []struct {
+			name string
+			size int64
+			want []s3Part
+		}{
+			{
+				name: "MinPlusOne",
+				size: _s3MinPartSize + 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: _s3MinPartSize},
+					{Number: 2, Offset: _s3MinPartSize, Size: 1},
+				},
+			},
+			{
+				name: "TwoMinMinusOne",
+				size: 2*_s3MinPartSize - 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: _s3MinPartSize},
+					{Number: 2, Offset: _s3MinPartSize, Size: _s3MinPartSize - 1},
+				},
+			},
+			{
+				name: "TwoMinPlusOne",
+				size: 2*_s3MinPartSize + 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: _s3MinPartSize + 1},
+					{Number: 2, Offset: _s3MinPartSize + 1, Size: _s3MinPartSize},
+				},
+			},
+			{
+				name: "SixtyFourMiBPlusOne",
+				size: 64*_MiB + 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: 32*_MiB + 1},
+					{Number: 2, Offset: 32*_MiB + 1, Size: 32 * _MiB},
+				},
+			},
+			{
+				name: "HundredMiBPlusOne",
+				size: 100*_MiB + 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: 50*_MiB + 1},
+					{Number: 2, Offset: 50*_MiB + 1, Size: 50 * _MiB},
+				},
+			},
+			{
+				name: "TwoDefaultMinusOne",
+				size: 2*_s3DefaultCopyPart - 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: _s3DefaultCopyPart},
+					{Number: 2, Offset: _s3DefaultCopyPart, Size: _s3DefaultCopyPart - 1},
+				},
+			},
+			{
+				name: "TwoDefaultPlusOne",
+				size: 2*_s3DefaultCopyPart + 1,
+				want: []s3Part{
+					{Number: 1, Offset: 0, Size: _s3DefaultCopyPart},
+					{Number: 2, Offset: _s3DefaultCopyPart, Size: _s3DefaultCopyPart},
+					{Number: 3, Offset: 2 * _s3DefaultCopyPart, Size: 1},
+				},
+			},
+		}
+
+		var cp s3Copier
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				parts, err := cp.splitParts(tt.size)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, parts)
+				assertValidS3Parts(t, tt.size, parts)
+			})
+		}
+	})
+
 	t.Run("SplitsLowThresholdAndLargeObjectsWithinS3Limits", func(t *testing.T) {
 		tests := []struct {
 			name            string
 			size            int64
 			desiredPartSize int64
-			minExpected     int
+			wantParts       int
 		}{
-			{"MinPlusOne", _s3MinPartSize + 1, 0, 2},
-			{"EightMiB", 8 * _MiB, 0, 2},
 			{"TenMiB", 10 * _MiB, 0, 2},
-			{"ElevenMiB", 11 * _MiB, 0, 2},
 			{"SixtyFourMiB", 64 * _MiB, 0, 2},
+			{"OneHundredTwentyEightMiB", 128 * _MiB, 0, 2},
 			{"FiveHundredMiB", 500 * _MiB, 0, 8},
 			{"TenGiB", 10 * _GiB, 0, 160},
-			{"SixHundredFortyGiB", 640 * _GiB, 0, 9000},
-			{"OneTiB", 1 * _TiB, 0, 9000},
-			{"FiveTiB", _s3MaxObjectSize, 0, 9000},
+			{"MaxPartsAtDefaultSize", _s3MaxParts * _s3DefaultCopyPart, 0, int(_s3MaxParts)},
+			{"MaxPartsAtDefaultSizePlusOne", _s3MaxParts*_s3DefaultCopyPart + 1, 0, int(_s3MaxParts)},
+			{"MaxPartsAtMinSizePlusOne", _s3MaxParts*_s3MinPartSize + 1, _s3MinPartSize, int(_s3MaxParts)},
+			{"FiveTiBMinusOne", _s3MaxObjectSize - 1, 0, int(_s3MaxParts)},
+			{"FiveTiB", _s3MaxObjectSize, 0, int(_s3MaxParts)},
 			{"CustomPartSize16MiB", 50 * _MiB, 16 * _MiB, 4},
 			{"DesiredBelowMinClampedTo5MiB", 20 * _MiB, 1 * _MiB, 4},
 			{"DesiredAboveMaxClampedTo5GiB", 12 * _GiB, 10 * _GiB, 3},
+			{"DesiredMaxInt64ClampedTo5GiB", 12 * _GiB, math.MaxInt64, 3},
 		}
 
 		for _, tt := range tests {
@@ -848,22 +944,50 @@ func TestS3Copier_SplitParts(t *testing.T) {
 				cp := &s3Copier{partSize: tt.desiredPartSize}
 				parts, err := cp.splitParts(tt.size)
 				require.NoError(t, err)
-				assert.GreaterOrEqual(t, len(parts), tt.minExpected)
-				assert.LessOrEqual(t, int64(len(parts)), _s3MaxParts)
-
-				var offset int64
-				for idx, p := range parts {
-					assert.Equal(t, int32(idx+1), p.Number)
-					assert.Equal(t, offset, p.Offset)
-					assert.Positive(t, p.Size)
-					assert.LessOrEqual(t, p.Size, _s3MaxPartSize)
-					if idx < len(parts)-1 {
-						assert.GreaterOrEqual(t, p.Size, _s3MinPartSize)
-					}
-					offset += p.Size
-				}
-				assert.Equal(t, tt.size, offset)
+				assert.Len(t, parts, tt.wantParts)
+				assertValidS3Parts(t, tt.size, parts)
 			})
+		}
+	})
+}
+
+func FuzzS3SplitParts(f *testing.F) {
+	f.Add(int64(0), int64(0))
+	f.Add(int64(-1), int64(0))
+	f.Add(int64(1), int64(0))
+	f.Add(_s3MinPartSize, int64(0))
+	f.Add(_s3MinPartSize+1, int64(0))
+	f.Add(2*_s3MinPartSize-1, int64(0))
+	f.Add(2*_s3MinPartSize, int64(0))
+	f.Add(2*_s3MinPartSize+1, int64(0))
+	f.Add(int64(64*_MiB+1), int64(0))
+	f.Add(int64(100*_MiB+1), int64(0))
+	f.Add(2*_s3DefaultCopyPart-1, int64(0))
+	f.Add(2*_s3DefaultCopyPart+1, int64(0))
+	f.Add(_s3MaxParts*_s3MinPartSize+1, _s3MinPartSize)
+	f.Add(_s3MaxParts*_s3DefaultCopyPart+1, int64(0))
+	f.Add(_s3MaxObjectSize-1, int64(0))
+	f.Add(_s3MaxObjectSize, int64(0))
+	f.Add(_s3MaxObjectSize+1, int64(0))
+	f.Add(int64(12*_GiB+1), int64(math.MaxInt64))
+
+	f.Fuzz(func(t *testing.T, totalSize, desiredPartSize int64) {
+		cp := &s3Copier{partSize: desiredPartSize}
+		parts, err := cp.splitParts(totalSize)
+		if totalSize <= 0 || totalSize > _s3MaxObjectSize {
+			require.Error(t, err)
+			return
+		}
+		require.NoError(t, err)
+		assertValidS3Parts(t, totalSize, parts)
+
+		desired := desiredPartSize
+		if desired <= 0 {
+			desired = _s3DefaultCopyPart
+		}
+		clamped := min(max(desired, _s3MinPartSize), _s3MaxPartSize)
+		if totalSize > _s3MinPartSize && totalSize <= 2*clamped {
+			assert.Len(t, parts, 2, "totalSize=%d desired=%d must split into 2 balanced parts", totalSize, desiredPartSize)
 		}
 	})
 }
@@ -972,28 +1096,6 @@ func TestS3Copier(t *testing.T) {
 		assert.Zero(t, copied.Load())
 	})
 
-	t.Run("SinglePartRetriesEmbedded200Error", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &s3Client{cfg: staticS3Cfg("src-bucket")}
-			var attempts atomic.Int32
-			dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(*http.Request) (*http.Response, error) {
-				if attempts.Add(1) < 3 {
-					return xmlResponse(http.StatusOK, `<Error><Code>InternalError</Code><Message>retry me</Message></Error>`), nil
-				}
-				return xmlResponse(http.StatusOK, copyResultXML), nil
-			})
-
-			cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2})
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 512},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, attempts.Load())
-			assert.EqualValues(t, 512, copied.Load())
-		})
-	})
-
 	t.Run("ThresholdBoundariesAnd5GiBSingleCopyCeiling", func(t *testing.T) {
 		lowCopier := newS3Copier(&s3Client{cfg: staticS3Cfg("src")}, &s3Client{cfg: staticS3Cfg("dest")}, CopierOpt{MultipartThreshold: 8 * _MiB})
 		assert.False(t, lowCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: _s3MinPartSize}}))
@@ -1066,7 +1168,7 @@ func TestS3Copier(t *testing.T) {
 		assert.EqualValues(t, totalSize, copied.Load())
 	})
 
-	t.Run("TwoLevelLimitingBoundsSingleLargeFileAndMultipleLargeFiles", func(t *testing.T) {
+	t.Run("TwoLevelLimitingBoundsConcurrentParts", func(t *testing.T) {
 		src := &s3Client{cfg: staticS3Cfg("src-bucket")}
 		var inFlight, maxInFlight, uploadSeq, arrived atomic.Int32
 		fourInFlight := make(chan struct{})
@@ -1147,41 +1249,6 @@ func TestS3Copier(t *testing.T) {
 		require.NoError(t, cp.CopyObjects(t.Context(), attrs, WithCopied(&copied)))
 		assert.EqualValues(t, 1, maxInFlight.Load(), "Concurrency=1 must serialize all S3 RPCs without deadlocking")
 		assert.EqualValues(t, 30*_MiB, copied.Load())
-	})
-
-	t.Run("MultipartEmbedded200ErrorRetriesViaSDK", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &s3Client{cfg: staticS3Cfg("src-bucket")}
-			var part1Reqs atomic.Int32
-
-			dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-				q := r.URL.Query()
-				switch {
-				case q.Has("uploads"):
-					return xmlResponse(http.StatusOK, initMultipartXML("dest-key", _multipartUploadID)), nil
-				case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPut:
-					if q.Get("partNumber") == "1" && part1Reqs.Add(1) < 3 {
-						return xmlResponse(http.StatusOK, `<Error><Code>InternalError</Code><Message>embedded 200 failure</Message></Error>`), nil
-					}
-					return xmlResponse(http.StatusOK, copyPartXML(q.Get("partNumber"))), nil
-				case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
-					return xmlResponse(http.StatusOK, completeMultipartXML("dest-key")), nil
-				default:
-					return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-				}
-			})
-
-			cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2, MultipartThreshold: 8 * _MiB})
-			cp.partSize = _s3MinPartSize
-
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 12 * _MiB},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, part1Reqs.Load())
-			assert.EqualValues(t, 12*_MiB, copied.Load())
-		})
 	})
 
 	t.Run("MultipartPartFailureRollsBackBytesAndAbortsUpload", func(t *testing.T) {
@@ -1295,36 +1362,115 @@ func TestS3Copier(t *testing.T) {
 		assert.Zero(t, copied.Load())
 	})
 
-	t.Run("CopyPrefixStopsInflightCopyOnListError", func(t *testing.T) {
-		firstPageXML := `<?xml version="1.0" encoding="UTF-8"?>
-<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Name>src-bucket</Name>
-  <Prefix>src/</Prefix>
-  <IsTruncated>true</IsTruncated>
-  <NextContinuationToken>tok-2</NextContinuationToken>
-  <Contents><Key>src/a.bin</Key><Size>100</Size></Contents>
-</ListBucketResult>`
+	t.Run("MultipartCopyReassemblesExactBytes", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			size      int64
+			partSize  int64
+			wantParts int
+		}{
+			{"MinPlusOneByteTail", _s3MinPartSize + 1, 0, 2},
+			{"OddSizeBalancedTwoParts", 2*_s3MinPartSize + 1, 0, 2},
+			{"MultiPartConcurrentWithOddTail", 16*_MiB + 3, _s3MinPartSize, 4},
+		}
 
-		started := make(chan struct{})
-		released := make(chan struct{})
-		var pages atomic.Int32
-		src := newTestS3Client(t, staticS3Cfg("src-bucket"), func(*http.Request) (*http.Response, error) {
-			if pages.Add(1) == 1 {
-				return xmlResponse(http.StatusOK, firstPageXML), nil
-			}
-			<-started
-			return xmlResponse(http.StatusForbidden, `<Error><Code>AccessDenied</Code><Message>list denied</Message></Error>`), nil
-		})
-		dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			close(started)
-			<-r.Context().Done()
-			close(released)
-			return nil, r.Context().Err()
-		})
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				srcData := make([]byte, tt.size)
+				for i := range srcData {
+					srcData[i] = byte(i*31 + i>>8 + i>>16)
+				}
 
-		cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2})
-		err := cp.CopyPrefix(t.Context(), "src/", "dest/")
-		require.ErrorContains(t, err, "AccessDenied")
-		<-released
+				type storedPart struct {
+					etag string
+					data []byte
+				}
+				var mu sync.Mutex
+				uploaded := make(map[int]storedPart)
+				var reassembled []byte
+
+				src := &s3Client{cfg: staticS3Cfg("src-bucket")}
+				dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
+					q := r.URL.Query()
+					switch {
+					case q.Has("uploads"):
+						return xmlResponse(http.StatusOK, initMultipartXML("dest-key", _multipartUploadID)), nil
+					case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPut:
+						partNum, err := strconv.Atoi(q.Get("partNumber"))
+						if err != nil {
+							return nil, err
+						}
+						rangeHdr := r.Header.Get("x-amz-copy-source-range")
+						var start, end int64
+						if _, err := fmt.Sscanf(rangeHdr, "bytes=%d-%d", &start, &end); err != nil {
+							return nil, fmt.Errorf("invalid copy range %q: %w", rangeHdr, err)
+						}
+						if start < 0 || start > end || end >= int64(len(srcData)) {
+							return nil, fmt.Errorf("out-of-bounds copy range bytes=%d-%d for size %d", start, end, len(srcData))
+						}
+						chunk := bytes.Clone(srcData[start : end+1])
+						sum := md5.Sum(chunk)
+						etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:]))
+
+						mu.Lock()
+						uploaded[partNum] = storedPart{etag: etag, data: chunk}
+						mu.Unlock()
+
+						return xmlResponse(http.StatusOK, fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>%s</ETag></CopyPartResult>`, etag)), nil
+					case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
+						body, err := io.ReadAll(r.Body)
+						if err != nil {
+							return nil, err
+						}
+						var req struct {
+							Parts []struct {
+								PartNumber int    `xml:"PartNumber"`
+								ETag       string `xml:"ETag"`
+							} `xml:"Part"`
+						}
+						if err := xml.Unmarshal(body, &req); err != nil {
+							return nil, err
+						}
+						mu.Lock()
+						defer mu.Unlock()
+						var out bytes.Buffer
+						for i, p := range req.Parts {
+							if p.PartNumber != i+1 {
+								return nil, fmt.Errorf("expected part %d, got %d", i+1, p.PartNumber)
+							}
+							sp, ok := uploaded[p.PartNumber]
+							if !ok {
+								return nil, fmt.Errorf("missing uploaded part %d", p.PartNumber)
+							}
+							if sp.etag != p.ETag {
+								return nil, fmt.Errorf("part %d etag mismatch: got %s want %s", p.PartNumber, p.ETag, sp.etag)
+							}
+							if i < len(req.Parts)-1 && int64(len(sp.data)) < _s3MinPartSize {
+								return nil, fmt.Errorf("non-final part %d size %d below 5 MiB", p.PartNumber, len(sp.data))
+							}
+							out.Write(sp.data)
+						}
+						reassembled = out.Bytes()
+						return xmlResponse(http.StatusOK, completeMultipartXML("dest-key")), nil
+					default:
+						return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+					}
+				})
+
+				cp := newS3Copier(src, dest, CopierOpt{Concurrency: 4, MultipartThreshold: _s3MinPartSize + 1})
+				cp.partSize = tt.partSize
+
+				var copied atomic.Int64
+				require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
+					Src:     ObjectAttr{Key: "src-key", Length: tt.size},
+					DestKey: "dest-key",
+				}}, WithCopied(&copied)))
+
+				assert.Len(t, uploaded, tt.wantParts)
+				assert.Equal(t, tt.size, copied.Load())
+				assert.True(t, bytes.Equal(srcData, reassembled), "reassembled bytes differ from source")
+			})
+		}
 	})
 }

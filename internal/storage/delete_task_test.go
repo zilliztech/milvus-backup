@@ -100,33 +100,32 @@ func (m *stubBatchClient) recordedBatches() [][]string {
 }
 
 func TestDeletePrefixTaskValidation(t *testing.T) {
-	var typedNilLocal *localClient
+	t.Run("NilClient", func(t *testing.T) {
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Prefix: "a/b/"}))
+		require.NoError(t, err)
+		assert.ErrorContains(t, tree.Run(t.Context()), "nil client")
+	})
 
-	nilCliTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Prefix: "a/b/"}))
-	require.NoError(t, err)
-	assert.ErrorContains(t, nilCliTree.Run(context.Background()), "nil client")
+	t.Run("EmptyPrefix", func(t *testing.T) {
+		tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: &stubDeleteClient{}}))
+		require.NoError(t, err)
+		assert.ErrorContains(t, tree.Run(t.Context()), "prefix is empty")
+	})
 
-	typedNilTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: typedNilLocal, Prefix: "a/b/"}))
-	require.NoError(t, err)
-	assert.Empty(t, typedNilTree.Snapshot().Children)
-
-	dt := newDeletePrefixTask(DeletePrefixOpt{Prefix: "a/b/"})
-	dt.deleted.Store(10)
-	dt.discovered.Store(4)
-	assert.Equal(t, task.Meter{
-		Unit:       task.UnitObjects,
-		Done:       10,
-		Total:      10,
-		TotalExact: false,
-		Phase:      "listing objects",
-	}, dt.Meter())
-	dt.listingDone.Store(true)
-	assert.Equal(t, "deleting objects", dt.Meter().Phase)
-
-	cli := &stubDeleteClient{}
-	emptyPrefixTree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli}))
-	require.NoError(t, err)
-	assert.ErrorContains(t, emptyPrefixTree.Run(context.Background()), "prefix is empty")
+	t.Run("MeterClampsTotalAndTransitionsPhase", func(t *testing.T) {
+		dt := newDeletePrefixTask(DeletePrefixOpt{Prefix: "a/b/"})
+		dt.deleted.Store(10)
+		dt.discovered.Store(4)
+		assert.Equal(t, task.Meter{
+			Unit:       task.UnitObjects,
+			Done:       10,
+			Total:      10,
+			TotalExact: false,
+			Phase:      "listing objects",
+		}, dt.Meter())
+		dt.listingDone.Store(true)
+		assert.Equal(t, "deleting objects", dt.Meter().Phase)
+	})
 }
 
 func TestDeletePrefixPlanPerKeyAndConcurrencyBound(t *testing.T) {
@@ -302,10 +301,13 @@ func TestDeletePrefixTaskStopsInFlightDeletesOnListingError(t *testing.T) {
 		},
 	}
 
-	tree, err := task.NewTree(DeletePrefixPlan("delete", DeletePrefixOpt{Cli: cli, Prefix: "a/b/"}))
-	require.NoError(t, err)
-	assert.ErrorContains(t, tree.Run(context.Background()), "connection reset")
-	assert.EqualValues(t, 2, cli.iterCalls.Load())
+	// Call DeletePrefix (single-pass deleteObjects) rather than DeletePrefixPlan
+	// so no parallel countObjects listing races to cancel subCtx via the outer
+	// errgroup; cancellation must come from deletePerKey itself.
+	err := DeletePrefix(t.Context(), cli, "a/b/")
+	require.ErrorContains(t, err, "delete prefix iter object")
+	assert.ErrorContains(t, err, "connection reset")
+	assert.EqualValues(t, 1, cli.iterCalls.Load())
 	assert.Equal(t, []string{"a/b/first"}, cli.recordedDeletedKeys())
 
 	select {

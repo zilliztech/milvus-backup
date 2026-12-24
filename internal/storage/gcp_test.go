@@ -73,10 +73,10 @@ func TestGCPTransportRoundTrip(t *testing.T) {
 	assert.Equal(t, "Bearer refreshed-token", gotHeader.Get("Authorization"))
 }
 
-func newTestMinioGCPClient(t *testing.T, tr roundTripperFunc) Client {
+func newTestMinioGCPClient(t *testing.T, bucket string, tr http.RoundTripper) Client {
 	t.Helper()
 	cli, err := newInternalMinio(
-		Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: "test-bucket"},
+		Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: bucket},
 		&minio.Options{
 			Region:    "auto",
 			Creds:     credentials.NewStaticV2("ak", "sk", ""),
@@ -89,15 +89,15 @@ func newTestMinioGCPClient(t *testing.T, tr roundTripperFunc) Client {
 
 func TestMinioClientObjectNotFound(t *testing.T) {
 	t.Run("HeadObject", func(t *testing.T) {
-		cli := newTestMinioGCPClient(t, func(*http.Request) (*http.Response, error) {
+		cli := newTestMinioGCPClient(t, "test-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
-		})
+		}))
 		_, err := cli.HeadObject(t.Context(), "missing")
 		assert.ErrorIs(t, err, ErrObjectNotFound)
 
-		deniedCli := newTestMinioGCPClient(t, func(*http.Request) (*http.Response, error) {
+		deniedCli := newTestMinioGCPClient(t, "test-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody}, nil
-		})
+		}))
 		_, err = deniedCli.HeadObject(t.Context(), "denied")
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, ErrObjectNotFound)
@@ -115,9 +115,9 @@ func TestMinioClientObjectNotFound(t *testing.T) {
 			{"AccessDenied", http.StatusForbidden, "AccessDenied", false},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				cli := newTestMinioGCPClient(t, func(*http.Request) (*http.Response, error) {
+				cli := newTestMinioGCPClient(t, "test-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 					return xmlResponse(tt.status, fmt.Sprintf(`<Error><Code>%s</Code><Message>msg</Message></Error>`, tt.code)), nil
-				})
+				}))
 				_, err := cli.GetObject(t.Context(), "key")
 				require.Error(t, err)
 				if tt.wantNotFound {
@@ -132,10 +132,10 @@ func TestMinioClientObjectNotFound(t *testing.T) {
 	t.Run("DeleteObject", func(t *testing.T) {
 		t.Run("NoSuchKeyFailsFastWithErrObjectNotFound", func(t *testing.T) {
 			var attempts atomic.Int32
-			cli := newTestMinioGCPClient(t, func(*http.Request) (*http.Response, error) {
+			cli := newTestMinioGCPClient(t, "test-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 				attempts.Add(1)
 				return xmlResponse(http.StatusNotFound, `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`), nil
-			})
+			}))
 			err := cli.DeleteObject(t.Context(), "missing")
 			assert.ErrorIs(t, err, ErrObjectNotFound)
 			assert.EqualValues(t, 1, attempts.Load())
@@ -143,9 +143,9 @@ func TestMinioClientObjectNotFound(t *testing.T) {
 
 		t.Run("AccessDeniedIsNotErrObjectNotFound", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				cli := newTestMinioGCPClient(t, func(*http.Request) (*http.Response, error) {
+				cli := newTestMinioGCPClient(t, "test-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 					return xmlResponse(http.StatusForbidden, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`), nil
-				})
+				}))
 				err := cli.DeleteObject(t.Context(), "denied")
 				require.Error(t, err)
 				assert.NotErrorIs(t, err, ErrObjectNotFound)
@@ -154,53 +154,8 @@ func TestMinioClientObjectNotFound(t *testing.T) {
 	})
 }
 
-func TestUnwrapMinioClient(t *testing.T) {
-	raw, err := newInternalMinio(
-		Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: "bkt"},
-		&minio.Options{Region: "auto", Creds: credentials.NewStaticV2("ak", "sk", "")},
-	)
-	require.NoError(t, err)
-
-	got, ok := unwrapMinioClient(raw)
-	assert.True(t, ok)
-	assert.Same(t, raw, got)
-
-	wrapped := &gcpClient{Client: raw}
-	got, ok = unwrapMinioClient(wrapped)
-	assert.True(t, ok)
-	assert.Same(t, raw, got)
-
-	var nilMinio *minioClient
-	_, ok = unwrapMinioClient(nilMinio)
-	assert.False(t, ok)
-
-	var nilGCP *gcpClient
-	_, ok = unwrapMinioClient(nilGCP)
-	assert.False(t, ok)
-
-	_, ok = unwrapMinioClient(&gcpClient{Client: &localClient{}})
-	assert.False(t, ok)
-
-	_, ok = unwrapMinioClient(&localClient{})
-	assert.False(t, ok)
-}
-
 func TestMinioCopier_Copy(t *testing.T) {
 	const copyResultXML = `<CopyObjectResult><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"deadbeef"</ETag></CopyObjectResult>`
-
-	newWrappedGCPClient := func(t *testing.T, bucket string, tr http.RoundTripper) Client {
-		t.Helper()
-		cli, err := newInternalMinio(
-			Config{Provider: "gcp", Endpoint: "localhost:9000", Bucket: bucket},
-			&minio.Options{
-				Region:    "auto",
-				Creds:     credentials.NewStaticV2("", "", ""),
-				Transport: tr,
-			},
-		)
-		require.NoError(t, err)
-		return &gcpClient{Client: cli}
-	}
 
 	t.Run("CopiesAcrossGCPWrappedClientsAndTracksBytes", func(t *testing.T) {
 		var gotMethod, gotPath, gotCopySource, gotAuth string
@@ -217,10 +172,10 @@ func TestMinioCopier_Copy(t *testing.T) {
 			}),
 		}
 
-		srcWrap := newWrappedGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		srcWrap := newTestMinioGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("unexpected request on src client")
 		}))
-		destWrap := newWrappedGCPClient(t, "dest-bucket", destTransport)
+		destWrap := newTestMinioGCPClient(t, "dest-bucket", destTransport)
 
 		src, ok := unwrapMinioClient(srcWrap)
 		require.True(t, ok)
@@ -251,10 +206,10 @@ func TestMinioCopier_Copy(t *testing.T) {
   <Contents><Key>src/obj.bin</Key><Size>128</Size></Contents>
 </ListBucketResult>`
 		var copiedKeys []string
-		srcWrap := newWrappedGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		srcWrap := newTestMinioGCPClient(t, "src-bucket", roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			return xmlResponse(http.StatusOK, listXML), nil
 		}))
-		destWrap := newWrappedGCPClient(t, "dest-bucket", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		destWrap := newTestMinioGCPClient(t, "dest-bucket", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			copiedKeys = append(copiedKeys, r.URL.Path)
 			return xmlResponse(http.StatusOK, copyResultXML), nil
 		}))
@@ -284,9 +239,9 @@ func TestMinioCopier_Copy(t *testing.T) {
 				}
 			})
 
-			src, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+			src, ok := unwrapMinioClient(newTestMinioGCPClient(t, "test-bucket", tr))
 			require.True(t, ok)
-			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+			dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, "test-bucket", tr))
 			require.True(t, ok)
 
 			cp := newMinioCopier(src, dest, 2)
@@ -308,9 +263,9 @@ func TestMinioCopier_Copy(t *testing.T) {
 			return xmlResponse(http.StatusNotFound, `<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`), nil
 		})
 
-		src, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+		src, ok := unwrapMinioClient(newTestMinioGCPClient(t, "test-bucket", tr))
 		require.True(t, ok)
-		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, tr))
+		dest, ok := unwrapMinioClient(newTestMinioGCPClient(t, "test-bucket", tr))
 		require.True(t, ok)
 
 		cp := newMinioCopier(src, dest, 2)

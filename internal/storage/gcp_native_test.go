@@ -15,12 +15,27 @@ import (
 	"google.golang.org/api/option"
 )
 
-// TestIsStandardGCSEndpoint locks the behavior that drives whether
-// newGCPNativeClient sets option.WithEndpoint: standard Google Cloud Storage
-// hosts must be reported as standard (so WithEndpoint is skipped), while
-// custom / emulator hosts must not be (so WithEndpoint is set). See the doc
-// comment on isStandardGCSEndpoint for why a wrong answer here breaks client
-// init with "multiple credential options provided".
+func newStubGCSClient(t *testing.T, tr roundTripperFunc) *gcs.Client {
+	t.Helper()
+	client, err := gcs.NewClient(
+		t.Context(),
+		option.WithEndpoint("http://gcs.example/storage/v1/"),
+		option.WithoutAuthentication(),
+		option.WithHTTPClient(&http.Client{Transport: tr}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func jsonResp(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
 func TestIsStandardGCSEndpoint(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -68,35 +83,17 @@ func TestGCPNativeUploadReturnsCommitFailure(t *testing.T) {
 }
 
 func TestGCPNativeObjectNotFound(t *testing.T) {
-	newStubGCSClient := func(t *testing.T, tr roundTripperFunc) gcpNativeClient {
-		t.Helper()
-		client, err := gcs.NewClient(
-			t.Context(),
-			option.WithEndpoint("http://gcs.example/storage/v1/"),
-			option.WithoutAuthentication(),
-			option.WithHTTPClient(&http.Client{Transport: tr}),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = client.Close() })
-		return gcpNativeClient{client: client, cfg: Config{Bucket: "state"}}
-	}
-
-	jsonResp := func(status int, body string) *http.Response {
-		return &http.Response{
-			StatusCode: status,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-		}
-	}
-
 	t.Run("MissingObject404WrapsErrObjectNotFound", func(t *testing.T) {
 		var deleteAttempts atomic.Int32
-		store := newStubGCSClient(t, func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodDelete {
-				deleteAttempts.Add(1)
-			}
-			return jsonResp(http.StatusNotFound, `{"error":{"code":404,"message":"No such object"}}`), nil
-		})
+		store := gcpNativeClient{
+			client: newStubGCSClient(t, func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodDelete {
+					deleteAttempts.Add(1)
+				}
+				return jsonResp(http.StatusNotFound, `{"error":{"code":404,"message":"No such object"}}`), nil
+			}),
+			cfg: Config{Bucket: "state"},
+		}
 
 		_, err := store.HeadObject(t.Context(), "missing")
 		assert.ErrorIs(t, err, ErrObjectNotFound)
@@ -111,9 +108,12 @@ func TestGCPNativeObjectNotFound(t *testing.T) {
 
 	t.Run("Forbidden403IsNotErrObjectNotFound", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			store := newStubGCSClient(t, func(*http.Request) (*http.Response, error) {
-				return jsonResp(http.StatusForbidden, `{"error":{"code":403,"message":"Forbidden"}}`), nil
-			})
+			store := gcpNativeClient{
+				client: newStubGCSClient(t, func(*http.Request) (*http.Response, error) {
+					return jsonResp(http.StatusForbidden, `{"error":{"code":403,"message":"Forbidden"}}`), nil
+				}),
+				cfg: Config{Bucket: "state"},
+			}
 
 			_, err := store.HeadObject(t.Context(), "denied")
 			require.Error(t, err)
@@ -133,26 +133,10 @@ func TestGCPNativeObjectNotFound(t *testing.T) {
 func TestGCPNativeCopier(t *testing.T) {
 	newStubPair := func(t *testing.T, tr roundTripperFunc) *gcpNativeCopier {
 		t.Helper()
-		client, err := gcs.NewClient(
-			t.Context(),
-			option.WithEndpoint("http://gcs.example/storage/v1/"),
-			option.WithoutAuthentication(),
-			option.WithHTTPClient(&http.Client{Transport: tr}),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = client.Close() })
-
+		client := newStubGCSClient(t, tr)
 		src := &gcpNativeClient{client: client, cfg: Config{Bucket: "src-bkt"}}
 		dest := &gcpNativeClient{client: client, cfg: Config{Bucket: "dest-bkt"}}
 		return newGCPNativeCopier(src, dest, 2)
-	}
-
-	jsonResp := func(status int, body string) *http.Response {
-		return &http.Response{
-			StatusCode: status,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-		}
 	}
 
 	t.Run("MultiStepRewriteTracksIncrementalProgress", func(t *testing.T) {

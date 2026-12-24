@@ -142,10 +142,6 @@ func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
 		return nil, fmt.Errorf("storage: unsupported copy mode %q", opt.Mode)
 	}
 
-	concurrency := opt.Concurrency
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
 	log.Info("create storage copier",
 		zap.String("mode", opt.Mode.String()),
 		zap.String("copier", kind),
@@ -153,9 +149,131 @@ func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
 		zap.String("src_bucket", srcCfg.Bucket),
 		zap.String("dest_provider", destCfg.Provider),
 		zap.String("dest_bucket", destCfg.Bucket),
-		zap.Int("concurrency", concurrency))
+		zap.Int("concurrency", normalizeCopyConcurrency(opt.Concurrency)))
 
 	return cp, nil
+}
+
+func normalizeCopyConcurrency(concurrency int) int {
+	if concurrency <= 0 {
+		return _defaultCopyConcurrency
+	}
+	return concurrency
+}
+
+func parseCopyOptions(opts []CopyOpt) CopyOptions {
+	var o CopyOptions
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+	return o
+}
+
+type copyFunc func(ctx context.Context, attr CopyAttr, copied *atomic.Int64) error
+
+// copyRunner implements Copier.CopyObjects and Copier.CopyPrefix on top of a
+// per-object copy callback, an object-level semaphore, and a source Client for
+// prefix listing. Concrete copiers embed it so concurrency limiting, optional
+// shuffling, directory-placeholder skipping, key remapping, and cancellation
+// live in one place.
+type copyRunner struct {
+	listSrc Client
+	objSem  *semaphore.Weighted
+	shuffle bool
+	label   string
+	copyOne copyFunc
+}
+
+func newCopyRunner(src Client, concurrency int, shuffle bool, label string, copyOne copyFunc) copyRunner {
+	return copyRunner{
+		listSrc: src,
+		objSem:  semaphore.NewWeighted(int64(normalizeCopyConcurrency(concurrency))),
+		shuffle: shuffle,
+		label:   label,
+		copyOne: copyOne,
+	}
+}
+
+func (r *copyRunner) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
+	o := parseCopyOptions(opts)
+
+	items := attrs
+	if r.shuffle {
+		items = slices.Clone(attrs)
+		mutable.Shuffle(items)
+	}
+
+	eg, subCtx := errgroup.WithContext(ctx)
+
+	var acquireErr error
+	for _, attr := range items {
+		if attr.Src.IsDirPlaceholder() {
+			continue
+		}
+		if err := r.objSem.Acquire(subCtx, 1); err != nil {
+			acquireErr = err
+			break
+		}
+		eg.Go(func() error {
+			defer r.objSem.Release(1)
+			return r.copyOne(subCtx, attr, o.Copied)
+		})
+	}
+
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	if acquireErr != nil {
+		return fmt.Errorf("storage: %s copier acquire semaphore: %w", r.label, acquireErr)
+	}
+	return nil
+}
+
+func (r *copyRunner) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
+	o := parseCopyOptions(opts)
+
+	innerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	eg, subCtx := errgroup.WithContext(innerCtx)
+
+	var iterErr, acquireErr error
+	for src, err := range r.listSrc.NewObjectIter(subCtx, srcPrefix, true) {
+		if err != nil {
+			iterErr = fmt.Errorf("storage: %s copier iter object: %w", r.label, err)
+			cancel()
+			break
+		}
+		if src.IsDirPlaceholder() {
+			continue
+		}
+		if err := r.objSem.Acquire(subCtx, 1); err != nil {
+			acquireErr = err
+			cancel()
+			break
+		}
+		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
+		eg.Go(func() error {
+			defer r.objSem.Release(1)
+			return r.copyOne(subCtx, attr, o.Copied)
+		})
+	}
+
+	waitErr := eg.Wait()
+	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+		return waitErr
+	}
+	if iterErr != nil {
+		return iterErr
+	}
+	if waitErr != nil {
+		return waitErr
+	}
+	if acquireErr != nil {
+		return fmt.Errorf("storage: %s copier acquire semaphore: %w", r.label, acquireErr)
+	}
+	return nil
 }
 
 // canAutoDirectCopy reports whether CopyModeAuto should pick a backend-native
@@ -223,117 +341,24 @@ var _ Copier = (*streamCopier)(nil)
 // streamCopier downloads objects from src and uploads them to dest through this
 // process, serving cross-provider, cross-endpoint, and explicit streaming copies.
 type streamCopier struct {
+	copyRunner
 	src    Client
 	dest   Client
-	sem    *semaphore.Weighted
 	logger *zap.Logger
 }
 
 func newStreamCopier(src, dest Client, concurrency int) *streamCopier {
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
-	return &streamCopier{
+	sc := &streamCopier{
 		src:  src,
 		dest: dest,
-		sem:  semaphore.NewWeighted(int64(concurrency)),
 		logger: log.L().With(
 			zap.String("src", src.Config().Bucket),
 			zap.String("dest", dest.Config().Bucket),
 			zap.String("copier", "stream"),
 		),
 	}
-}
-
-func (sc *streamCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	shuffled := slices.Clone(attrs)
-	mutable.Shuffle(shuffled)
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, subCtx := errgroup.WithContext(innerCtx)
-
-	var acquireErr error
-	for _, attr := range shuffled {
-		if attr.Src.IsDirPlaceholder() {
-			continue
-		}
-		if err := sc.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		g.Go(func() error {
-			defer sc.sem.Release(1)
-			return sc.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := g.Wait()
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: stream copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
-}
-
-func (sc *streamCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, subCtx := errgroup.WithContext(innerCtx)
-
-	var iterErr, acquireErr error
-	for src, err := range sc.src.NewObjectIter(subCtx, srcPrefix, true) {
-		if err != nil {
-			iterErr = fmt.Errorf("storage: stream copier iter object: %w", err)
-			cancel()
-			break
-		}
-		if src.IsDirPlaceholder() {
-			continue
-		}
-		if err := sc.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
-		g.Go(func() error {
-			defer sc.sem.Release(1)
-			return sc.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := g.Wait()
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		return waitErr
-	}
-	if iterErr != nil {
-		return iterErr
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: stream copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
+	sc.copyRunner = newCopyRunner(src, concurrency, true, "stream", sc.copyOne)
+	return sc
 }
 
 func (sc *streamCopier) copyOne(ctx context.Context, copyAttr CopyAttr, copied *atomic.Int64) error {

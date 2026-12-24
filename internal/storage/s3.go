@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,7 +31,6 @@ import (
 	"github.com/aws/smithy-go"
 	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
-	"github.com/samber/lo/mutable"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -49,10 +47,8 @@ const (
 )
 
 const (
-	// s3 doc say min part size is 5MB, but we use 10MB to avoid too many parts
-	_minPartSize      int64 = 10 * _MiB
-	_maxMultiCopySize int64 = 5 * _TiB
-	_maxParts         int64 = 10000
+	// legacy splitIntoParts floor (10 MiB to avoid too many parts)
+	_minPartSize int64 = 10 * _MiB
 
 	// S3 multipart limits per AWS S3 documentation.
 	_s3MinPartSize               int64 = 5 * _MiB
@@ -372,7 +368,7 @@ func (c *s3Client) multipartCopyThreshold() int64 {
 	if c.cfg.MultipartCopyThresholdMiB > 0 {
 		return c.cfg.MultipartCopyThresholdMiB * _MiB
 	}
-	return 500 * _MiB
+	return _s3DefaultMultipartThreshold
 }
 
 func (c *s3Client) CopyObject(ctx context.Context, i CopyObjectInput) error {
@@ -806,12 +802,12 @@ func splitIntoParts(totalSize int64) ([]part, error) {
 		return nil, fmt.Errorf("storage: total size %d is not greater than min part size %d", totalSize, _minPartSize)
 	}
 
-	if totalSize > _maxMultiCopySize {
-		return nil, fmt.Errorf("storage: total size %d is greater than max copy size %d", totalSize, _maxMultiCopySize)
+	if totalSize > _s3MaxObjectSize {
+		return nil, fmt.Errorf("storage: total size %d is greater than max copy size %d", totalSize, _s3MaxObjectSize)
 	}
 
 	ceilDiv := func(a, b int64) int64 { return (a + b - 1) / b }
-	partSize := max(_minPartSize, ceilDiv(totalSize, _maxParts))
+	partSize := max(_minPartSize, ceilDiv(totalSize, _s3MaxParts))
 
 	var parts []part
 	var offset int64
@@ -830,15 +826,16 @@ func splitIntoParts(totalSize int64) ([]part, error) {
 var _ Copier = (*s3Copier)(nil)
 
 // s3Copier performs server-side S3-compatible copies (*s3Client -> *s3Client)
-// under a two-level semaphore hierarchy: objSem bounds concurrently open
-// objects (and in-flight multipart upload sessions), while ioSem bounds
+// under a two-level semaphore hierarchy: copyRunner.objSem bounds concurrently
+// open objects (and in-flight multipart upload sessions), while ioSem bounds
 // individual leaf S3 RPCs across both single-part and multipart copies.
 type s3Copier struct {
+	copyRunner
+
 	src  *s3Client
 	dest *s3Client
 
-	objSem *semaphore.Weighted
-	ioSem  *semaphore.Weighted
+	ioSem *semaphore.Weighted
 
 	multipartThreshold int64
 	// Optional override for tests; zero uses _s3DefaultCopyPart.
@@ -848,18 +845,14 @@ type s3Copier struct {
 }
 
 func newS3Copier(src, dest *s3Client, opt CopierOpt) *s3Copier {
-	concurrency := opt.Concurrency
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
+	concurrency := normalizeCopyConcurrency(opt.Concurrency)
 	threshold := opt.MultipartThreshold
 	if threshold <= 0 {
 		threshold = _s3DefaultMultipartThreshold
 	}
-	return &s3Copier{
+	c := &s3Copier{
 		src:                src,
 		dest:               dest,
-		objSem:             semaphore.NewWeighted(int64(concurrency)),
 		ioSem:              semaphore.NewWeighted(int64(concurrency)),
 		multipartThreshold: threshold,
 		logger: log.L().With(
@@ -868,97 +861,8 @@ func newS3Copier(src, dest *s3Client, opt CopierOpt) *s3Copier {
 			zap.String("copier", "s3"),
 		),
 	}
-}
-
-func (c *s3Copier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	shuffled := slices.Clone(attrs)
-	mutable.Shuffle(shuffled)
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var acquireErr error
-	for _, attr := range shuffled {
-		if attr.Src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.objSem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		eg.Go(func() error {
-			defer c.objSem.Release(1)
-			return c.copyObject(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: %s copier acquire object semaphore: %w", c.dest.cfg.Provider, acquireErr)
-	}
-	return nil
-}
-
-func (c *s3Copier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var iterErr, acquireErr error
-	for src, err := range c.src.NewObjectIter(subCtx, srcPrefix, true) {
-		if err != nil {
-			iterErr = fmt.Errorf("storage: %s copier iter object: %w", c.dest.cfg.Provider, err)
-			cancel()
-			break
-		}
-		if src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.objSem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
-		eg.Go(func() error {
-			defer c.objSem.Release(1)
-			return c.copyObject(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		return waitErr
-	}
-	if iterErr != nil {
-		return iterErr
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: %s copier acquire object semaphore: %w", c.dest.cfg.Provider, acquireErr)
-	}
-	return nil
+	c.copyRunner = newCopyRunner(src, concurrency, true, dest.cfg.Provider, c.copyObject)
+	return c
 }
 
 func (c *s3Copier) withIO(ctx context.Context, fn func(context.Context) error) error {
@@ -1052,15 +956,12 @@ func (c *s3Copier) copyMultipart(ctx context.Context, attr CopyAttr, copied *ato
 	}()
 
 	completed := make([]types.CompletedPart, len(parts))
-	partParentCtx, partCancel := context.WithCancel(ctx)
-	defer partCancel()
-	partEG, partCtx := errgroup.WithContext(partParentCtx)
+	partEG, partCtx := errgroup.WithContext(ctx)
 
 	var acquireErr error
 	for idx, p := range parts {
 		if err := c.ioSem.Acquire(partCtx, 1); err != nil {
 			acquireErr = err
-			partCancel()
 			break
 		}
 		partEG.Go(func() error {
@@ -1134,9 +1035,10 @@ type s3Part struct {
 // parts, every non-final part >= 5 MiB, every part <= 5 GiB, total <= 5 TiB).
 // c.partSize sets the target part size (defaulting to 64 MiB); when totalSize
 // is below 2*partSize (for example when a caller lowers MultipartThreshold),
-// partSize shrinks toward totalSize/2 down to the 5 MiB S3 minimum so multipart
-// copy still splits into multiple parts, while scaling up above the target size
-// when needed to stay within 10,000 parts.
+// partSize shrinks toward ceil(totalSize/2) down to the 5 MiB S3 minimum so
+// multipart copy splits into two balanced parts without leaving a 1-byte tail
+// on odd sizes, while scaling up above the target size when needed to stay
+// within 10,000 parts.
 func (c *s3Copier) splitParts(totalSize int64) ([]s3Part, error) {
 	if totalSize <= 0 {
 		return nil, fmt.Errorf("storage: s3 multipart total size %d must be positive", totalSize)
@@ -1153,7 +1055,7 @@ func (c *s3Copier) splitParts(totalSize int64) ([]s3Part, error) {
 	if totalSize <= _s3MinPartSize {
 		return []s3Part{{Number: 1, Offset: 0, Size: totalSize}}, nil
 	}
-	partSize = max(_s3MinPartSize, min(partSize, totalSize/2))
+	partSize = max(_s3MinPartSize, min(partSize, (totalSize+1)/2))
 	minForMaxParts := (totalSize + _s3MaxParts - 1) / _s3MaxParts
 	partSize = max(partSize, minForMaxParts)
 

@@ -10,13 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"go.uber.org/zap"
-	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
@@ -295,115 +292,25 @@ var localCopyBufPool = sync.Pool{
 // context cancellation, preserving directory and file permission modes, and
 // rolling back partial files and byte counts on failure.
 type localCopier struct {
+	copyRunner
 	src    *localClient
 	dest   *localClient
-	sem    *semaphore.Weighted
 	logger *zap.Logger
 }
 
 func newLocalCopier(src, dest *localClient, concurrency int) *localCopier {
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
-	return &localCopier{
+	c := &localCopier{
 		src:  src,
 		dest: dest,
-		sem:  semaphore.NewWeighted(int64(concurrency)),
 		logger: log.L().With(
 			zap.String("src", src.config.Bucket),
 			zap.String("dest", dest.config.Bucket),
 			zap.String("copier", "local"),
 		),
 	}
-}
-
-func (c *localCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, subCtx := errgroup.WithContext(innerCtx)
-
-	// Keep input order to preserve directory and disk locality on local filesystems.
-	var acquireErr error
-	for _, attr := range attrs {
-		if attr.Src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		g.Go(func() error {
-			defer c.sem.Release(1)
-			return c.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := g.Wait()
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: local copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
-}
-
-func (c *localCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, subCtx := errgroup.WithContext(innerCtx)
-
-	var iterErr, acquireErr error
-	for src, err := range c.src.NewObjectIter(subCtx, srcPrefix, true) {
-		if err != nil {
-			iterErr = fmt.Errorf("storage: local copier iter object: %w", err)
-			cancel()
-			break
-		}
-		if src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.sem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
-		g.Go(func() error {
-			defer c.sem.Release(1)
-			return c.copyOne(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := g.Wait()
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		return waitErr
-	}
-	if iterErr != nil {
-		return iterErr
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: local copier acquire semaphore: %w", acquireErr)
-	}
-	return nil
+	// Keep input order (shuffle=false) to preserve directory and disk locality on local filesystems.
+	c.copyRunner = newCopyRunner(src, concurrency, false, "local", c.copyOne)
+	return c
 }
 
 func (c *localCopier) copyOne(ctx context.Context, copyAttr CopyAttr, copied *atomic.Int64) error {
@@ -491,9 +398,6 @@ func (c *localCopier) copyData(ctx context.Context, dest io.Writer, src io.Reade
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
-				if err := ctx.Err(); err != nil {
-					return written, fmt.Errorf("storage: local copier copy file: %w", err)
-				}
 				return written, nil
 			}
 			return written, fmt.Errorf("storage: local copier read src file: %w", readErr)
