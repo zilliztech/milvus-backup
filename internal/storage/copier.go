@@ -109,7 +109,7 @@ const _defaultCopyConcurrency = 128
 // copier, and all other pairs fall back to streamCopier. In CopyModeDirect,
 // incompatible client pairs fail immediately instead of streaming.
 func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
-	if isNilClient(src) || isNilClient(dest) {
+	if src == nil || dest == nil {
 		return nil, errors.New("storage: new copier requires non-nil src and dest clients")
 	}
 
@@ -156,28 +156,6 @@ func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
 		zap.Int("concurrency", concurrency))
 
 	return cp, nil
-}
-
-func isNilClient(cli Client) bool {
-	if cli == nil {
-		return true
-	}
-	switch c := cli.(type) {
-	case *localClient:
-		return c == nil
-	case *gcpNativeClient:
-		return c == nil
-	case *gcpClient:
-		return c == nil || isNilClient(c.Client)
-	case *minioClient:
-		return c == nil
-	case *s3Client:
-		return c == nil
-	case *azureClient:
-		return c == nil
-	default:
-		return false
-	}
 }
 
 // canAutoDirectCopy reports whether CopyModeAuto should pick a backend-native

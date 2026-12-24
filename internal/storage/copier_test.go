@@ -190,13 +190,6 @@ func TestNewCopier(t *testing.T) {
 	customDest := &stubStreamClient{cfg: Config{Bucket: "custom-dest"}}
 
 	t.Run("NilClientsRejected", func(t *testing.T) {
-		var nilS3 *s3Client
-		var nilAzure *azureClient
-		var nilLocal *localClient
-		var nilGCPNative *gcpNativeClient
-		var nilMinio *minioClient
-		var nilGCP *gcpClient
-
 		cases := []struct {
 			name string
 			src  Client
@@ -204,14 +197,6 @@ func TestNewCopier(t *testing.T) {
 		}{
 			{name: "NilSrc", src: nil, dest: localDest},
 			{name: "NilDest", src: localSrc, dest: nil},
-			{name: "TypedNilS3", src: nilS3, dest: s3EastDest},
-			{name: "TypedNilAzure", src: azureAcctA, dest: nilAzure},
-			{name: "TypedNilLocal", src: nilLocal, dest: localDest},
-			{name: "TypedNilGCPNative", src: gcpNativeSrc, dest: nilGCPNative},
-			{name: "TypedNilMinio", src: nilMinio, dest: gcpDest},
-			{name: "TypedNilGCP", src: nilGCP, dest: gcpDest},
-			{name: "GCPWithNilEmbeddedClient", src: &gcpClient{}, dest: gcpDest},
-			{name: "GCPWithTypedNilMinio", src: &gcpClient{Client: nilMinio}, dest: gcpDest},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
