@@ -2,9 +2,11 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"golang.org/x/sync/semaphore"
@@ -33,7 +35,6 @@ type collSnapshotTask struct {
 
 	milvusStorage  storage.Client
 	milvusRootPath string
-	backupStorage  storage.Client
 	backupStore    snapshotbundle.Store
 
 	// exportNamespace isolates everything this task writes under the bundle
@@ -43,8 +44,9 @@ type collSnapshotTask struct {
 	exportDir       string
 	exportRootURI   string
 
-	streaming bool
-	copySem   *semaphore.Weighted
+	copier  storage.Copier
+	headSem *semaphore.Weighted
+	copied  atomic.Int64
 
 	tracker     *jobstate.BackupCollDMLTracker
 	metaBuilder *metaBuilder
@@ -67,13 +69,12 @@ func newCollSnapshotTaskWithNamespace(collRef collref.Name, snapshotName string,
 		dropSnapshotIfExists: dropSnapshotIfExists,
 		milvusStorage:        args.MilvusStorage,
 		milvusRootPath:       args.MilvusRootPath,
-		backupStorage:        args.BackupStorage,
 		backupStore:          snapshotbundle.NewStorageStore(args.BackupStorage),
 		exportNamespace:      namespace,
 		exportDir:            snapshotbundle.NamespaceBundleRoot(target.dir, namespace),
 		exportRootURI:        target.rootURI + "/" + snapshotbundle.ExportNamespaceSubPath + "/" + namespace,
-		streaming:            args.Streaming,
-		copySem:              args.Throttling.CopySem,
+		copier:               args.Copier,
+		headSem:              args.Throttling.HeadSem,
 		tracker:              args.tracker.NewCollDMLTracker(collRef),
 		metaBuilder:          args.MetaBuilder,
 		grpc:                 args.Grpc,
@@ -153,22 +154,20 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("backup: enumerate snapshot files: %w", err)
 	}
+	if st.copier == nil {
+		return errors.New("backup: storage copier is nil")
+	}
+
+	st.copied.Store(0)
+	st.tracker.SetCopiedSource(st.copied.Load)
 	st.tracker.SetExecuting(files.totalBytes)
 
-	cpTask := storage.NewCopyObjectsTask(storage.CopyObjectsOpt{
-		Src:       st.milvusStorage,
-		Dest:      st.backupStorage,
-		Attrs:     files.attrs,
-		Streaming: st.streaming,
-		Sem:       st.copySem,
-	})
-	st.tracker.SetCopiedSource(cpTask.Copied)
 	// The copy itself logs nothing at info level — per-file output lives at
 	// debug in the copier — so both ends of the batch are logged here.
 	st.logger.Info("start to copy snapshot files",
 		zap.Int("file_count", len(files.attrs)),
 		zap.Int64("total_bytes", files.totalBytes))
-	if err := cpTask.Execute(ctx); err != nil {
+	if err := st.copier.CopyObjects(ctx, files.attrs, storage.WithCopied(&st.copied)); err != nil {
 		return fmt.Errorf("backup: copy snapshot files: %w", err)
 	}
 	st.logger.Info("copy snapshot files done")

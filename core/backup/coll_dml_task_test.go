@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
@@ -23,6 +26,18 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
+
+type fakeCopier struct {
+	copyObjectsFn func(ctx context.Context, attrs []storage.CopyAttr, opts ...storage.CopyOpt) error
+}
+
+func (f *fakeCopier) CopyObjects(ctx context.Context, attrs []storage.CopyAttr, opts ...storage.CopyOpt) error {
+	return f.copyObjectsFn(ctx, attrs, opts...)
+}
+
+func (f *fakeCopier) CopyPrefix(context.Context, string, string, ...storage.CopyOpt) error {
+	return errors.New("unexpected CopyPrefix call")
+}
 
 func newTestCollDMLTask() *collDMLTask { return &collDMLTask{logger: zap.NewNop()} }
 
@@ -451,5 +466,201 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		require.NotNil(t, dml)
 		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
 		assert.Contains(t, dml.ErrorMessage, "boom")
+	})
+
+	t.Run("CopiesSegmentsViaCopierAndTracksBytes", func(t *testing.T) {
+		const (
+			milvusRoot = "milvus"
+			backupDir  = "bak"
+			collID     = int64(1)
+			partID     = int64(2)
+			seg1ID     = int64(10)
+			seg2ID     = int64(20)
+		)
+
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
+			Return([]*milvuspb.PersistentSegmentInfo{
+				{CollectionID: collID, PartitionID: partID, SegmentID: seg1ID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
+				{CollectionID: collID, PartitionID: _allPartitionID, SegmentID: seg2ID, NumRows: 10, Level: commonpb.SegmentLevel_L0},
+			}, nil)
+		cli.EXPECT().HasFeature(milvus.GetSegmentInfo).Return(false)
+
+		seg1InsertDir := mpath.MilvusInsertLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(seg1ID))
+		seg1DeltaDir := mpath.MilvusDeltaLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(seg1ID))
+		seg2InsertDir := mpath.MilvusInsertLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(_allPartitionID), mpath.SegmentID(seg2ID))
+		seg2DeltaDir := mpath.MilvusDeltaLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(_allPartitionID), mpath.SegmentID(seg2ID))
+
+		seg1Insert1 := storage.ObjectAttr{Key: mpath.Join(seg1InsertDir, mpath.FieldID(100), mpath.LogID(1)), Length: 11}
+		seg1Insert2 := storage.ObjectAttr{Key: mpath.Join(seg1InsertDir, mpath.FieldID(101), mpath.LogID(2)), Length: 19}
+		seg1Delta := storage.ObjectAttr{Key: mpath.Join(seg1DeltaDir, mpath.LogID(3)), Length: 7}
+		seg2Delta := storage.ObjectAttr{Key: mpath.Join(seg2DeltaDir, mpath.LogID(4)), Length: 13}
+
+		milvusSt := storagetest.NewMockClient(t)
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, seg1InsertDir, true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{seg1Insert1, seg1Insert2})).Once()
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, seg1DeltaDir, true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{seg1Delta})).Once()
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, seg2InsertDir, true).
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, seg2DeltaDir, true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{seg2Delta})).Once()
+
+		destInsert1 := mpath.Join(
+			mpath.BackupInsertLogDir(backupDir, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(seg1ID), mpath.GroupID(seg1ID)),
+			mpath.FieldID(100), mpath.LogID(1))
+		destInsert2 := mpath.Join(
+			mpath.BackupInsertLogDir(backupDir, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(seg1ID), mpath.GroupID(seg1ID)),
+			mpath.FieldID(101), mpath.LogID(2))
+		destDelta1 := mpath.Join(
+			mpath.BackupDeltaLogDir(backupDir, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(seg1ID), mpath.GroupID(seg1ID)),
+			mpath.LogID(3))
+		destDelta2 := mpath.Join(
+			mpath.BackupDeltaLogDir(backupDir, mpath.CollectionID(collID), mpath.PartitionID(_allPartitionID), mpath.SegmentID(seg2ID)),
+			mpath.LogID(4))
+
+		backupSt := storagetest.NewMockClient(t)
+		backupSt.EXPECT().NewObjectIter(mock.Anything, mpath.BackupInsertLogDir(backupDir, mpath.CollectionID(collID)), true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: destInsert1, Length: 11},
+				{Key: destInsert2, Length: 19},
+			})).Once()
+		backupSt.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDeltaLogDir(backupDir, mpath.CollectionID(collID)), true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: destDelta1, Length: 7},
+				{Key: destDelta2, Length: 13},
+			})).Once()
+
+		var mu sync.Mutex
+		var gotAttrs []storage.CopyAttr
+		cp := &fakeCopier{
+			copyObjectsFn: func(_ context.Context, attrs []storage.CopyAttr, opts ...storage.CopyOpt) error {
+				var co storage.CopyOptions
+				for _, fn := range opts {
+					if fn != nil {
+						fn(&co)
+					}
+				}
+				require.NotNil(t, co.Copied)
+
+				mu.Lock()
+				gotAttrs = append(gotAttrs, attrs...)
+				mu.Unlock()
+
+				for _, attr := range attrs {
+					co.Copied.Add(attr.Src.Length)
+				}
+				return nil
+			},
+		}
+
+		args, tracker := newArgs(t, cli, backupSt)
+		args.MilvusStorage = milvusSt
+		args.MilvusRootPath = milvusRoot
+		args.Copier = cp
+		args.Throttling.SegSem = semaphore.NewWeighted(2)
+
+		require.NoError(t, newCollDMLTask(collRef, args).Execute(context.Background()))
+
+		assert.ElementsMatch(t, []storage.CopyAttr{
+			{Src: seg1Insert1, DestKey: destInsert1},
+			{Src: seg1Insert2, DestKey: destInsert2},
+			{Src: seg1Delta, DestKey: destDelta1},
+			{Src: seg2Delta, DestKey: destDelta2},
+		}, gotAttrs)
+
+		dml := tracker.Snapshot().Colls[collRef].DML
+		require.NotNil(t, dml)
+		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, dml.State)
+		assert.Equal(t, int64(50), dml.TotalSize)
+		assert.Equal(t, int64(50), dml.CopiedSize)
+	})
+
+	t.Run("CopyFailureSkipsVerifyAndSettlesFail", func(t *testing.T) {
+		const (
+			milvusRoot = "milvus"
+			collID     = int64(1)
+			partID     = int64(2)
+			segID      = int64(10)
+		)
+
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
+			Return([]*milvuspb.PersistentSegmentInfo{
+				{CollectionID: collID, PartitionID: partID, SegmentID: segID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
+			}, nil)
+		cli.EXPECT().HasFeature(milvus.GetSegmentInfo).Return(false)
+
+		insertDir := mpath.MilvusInsertLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
+		deltaDir := mpath.MilvusDeltaLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
+		milvusSt := storagetest.NewMockClient(t)
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, insertDir, true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: mpath.Join(insertDir, mpath.FieldID(100), mpath.LogID(1)), Length: 11},
+			})).Once()
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, deltaDir, true).
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
+
+		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
+		args.MilvusStorage = milvusSt
+		args.MilvusRootPath = milvusRoot
+		args.Throttling.SegSem = semaphore.NewWeighted(1)
+		args.Copier = &fakeCopier{
+			copyObjectsFn: func(context.Context, []storage.CopyAttr, ...storage.CopyOpt) error {
+				return errors.New("copy boom")
+			},
+		}
+
+		err := newCollDMLTask(collRef, args).Execute(context.Background())
+		assert.ErrorContains(t, err, "copy boom")
+
+		dml := tracker.Snapshot().Colls[collRef].DML
+		require.NotNil(t, dml)
+		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
+		assert.Contains(t, dml.ErrorMessage, "copy boom")
+	})
+
+	t.Run("NilCopierWithSegmentsFails", func(t *testing.T) {
+		const (
+			milvusRoot = "milvus"
+			collID     = int64(1)
+			partID     = int64(2)
+			segID      = int64(10)
+		)
+
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
+			Return([]*milvuspb.PersistentSegmentInfo{
+				{CollectionID: collID, PartitionID: partID, SegmentID: segID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
+			}, nil)
+		cli.EXPECT().HasFeature(milvus.GetSegmentInfo).Return(false)
+
+		insertDir := mpath.MilvusInsertLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
+		deltaDir := mpath.MilvusDeltaLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
+		milvusSt := storagetest.NewMockClient(t)
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, insertDir, true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: mpath.Join(insertDir, mpath.FieldID(100), mpath.LogID(1)), Length: 11},
+			})).Once()
+		milvusSt.EXPECT().NewObjectIter(mock.Anything, deltaDir, true).
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
+
+		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
+		args.MilvusStorage = milvusSt
+		args.MilvusRootPath = milvusRoot
+		args.Throttling.SegSem = semaphore.NewWeighted(1)
+
+		err := newCollDMLTask(collRef, args).Execute(context.Background())
+		assert.ErrorContains(t, err, "storage copier is nil")
+
+		dml := tracker.Snapshot().Colls[collRef].DML
+		require.NotNil(t, dml)
+		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
 	})
 }

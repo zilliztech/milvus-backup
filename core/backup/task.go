@@ -38,6 +38,8 @@ type TaskArgs struct {
 	BackupStorage storage.Client
 	BackupDir     string
 
+	Copier storage.Copier
+
 	Params *cfg.Config
 
 	// Tracker is the job's handle on its own state in the job store. The job
@@ -79,10 +81,10 @@ type Task struct {
 	milvusStorage  storage.Client
 	milvusRootPath string
 
-	streaming bool
-
 	backupStorage storage.Client
 	backupDir     string
+
+	copier storage.Copier
 
 	throttling concurrencyThrottling
 
@@ -127,19 +129,13 @@ func newGCCtrl(taskID string, pauseGC bool, grpc milvus.Grpc, manage milvus.Mana
 func NewTask(args TaskArgs) *Task {
 	logger := log.L().With(zap.String("task_id", args.TaskID))
 
-	streaming := storage.UseStreaming(args.Params.Transfer.Mode.Val,
-		args.MilvusStorage.Config(), args.BackupStorage.Config())
-	logger.Info("resolved transfer mode",
-		zap.String("transfer_mode", args.Params.Transfer.Mode.Val),
-		zap.Bool("streaming", streaming))
-
 	mb := newMetaBuilder(args.TaskID, args.Option.BackupName)
 
 	throttling := concurrencyThrottling{
 		DDLSem:  semaphore.NewWeighted(int64(args.Params.Backup.Concurrency.Collections.Val)),
 		DMLSem:  semaphore.NewWeighted(int64(args.Params.Backup.Concurrency.Collections.Val)),
 		SegSem:  semaphore.NewWeighted(int64(args.Params.Backup.Concurrency.Segments.Val)),
-		CopySem: semaphore.NewWeighted(int64(args.Params.Transfer.Concurrency.Val)),
+		HeadSem: semaphore.NewWeighted(int64(args.Params.Transfer.Concurrency.Val)),
 	}
 
 	return &Task{
@@ -154,10 +150,10 @@ func NewTask(args TaskArgs) *Task {
 		milvusStorage:  args.MilvusStorage,
 		milvusRootPath: args.Params.Milvus.Storage.RootPath.Val,
 
-		streaming: streaming,
-
 		backupStorage: args.BackupStorage,
 		backupDir:     args.BackupDir,
+
+		copier: args.Copier,
 
 		throttling: throttling,
 
@@ -468,9 +464,9 @@ func (t *Task) newCollTaskArgs() collTaskArgs {
 		tracker:        t.tracker,
 		MilvusStorage:  t.milvusStorage,
 		MilvusRootPath: t.milvusRootPath,
-		Streaming:      t.streaming,
 		BackupStorage:  t.backupStorage,
 		BackupDir:      t.backupDir,
+		Copier:         t.copier,
 		Throttling:     t.throttling,
 		MetaBuilder:    t.metaBuilder,
 		Grpc:           t.grpc,

@@ -49,11 +49,13 @@ const (
 )
 
 // concurrencyThrottling:
-// DMLSem / SegSem / CopySem form a three-level semaphore hierarchy (collection data -> segment -> copy).
-// Always acquire strictly top-down: DMLSem -> SegSem -> CopySem.
-// Always release strictly bottom-up: CopySem -> SegSem -> DMLSem.
+// DMLSem and SegSem form a two-level semaphore hierarchy (collection data -> segment),
+// with storage.Copier's internal concurrency sitting strictly beneath SegSem.
+// Always acquire strictly top-down: DMLSem -> SegSem -> Copier.
+// Always release strictly bottom-up: Copier -> SegSem -> DMLSem.
 // Do NOT skip levels; do NOT acquire an upper level while holding a lower; do NOT reorder.
 // Reason: breaking the order can create circular wait (A holds lower waiting for upper; B holds upper waiting for lower) -> deadlock.
+// HeadSem bounds snapshot-format HeadObject size probes beneath DMLSem and never nests with SegSem or Copier.
 // DDLSem stands outside the hierarchy: a DDL task is a handful of RPCs that
 // settles in seconds while a DML task copies the whole collection, so the two
 // kinds never share a budget — and a DDL task holds no lower semaphore.
@@ -61,7 +63,7 @@ type concurrencyThrottling struct {
 	DDLSem  *semaphore.Weighted
 	DMLSem  *semaphore.Weighted
 	SegSem  *semaphore.Weighted
-	CopySem *semaphore.Weighted
+	HeadSem *semaphore.Weighted
 }
 
 type collTaskArgs struct {
@@ -71,9 +73,9 @@ type collTaskArgs struct {
 
 	MilvusStorage  storage.Client
 	MilvusRootPath string
-	Streaming      bool
 	BackupStorage  storage.Client
 	BackupDir      string
+	Copier         storage.Copier
 
 	Throttling concurrencyThrottling
 

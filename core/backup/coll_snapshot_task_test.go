@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -152,6 +153,14 @@ func (f *snapshotTaskFixture) newTask(t *testing.T, grpc milvus.Grpc) (*collSnap
 		}},
 	}))
 
+	milvusCli := newLocalTestClient(t)
+	backupCli := newLocalTestClient(t)
+	copier, err := storage.NewCopier(milvusCli, backupCli, storage.CopierOpt{
+		Mode:        storage.CopyModeAuto,
+		Concurrency: 4,
+	})
+	require.NoError(t, err)
+
 	task := &collSnapshotTask{
 		taskID:         "task-1",
 		collRef:        collRef,
@@ -159,12 +168,11 @@ func (f *snapshotTaskFixture) newTask(t *testing.T, grpc milvus.Grpc) (*collSnap
 		target:         snapshotTarget{dir: f.bundleDir, rootURI: "http://minio:9000/backup/mybackup/bundle"},
 		exportDir:      f.exportDir,
 		exportRootURI:  f.exportRootURI,
-		milvusStorage:  newLocalTestClient(t),
+		milvusStorage:  milvusCli,
 		milvusRootPath: filepath.Join(f.milvusDir, "files"),
-		backupStorage:  newLocalTestClient(t),
-		backupStore:    snapshotbundle.NewStorageStore(newLocalTestClient(t)),
-		streaming:      true,
-		copySem:        semaphore.NewWeighted(4),
+		backupStore:    snapshotbundle.NewStorageStore(backupCli),
+		copier:         copier,
+		headSem:        semaphore.NewWeighted(4),
 		tracker:        tracker.NewCollDMLTracker(collRef),
 		metaBuilder:    builder,
 		grpc:           grpc,
@@ -253,6 +261,7 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		require.NotNil(t, dml)
 		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, dml.State)
 		assert.Equal(t, int64(len(f.binlogData)+len(f.statsData)), dml.TotalSize)
+		assert.Equal(t, int64(len(f.binlogData)+len(f.statsData)), dml.CopiedSize)
 	})
 
 	// A source file that vanished between snapshot creation and the copy fails
@@ -340,5 +349,60 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		dml := tracker.Snapshot().Colls[collRef].DML
 		require.NotNil(t, dml)
 		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, dml.State)
+	})
+
+	t.Run("CopyFailureDropsSnapshotAndFailsTracker", func(t *testing.T) {
+		f := newSnapshotTaskFixture(t)
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
+		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
+		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+
+		task, builder, tracker := f.newTask(t, cli)
+		var gotAttrs []storage.CopyAttr
+		task.copier = &fakeCopier{
+			copyObjectsFn: func(_ context.Context, attrs []storage.CopyAttr, opts ...storage.CopyOpt) error {
+				var co storage.CopyOptions
+				for _, fn := range opts {
+					if fn != nil {
+						fn(&co)
+					}
+				}
+				assert.NotNil(t, co.Copied)
+				gotAttrs = attrs
+				return errors.New("snapshot copy boom")
+			},
+		}
+
+		err := task.Execute(context.Background())
+		assert.ErrorContains(t, err, "snapshot copy boom")
+		assert.Len(t, gotAttrs, 2)
+		assert.Nil(t, builder.data.GetCollectionBackups()[0].GetSnapshotBackup())
+
+		dml := tracker.Snapshot().Colls[collRef].DML
+		require.NotNil(t, dml)
+		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
+		assert.Contains(t, dml.ErrorMessage, "snapshot copy boom")
+	})
+
+	t.Run("NilCopierDropsSnapshotAndFailsTracker", func(t *testing.T) {
+		f := newSnapshotTaskFixture(t)
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
+		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
+		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+
+		task, builder, tracker := f.newTask(t, cli)
+		task.copier = nil
+
+		err := task.Execute(context.Background())
+		assert.ErrorContains(t, err, "storage copier is nil")
+		assert.Nil(t, builder.data.GetCollectionBackups()[0].GetSnapshotBackup())
+
+		dml := tracker.Snapshot().Colls[collRef].DML
+		require.NotNil(t, dml)
+		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
 	})
 }
