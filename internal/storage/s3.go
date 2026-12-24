@@ -1134,9 +1134,10 @@ type s3Part struct {
 // parts, every non-final part >= 5 MiB, every part <= 5 GiB, total <= 5 TiB).
 // c.partSize sets the target part size (defaulting to 64 MiB); when totalSize
 // is below 2*partSize (for example when a caller lowers MultipartThreshold),
-// partSize shrinks toward totalSize/2 down to the 5 MiB S3 minimum so multipart
-// copy still splits into multiple parts, while scaling up above the target size
-// when needed to stay within 10,000 parts.
+// partSize shrinks toward ceil(totalSize/2) down to the 5 MiB S3 minimum so
+// multipart copy splits into two balanced parts without leaving a 1-byte tail
+// on odd sizes, while scaling up above the target size when needed to stay
+// within 10,000 parts.
 func (c *s3Copier) splitParts(totalSize int64) ([]s3Part, error) {
 	if totalSize <= 0 {
 		return nil, fmt.Errorf("storage: s3 multipart total size %d must be positive", totalSize)
@@ -1153,7 +1154,7 @@ func (c *s3Copier) splitParts(totalSize int64) ([]s3Part, error) {
 	if totalSize <= _s3MinPartSize {
 		return []s3Part{{Number: 1, Offset: 0, Size: totalSize}}, nil
 	}
-	partSize = max(_s3MinPartSize, min(partSize, totalSize/2))
+	partSize = max(_s3MinPartSize, min(partSize, (totalSize+1)/2))
 	minForMaxParts := (totalSize + _s3MaxParts - 1) / _s3MaxParts
 	partSize = max(partSize, minForMaxParts)
 

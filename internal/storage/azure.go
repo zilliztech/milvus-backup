@@ -979,9 +979,10 @@ func azureBlockID(index int) string {
 // blocks, every block in [1 B, 4000 MiB], total <= 50,000 * 4000 MiB).
 // c.blockSize sets the target block size (defaulting to 64 MiB); when
 // totalSize is below 2*blockSize (for example when a caller lowers
-// MultipartThreshold), blockSize shrinks toward totalSize/2 down to 1 B so
-// block copy still splits into multiple blocks, while scaling up above the
-// target size when needed to stay within 50,000 blocks.
+// MultipartThreshold), blockSize shrinks toward ceil(totalSize/2) down to 1 B
+// so block copy splits into two balanced blocks without leaving a 1-byte tail
+// on odd sizes, while scaling up above the target size when needed to stay
+// within 50,000 blocks.
 func (c *azureCopier) splitBlocks(totalSize int64) ([]azureBlock, error) {
 	if totalSize <= 0 {
 		return nil, fmt.Errorf("storage: azure block copy total size %d must be positive", totalSize)
@@ -998,7 +999,7 @@ func (c *azureCopier) splitBlocks(totalSize int64) ([]azureBlock, error) {
 	if totalSize == _azureMinBlockSize {
 		return []azureBlock{{Index: 0, Offset: 0, Size: totalSize}}, nil
 	}
-	blockSize = max(_azureMinBlockSize, min(blockSize, totalSize/2))
+	blockSize = max(_azureMinBlockSize, min(blockSize, (totalSize+1)/2))
 	minForMaxBlocks := (totalSize + _azureMaxBlocks - 1) / _azureMaxBlocks
 	blockSize = max(blockSize, minForMaxBlocks)
 

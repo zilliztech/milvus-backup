@@ -673,6 +673,57 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 		assert.Equal(t, []azureBlock{{Index: 0, Offset: 0, Size: 1}}, blocks)
 	})
 
+	t.Run("OddAndBoundarySizesBelowTwoBlocksSplitCleanly", func(t *testing.T) {
+		tests := []struct {
+			name string
+			size int64
+			want []azureBlock
+		}{
+			{
+				name: "ThreeBytes",
+				size: 3,
+				want: []azureBlock{
+					{Index: 0, Offset: 0, Size: 2},
+					{Index: 1, Offset: 2, Size: 1},
+				},
+			},
+			{
+				name: "HundredMiBPlusOne",
+				size: 100*_MiB + 1,
+				want: []azureBlock{
+					{Index: 0, Offset: 0, Size: 50*_MiB + 1},
+					{Index: 1, Offset: 50*_MiB + 1, Size: 50 * _MiB},
+				},
+			},
+			{
+				name: "TwoDefaultMinusOne",
+				size: 2*_azureDefaultCopyBlock - 1,
+				want: []azureBlock{
+					{Index: 0, Offset: 0, Size: _azureDefaultCopyBlock},
+					{Index: 1, Offset: _azureDefaultCopyBlock, Size: _azureDefaultCopyBlock - 1},
+				},
+			},
+			{
+				name: "TwoDefaultPlusOne",
+				size: 2*_azureDefaultCopyBlock + 1,
+				want: []azureBlock{
+					{Index: 0, Offset: 0, Size: _azureDefaultCopyBlock},
+					{Index: 1, Offset: _azureDefaultCopyBlock, Size: _azureDefaultCopyBlock},
+					{Index: 2, Offset: 2 * _azureDefaultCopyBlock, Size: 1},
+				},
+			},
+		}
+
+		var cp azureCopier
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				blocks, err := cp.splitBlocks(tt.size)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, blocks)
+			})
+		}
+	})
+
 	t.Run("SplitsLowThresholdAndLargeObjectsWithinAzureLimits", func(t *testing.T) {
 		tests := []struct {
 			name             string
