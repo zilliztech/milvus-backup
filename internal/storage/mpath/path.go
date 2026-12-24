@@ -64,8 +64,8 @@ const (
 	FullMeta       MetaType = "full_meta.json"
 )
 
-func MetaKey(backupDir string, mateType MetaType) string {
-	return path.Join(backupDir, _metaPrefix, string(mateType))
+func MetaKey(backupDir string, metaType MetaType) string {
+	return path.Join(backupDir, _metaPrefix, string(metaType))
 }
 
 func MetaDir(backupDir string) string {
@@ -112,7 +112,7 @@ func MilvusInsertLogDir(base string, opts ...Option) string {
 	return Join(path.Join(base, _insertLogPrefix), opts...) + _separator
 }
 
-// MilvusDeltaLogDir returns the directory for insert logs.
+// MilvusDeltaLogDir returns the directory for delta logs.
 func MilvusDeltaLogDir(base string, opts ...Option) string {
 	return Join(path.Join(base, _deltaLogPrefix), opts...) + _separator
 }
@@ -122,7 +122,7 @@ func BackupInsertLogDir(base string, opts ...Option) string {
 	return Join(path.Join(base, _binlogPrefix, _insertLogPrefix), opts...) + _separator
 }
 
-// BackupDeltaLogDir returns the directory for insert logs.
+// BackupDeltaLogDir returns the directory for delta logs.
 func BackupDeltaLogDir(base string, opts ...Option) string {
 	return Join(path.Join(base, _binlogPrefix, _deltaLogPrefix), opts...) + _separator
 }

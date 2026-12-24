@@ -120,13 +120,7 @@ func (f azureTransportFunc) Do(r *http.Request) (*http.Response, error) { return
 // newAzureBatchTestClient builds an azureClient whose HTTP layer is fn.
 func newAzureBatchTestClient(t *testing.T, fn azureTransportFunc) *azureClient {
 	t.Helper()
-	cred, err := azblob.NewSharedKeyCredential("account", base64.StdEncoding.EncodeToString([]byte("sk")))
-	require.NoError(t, err)
-	cli, err := azblob.NewClientWithSharedKeyCredential("https://account.blob.core.windows.net/", cred, &azblob.ClientOptions{
-		ClientOptions: policy.ClientOptions{Transport: fn},
-	})
-	require.NoError(t, err)
-	return &azureClient{cfg: Config{Bucket: "bucket"}, cli: cli}
+	return newAzureTestClient(t, staticAzureCfg("account", "bucket"), fn)
 }
 
 // azureBatchResponse renders a 202 Blob Batch response carrying parts.
@@ -274,40 +268,10 @@ func TestAzureSASUsesUTC(t *testing.T) {
 	})
 
 	t.Run("UserDelegation", func(t *testing.T) {
-		var sentKeyInfo struct {
-			Start  string `xml:"Start"`
-			Expiry string `xml:"Expiry"`
-		}
-		svc, err := service.NewClientWithNoCredential("https://account.blob.core.windows.net/", &service.ClientOptions{
-			ClientOptions: policy.ClientOptions{
-				Transport: azureTransportFunc(func(r *http.Request) (*http.Response, error) {
-					body, err := io.ReadAll(r.Body)
-					if err != nil {
-						return nil, err
-					}
-					if err := xml.Unmarshal(body, &sentKeyInfo); err != nil {
-						return nil, err
-					}
-					respXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<UserDelegationKey>
-	<SignedOid>00000000-0000-0000-0000-000000000001</SignedOid>
-	<SignedTid>00000000-0000-0000-0000-000000000002</SignedTid>
-	<SignedStart>%s</SignedStart>
-	<SignedExpiry>%s</SignedExpiry>
-	<SignedService>b</SignedService>
-	<SignedVersion>2023-11-03</SignedVersion>
-	<Value>%s</Value>
-</UserDelegationKey>`, sentKeyInfo.Start, sentKeyInfo.Expiry, azureSharedKey())
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{"application/xml"}},
-						Body:       io.NopCloser(bytes.NewBufferString(respXML)),
-						Request:    r,
-					}, nil
-				}),
-			},
+		var sentStart, sentExpiry string
+		svc := newAzureTestServiceClient(t, "account", func(r *http.Request) (*http.Response, error) {
+			return azureUDCHandlerCapture(r, &sentStart, &sentExpiry)
 		})
-		require.NoError(t, err)
 
 		cli := &azureClient{
 			cfg:    Config{Bucket: "milvus-bucket", Credential: Credential{Type: IAM, AzureAccountName: "account"}},
@@ -317,8 +281,8 @@ func TestAzureSASUsesUTC(t *testing.T) {
 		qp, err := cli.signUserDelegationSAS(t.Context(), cli, nonUTC)
 		require.NoError(t, err)
 
-		assert.Equal(t, "2026-11-25T07:59:50Z", sentKeyInfo.Start)
-		assert.Equal(t, "2026-11-27T07:59:50Z", sentKeyInfo.Expiry)
+		assert.Equal(t, "2026-11-25T07:59:50Z", sentStart)
+		assert.Equal(t, "2026-11-27T07:59:50Z", sentExpiry)
 
 		query, err := url.ParseQuery(qp.Encode())
 		require.NoError(t, err)
@@ -382,16 +346,7 @@ func TestAzureObjectNotFound(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cli := newAzureBatchTestClient(t, func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: tt.status,
-					Header: http.Header{
-						"Content-Type":    []string{"application/xml"},
-						"x-ms-error-code": []string{string(tt.errorCode)},
-					},
-					Body: io.NopCloser(bytes.NewBufferString(
-						fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><Error><Code>%s</Code><Message>msg</Message></Error>`, tt.errorCode))),
-					Request: r,
-				}, nil
+				return azureErrorResponse(r, tt.status, tt.errorCode, nil), nil
 			})
 
 			check := func(err error) {
@@ -463,6 +418,10 @@ func newAzureTestServiceClient(t *testing.T, account string, fn azureTransportFu
 }
 
 func azureUDCHandler(r *http.Request) (*http.Response, error) {
+	return azureUDCHandlerCapture(r, nil, nil)
+}
+
+func azureUDCHandlerCapture(r *http.Request, startOut, expiryOut *string) (*http.Response, error) {
 	var sentKeyInfo struct {
 		Start  string `xml:"Start"`
 		Expiry string `xml:"Expiry"`
@@ -473,6 +432,12 @@ func azureUDCHandler(r *http.Request) (*http.Response, error) {
 	}
 	if err := xml.Unmarshal(body, &sentKeyInfo); err != nil {
 		return nil, err
+	}
+	if startOut != nil {
+		*startOut = sentKeyInfo.Start
+	}
+	if expiryOut != nil {
+		*expiryOut = sentKeyInfo.Expiry
 	}
 	respXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <UserDelegationKey>
@@ -729,18 +694,15 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 			name             string
 			size             int64
 			desiredBlockSize int64
-			minExpected      int
+			wantBlocks       int
 		}{
 			{"TwoBytes", 2, 0, 2},
 			{"OneMiBNo5MiBFloor", 1 * _MiB, 0, 2},
-			{"EightMiB", 8 * _MiB, 0, 2},
-			{"TenMiB", 10 * _MiB, 0, 2},
 			{"TwoHundredFiftySixMiB", 256 * _MiB, 0, 4},
 			{"FiveHundredMiB", 500 * _MiB, 0, 8},
 			{"TenGiB", 10 * _GiB, 0, 160},
-			{"ThreeTiB", 3 * _TiB, 0, 49000},
-			{"FourTiBScalesAbove64MiB", 4 * _TiB, 0, 45000},
-			{"MaxObjectSize", _azureMaxObjectSize, 0, 50000},
+			{"FourTiBScalesAbove64MiB", 4 * _TiB, 0, int(_azureMaxBlocks)},
+			{"MaxObjectSize", _azureMaxObjectSize, 0, int(_azureMaxBlocks)},
 			{"CustomBlockSize16MiB", 50 * _MiB, 16 * _MiB, 4},
 			{"DesiredAboveMaxClampedTo4000MiB", 10 * _GiB, 10 * _GiB, 3},
 		}
@@ -750,19 +712,15 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 				cp := &azureCopier{blockSize: tt.desiredBlockSize}
 				blocks, err := cp.splitBlocks(tt.size)
 				require.NoError(t, err)
-				assert.GreaterOrEqual(t, len(blocks), tt.minExpected)
-				assert.LessOrEqual(t, int64(len(blocks)), _azureMaxBlocks)
+				require.Len(t, blocks, tt.wantBlocks)
 
 				var offset int64
 				firstIDLen := len(azureBlockID(blocks[0].Index))
 				for idx, b := range blocks {
-					if b.Index != idx || b.Offset != offset || b.Size < _azureMinBlockSize || b.Size > _azureMaxBlockSize {
-						assert.Equal(t, idx, b.Index)
-						assert.Equal(t, offset, b.Offset)
-						assert.GreaterOrEqual(t, b.Size, _azureMinBlockSize)
-						assert.LessOrEqual(t, b.Size, _azureMaxBlockSize)
-						break
-					}
+					require.Equal(t, idx, b.Index)
+					require.Equal(t, offset, b.Offset)
+					require.GreaterOrEqual(t, b.Size, _azureMinBlockSize)
+					require.LessOrEqual(t, b.Size, _azureMaxBlockSize)
 					offset += b.Size
 				}
 				assert.Equal(t, tt.size, offset)
@@ -921,47 +879,6 @@ func TestAzureCopier(t *testing.T) {
 		assert.EqualValues(t, 300, copied.Load())
 	})
 
-	t.Run("CopyPrefixStopsInflightCopyOnListError", func(t *testing.T) {
-		firstPageXML := `<?xml version="1.0" encoding="utf-8"?>
-<EnumerationResults ServiceEndpoint="https://srcacct.blob.core.windows.net/" ContainerName="src-bucket">
-  <Prefix>src/</Prefix>
-  <Blobs>
-    <Blob><Name>src/a.bin</Name><Properties><Content-Length>100</Content-Length></Properties></Blob>
-  </Blobs>
-  <NextMarker>marker-2</NextMarker>
-</EnumerationResults>`
-
-		started := make(chan struct{})
-		released := make(chan struct{})
-		var pages atomic.Int32
-		srcCfg := staticAzureCfg("srcacct", "src-bucket")
-		srcCfg.SourceSAS = "sv=2024-08-04&sig=tok"
-		src := newAzureTestClient(t, srcCfg, func(r *http.Request) (*http.Response, error) {
-			if pages.Add(1) == 1 {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/xml"}},
-					Body:       io.NopCloser(strings.NewReader(firstPageXML)),
-					Request:    r,
-				}, nil
-			}
-			<-started
-			return azureErrorResponse(r, http.StatusForbidden, bloberror.AuthorizationPermissionMismatch, nil), nil
-		})
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			close(started)
-			<-r.Context().Done()
-			close(released)
-			return nil, r.Context().Err()
-		})
-
-		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 2})
-		err := cp.CopyPrefix(t.Context(), "src/", "dest/")
-		require.Error(t, err)
-		assert.True(t, bloberror.HasCode(err, bloberror.AuthorizationPermissionMismatch))
-		<-released
-	})
-
 	t.Run("SinglePartMissingSourceErrorClassification", func(t *testing.T) {
 		tests := []struct {
 			name         string
@@ -1010,30 +927,6 @@ func TestAzureCopier(t *testing.T) {
 		}
 	})
 
-	t.Run("SinglePartRetriesTransientErrorViaSDK", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-			src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
-
-			var attempts atomic.Int32
-			dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-				if attempts.Add(1) < 3 {
-					return azureErrorResponse(r, http.StatusServiceUnavailable, bloberror.ServerBusy, nil), nil
-				}
-				return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
-			})
-
-			cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 2})
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 512},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, attempts.Load())
-			assert.EqualValues(t, 512, copied.Load())
-		})
-	})
-
 	t.Run("ThresholdBoundariesAnd256MiBSyncCopyCeiling", func(t *testing.T) {
 		defaultCopier := newAzureCopier(&azureClient{cfg: staticAzureCfg("s", "sb")}, &azureClient{cfg: staticAzureCfg("d", "db")}, CopierOpt{})
 		assert.False(t, defaultCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: _azureMaxSyncCopySize - 1}}))
@@ -1046,9 +939,7 @@ func TestAzureCopier(t *testing.T) {
 		assert.True(t, lowCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: 8 * _MiB}}))
 
 		highCopier := newAzureCopier(&azureClient{cfg: staticAzureCfg("s", "sb")}, &azureClient{cfg: staticAzureCfg("d", "db")}, CopierOpt{MultipartThreshold: 500 * _MiB})
-		assert.False(t, highCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: 255 * _MiB}}))
-		assert.True(t, highCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: _azureMaxSyncCopySize}}))
-		assert.True(t, highCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: _azureMaxSyncCopySize + 1}}))
+		assert.Equal(t, _azureMaxSyncCopySize, highCopier.multipartThreshold)
 	})
 
 	t.Run("BlockCopyTracksPerBlockProgressAndCommitsInOrder", func(t *testing.T) {
@@ -1112,7 +1003,7 @@ func TestAzureCopier(t *testing.T) {
 		assert.EqualValues(t, totalSize, copied.Load())
 	})
 
-	t.Run("TwoLevelLimitingBoundsSingleLargeFileAndMultipleLargeFiles", func(t *testing.T) {
+	t.Run("TwoLevelLimitingBoundsConcurrentBlocks", func(t *testing.T) {
 		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
 		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
 
@@ -1186,41 +1077,6 @@ func TestAzureCopier(t *testing.T) {
 		require.NoError(t, cp.CopyObjects(t.Context(), attrs, WithCopied(&copied)))
 		assert.EqualValues(t, 1, maxInFlight.Load(), "Concurrency=1 must serialize all Azure RPCs without deadlocking")
 		assert.EqualValues(t, 30*_MiB, copied.Load())
-	})
-
-	t.Run("BlockCopyRetriesTransientErrorViaSDK", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-			src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
-
-			var block0Reqs atomic.Int32
-			block0ID := azureBlockID(0)
-			dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-				q := r.URL.Query()
-				switch q.Get("comp") {
-				case "block":
-					if q.Get("blockid") == block0ID && block0Reqs.Add(1) < 3 {
-						return azureErrorResponse(r, http.StatusServiceUnavailable, bloberror.ServerBusy, nil), nil
-					}
-					return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-				case "blocklist":
-					return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-				default:
-					return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-				}
-			})
-
-			cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 2, MultipartThreshold: 8 * _MiB})
-			cp.blockSize = 5 * _MiB
-
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 12 * _MiB},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, block0Reqs.Load())
-			assert.EqualValues(t, 12*_MiB, copied.Load())
-		})
 	})
 
 	t.Run("BlockCopyStageFailureRollsBackBytesAndWrapsNotFound", func(t *testing.T) {

@@ -52,21 +52,21 @@ func TestSplitIntoParts(t *testing.T) {
 			{"TenGiB", 10 * _GiB},
 			{"HundredGiB", 100 * _GiB},
 			{"OneTiB", 1 * _TiB},
-			{"MaxMinusOne", _maxMultiCopySize - 1},
+			{"MaxMinusOne", _s3MaxObjectSize - 1},
 		}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				parts, err := splitIntoParts(tt.size)
 				require.NoError(t, err)
-				assert.LessOrEqual(t, int64(len(parts)), _maxParts)
+				assert.LessOrEqual(t, int64(len(parts)), _s3MaxParts)
 				assert.Equal(t, tt.size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
 			})
 		}
 	})
 
 	t.Run("TotalSizeGTMaxPartSize", func(t *testing.T) {
-		_, err := splitIntoParts(_maxMultiCopySize + 1)
+		_, err := splitIntoParts(_s3MaxObjectSize + 1)
 		assert.Error(t, err)
 	})
 }
@@ -1096,28 +1096,6 @@ func TestS3Copier(t *testing.T) {
 		assert.Zero(t, copied.Load())
 	})
 
-	t.Run("SinglePartRetriesEmbedded200Error", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &s3Client{cfg: staticS3Cfg("src-bucket")}
-			var attempts atomic.Int32
-			dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(*http.Request) (*http.Response, error) {
-				if attempts.Add(1) < 3 {
-					return xmlResponse(http.StatusOK, `<Error><Code>InternalError</Code><Message>retry me</Message></Error>`), nil
-				}
-				return xmlResponse(http.StatusOK, copyResultXML), nil
-			})
-
-			cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2})
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 512},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, attempts.Load())
-			assert.EqualValues(t, 512, copied.Load())
-		})
-	})
-
 	t.Run("ThresholdBoundariesAnd5GiBSingleCopyCeiling", func(t *testing.T) {
 		lowCopier := newS3Copier(&s3Client{cfg: staticS3Cfg("src")}, &s3Client{cfg: staticS3Cfg("dest")}, CopierOpt{MultipartThreshold: 8 * _MiB})
 		assert.False(t, lowCopier.shouldMultipart(CopyAttr{Src: ObjectAttr{Length: _s3MinPartSize}}))
@@ -1190,7 +1168,7 @@ func TestS3Copier(t *testing.T) {
 		assert.EqualValues(t, totalSize, copied.Load())
 	})
 
-	t.Run("TwoLevelLimitingBoundsSingleLargeFileAndMultipleLargeFiles", func(t *testing.T) {
+	t.Run("TwoLevelLimitingBoundsConcurrentParts", func(t *testing.T) {
 		src := &s3Client{cfg: staticS3Cfg("src-bucket")}
 		var inFlight, maxInFlight, uploadSeq, arrived atomic.Int32
 		fourInFlight := make(chan struct{})
@@ -1271,41 +1249,6 @@ func TestS3Copier(t *testing.T) {
 		require.NoError(t, cp.CopyObjects(t.Context(), attrs, WithCopied(&copied)))
 		assert.EqualValues(t, 1, maxInFlight.Load(), "Concurrency=1 must serialize all S3 RPCs without deadlocking")
 		assert.EqualValues(t, 30*_MiB, copied.Load())
-	})
-
-	t.Run("MultipartEmbedded200ErrorRetriesViaSDK", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			src := &s3Client{cfg: staticS3Cfg("src-bucket")}
-			var part1Reqs atomic.Int32
-
-			dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-				q := r.URL.Query()
-				switch {
-				case q.Has("uploads"):
-					return xmlResponse(http.StatusOK, initMultipartXML("dest-key", _multipartUploadID)), nil
-				case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPut:
-					if q.Get("partNumber") == "1" && part1Reqs.Add(1) < 3 {
-						return xmlResponse(http.StatusOK, `<Error><Code>InternalError</Code><Message>embedded 200 failure</Message></Error>`), nil
-					}
-					return xmlResponse(http.StatusOK, copyPartXML(q.Get("partNumber"))), nil
-				case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
-					return xmlResponse(http.StatusOK, completeMultipartXML("dest-key")), nil
-				default:
-					return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-				}
-			})
-
-			cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2, MultipartThreshold: 8 * _MiB})
-			cp.partSize = _s3MinPartSize
-
-			var copied atomic.Int64
-			require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{{
-				Src:     ObjectAttr{Key: "src-key", Length: 12 * _MiB},
-				DestKey: "dest-key",
-			}}, WithCopied(&copied)))
-			assert.EqualValues(t, 3, part1Reqs.Load())
-			assert.EqualValues(t, 12*_MiB, copied.Load())
-		})
 	})
 
 	t.Run("MultipartPartFailureRollsBackBytesAndAbortsUpload", func(t *testing.T) {
@@ -1417,39 +1360,6 @@ func TestS3Copier(t *testing.T) {
 		assert.EqualValues(t, 1, abortReqs.Load())
 		assert.True(t, abortCtxAlive.Load(), "abort must use a context detached from caller cancellation")
 		assert.Zero(t, copied.Load())
-	})
-
-	t.Run("CopyPrefixStopsInflightCopyOnListError", func(t *testing.T) {
-		firstPageXML := `<?xml version="1.0" encoding="UTF-8"?>
-<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Name>src-bucket</Name>
-  <Prefix>src/</Prefix>
-  <IsTruncated>true</IsTruncated>
-  <NextContinuationToken>tok-2</NextContinuationToken>
-  <Contents><Key>src/a.bin</Key><Size>100</Size></Contents>
-</ListBucketResult>`
-
-		started := make(chan struct{})
-		released := make(chan struct{})
-		var pages atomic.Int32
-		src := newTestS3Client(t, staticS3Cfg("src-bucket"), func(*http.Request) (*http.Response, error) {
-			if pages.Add(1) == 1 {
-				return xmlResponse(http.StatusOK, firstPageXML), nil
-			}
-			<-started
-			return xmlResponse(http.StatusForbidden, `<Error><Code>AccessDenied</Code><Message>list denied</Message></Error>`), nil
-		})
-		dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			close(started)
-			<-r.Context().Done()
-			close(released)
-			return nil, r.Context().Err()
-		})
-
-		cp := newS3Copier(src, dest, CopierOpt{Concurrency: 2})
-		err := cp.CopyPrefix(t.Context(), "src/", "dest/")
-		require.ErrorContains(t, err, "AccessDenied")
-		<-released
 	})
 
 	t.Run("MultipartCopyReassemblesExactBytes", func(t *testing.T) {

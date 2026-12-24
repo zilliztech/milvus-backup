@@ -25,7 +25,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/samber/lo"
-	"github.com/samber/lo/mutable"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -144,47 +143,24 @@ func (a *azureClient) sourceSAS(ctx context.Context) (string, error) {
 }
 
 func (a *azureClient) mintContainerReadSAS(ctx context.Context, now time.Time) (string, time.Time, error) {
-	// Anchor in UTC: azblob/sas formats timestamps with a literal "Z" layout
-	// without converting local times, which would shift st/se/skt into the
-	// future on positive-offset hosts.
-	start := now.UTC().Add(-10 * time.Second)
-	expiry := start.Add(_sourceSASTTL)
-	values := sas.BlobSignatureValues{
-		Protocol:      sas.ProtocolHTTPS,
-		StartTime:     start,
-		ExpiryTime:    expiry,
-		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
-		ContainerName: a.cfg.Bucket,
-	}
+	values, expiry := containerReadSASValues(a.cfg.Bucket, now)
 
 	switch a.cfg.Credential.Type {
 	case Static:
-		cred, err := azblob.NewSharedKeyCredential(a.cfg.Credential.AK, a.cfg.Credential.SK)
+		token, err := signContainerReadSASWithSharedKey(a.cfg.Credential, values)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("storage: azure create shared key credential: %w", err)
+			return "", time.Time{}, err
 		}
-		qp, err := values.SignWithSharedKey(cred)
-		if err != nil {
-			return "", time.Time{}, fmt.Errorf("storage: azure sign sas with shared key: %w", err)
-		}
-		return qp.Encode(), expiry, nil
+		return token, expiry, nil
 	case IAM:
 		if a.sasCli == nil {
 			return "", time.Time{}, errors.New("storage: azure service client is not initialized for user delegation sas")
 		}
-		info := service.KeyInfo{
-			Start:  new(start.Format(sas.TimeFormat)),
-			Expiry: new(expiry.Format(sas.TimeFormat)),
-		}
-		udc, err := a.sasCli.GetUserDelegationCredential(ctx, info, nil)
+		token, err := signContainerReadSASWithUDC(ctx, a.sasCli, values)
 		if err != nil {
-			return "", time.Time{}, fmt.Errorf("storage: azure get user delegation credential: %w", err)
+			return "", time.Time{}, err
 		}
-		qp, err := values.SignWithUserDelegation(udc)
-		if err != nil {
-			return "", time.Time{}, fmt.Errorf("storage: azure sign with user delegation: %w", err)
-		}
-		return qp.Encode(), expiry, nil
+		return token, expiry, nil
 	default:
 		return "", time.Time{}, fmt.Errorf("storage: azure unsupported credential type for sas: %s", a.cfg.Credential.Type)
 	}
@@ -614,15 +590,16 @@ func (a *azureClient) CreateBucket(ctx context.Context) error {
 var _ Copier = (*azureCopier)(nil)
 
 // azureCopier performs server-side Azure Blob copies (*azureClient -> *azureClient)
-// under a two-level semaphore hierarchy: objSem bounds concurrently open
-// objects (and active block-staging sessions), while ioSem bounds individual
-// leaf Azure RPCs (CopyFromURL, StageBlockFromURL, CommitBlockList).
+// under a two-level semaphore hierarchy: copyRunner.objSem bounds concurrently
+// open objects (and active block-staging sessions), while ioSem bounds
+// individual leaf Azure RPCs (CopyFromURL, StageBlockFromURL, CommitBlockList).
 type azureCopier struct {
+	copyRunner
+
 	src  *azureClient
 	dest *azureClient
 
-	objSem *semaphore.Weighted
-	ioSem  *semaphore.Weighted
+	ioSem *semaphore.Weighted
 
 	multipartThreshold int64
 	// Optional override for tests; zero uses _azureDefaultCopyBlock.
@@ -632,18 +609,14 @@ type azureCopier struct {
 }
 
 func newAzureCopier(src, dest *azureClient, opt CopierOpt) *azureCopier {
-	concurrency := opt.Concurrency
-	if concurrency <= 0 {
-		concurrency = _defaultCopyConcurrency
-	}
+	concurrency := normalizeCopyConcurrency(opt.Concurrency)
 	threshold := opt.MultipartThreshold
 	if threshold <= 0 || threshold > _azureMaxSyncCopySize {
 		threshold = _azureMaxSyncCopySize
 	}
-	return &azureCopier{
+	c := &azureCopier{
 		src:                src,
 		dest:               dest,
-		objSem:             semaphore.NewWeighted(int64(concurrency)),
 		ioSem:              semaphore.NewWeighted(int64(concurrency)),
 		multipartThreshold: threshold,
 		logger: log.L().With(
@@ -652,97 +625,8 @@ func newAzureCopier(src, dest *azureClient, opt CopierOpt) *azureCopier {
 			zap.String("copier", "azure"),
 		),
 	}
-}
-
-func (c *azureCopier) CopyObjects(ctx context.Context, attrs []CopyAttr, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	shuffled := slices.Clone(attrs)
-	mutable.Shuffle(shuffled)
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var acquireErr error
-	for _, attr := range shuffled {
-		if attr.Src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.objSem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		eg.Go(func() error {
-			defer c.objSem.Release(1)
-			return c.copyObject(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: azure copier acquire object semaphore: %w", acquireErr)
-	}
-	return nil
-}
-
-func (c *azureCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...CopyOpt) error {
-	var o CopyOptions
-	for _, fn := range opts {
-		if fn != nil {
-			fn(&o)
-		}
-	}
-
-	innerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	eg, subCtx := errgroup.WithContext(innerCtx)
-
-	var iterErr, acquireErr error
-	for src, err := range c.src.NewObjectIter(subCtx, srcPrefix, true) {
-		if err != nil {
-			iterErr = fmt.Errorf("storage: azure copier iter object: %w", err)
-			cancel()
-			break
-		}
-		if src.IsDirPlaceholder() {
-			continue
-		}
-		if err := c.objSem.Acquire(subCtx, 1); err != nil {
-			acquireErr = err
-			cancel()
-			break
-		}
-		attr := CopyAttr{Src: src, DestKey: strings.Replace(src.Key, srcPrefix, destPrefix, 1)}
-		eg.Go(func() error {
-			defer c.objSem.Release(1)
-			return c.copyObject(subCtx, attr, o.Copied)
-		})
-	}
-
-	waitErr := eg.Wait()
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		return waitErr
-	}
-	if iterErr != nil {
-		return iterErr
-	}
-	if waitErr != nil {
-		return waitErr
-	}
-	if acquireErr != nil {
-		return fmt.Errorf("storage: azure copier acquire object semaphore: %w", acquireErr)
-	}
-	return nil
+	c.copyRunner = newCopyRunner(src, concurrency, true, "azure", c.copyObject)
+	return c
 }
 
 func (c *azureCopier) withIO(ctx context.Context, fn func(context.Context) error) error {
@@ -757,7 +641,7 @@ func (c *azureCopier) shouldMultipart(attr CopyAttr) bool {
 	if attr.Src.Length <= _azureMinBlockSize {
 		return false
 	}
-	return attr.Src.Length >= c.multipartThreshold || attr.Src.Length > _azureMaxSyncCopySize
+	return attr.Src.Length >= c.multipartThreshold
 }
 
 func (c *azureCopier) sourceBlobURL(ctx context.Context, key string) (string, error) {
@@ -872,16 +756,12 @@ func (c *azureCopier) copyBlocks(ctx context.Context, attr CopyAttr, copied *ato
 
 	blobCli := c.dest.cli.ServiceClient().NewContainerClient(c.dest.cfg.Bucket).NewBlockBlobClient(attr.DestKey)
 	blockIDs := make([]string, len(blocks))
-
-	blockParentCtx, blockCancel := context.WithCancel(ctx)
-	defer blockCancel()
-	blockEG, blockCtx := errgroup.WithContext(blockParentCtx)
+	blockEG, blockCtx := errgroup.WithContext(ctx)
 
 	var acquireErr error
 	for idx, b := range blocks {
 		if err := c.ioSem.Acquire(blockCtx, 1); err != nil {
 			acquireErr = err
-			blockCancel()
 			break
 		}
 		blockID := azureBlockID(b.Index)

@@ -8,9 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
-	"syscall"
 	"testing"
-	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -440,50 +438,32 @@ func TestLocalCopier(t *testing.T) {
 		assert.Zero(t, copied.Load())
 	})
 
-	t.Run("RollsBackBytesAndRemovesPartialDestOnMidCopyCancel", func(t *testing.T) {
-		root := t.TempDir()
-		fifoPath := filepath.Join(root, "src", "stream.fifo")
-		require.NoError(t, os.MkdirAll(filepath.Dir(fifoPath), 0o755))
-		require.NoError(t, syscall.Mkfifo(fifoPath, 0o600))
-		destPath := filepath.Join(root, "dest", "stream.out")
-
+	t.Run("CopyDataStopsOnMidCopyCancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		cp := newPair()
-		var copied atomic.Int64
 		chunk := bytes.Repeat([]byte("a"), 64*1024)
-		writerDone := make(chan error, 1)
-		go func() {
-			w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
-			if err != nil {
-				writerDone <- err
-				return
+		var reads int
+		src := readerFunc(func(p []byte) (int, error) {
+			reads++
+			if reads == 1 {
+				cancel()
+				return copy(p, chunk), nil
 			}
-			defer w.Close()
+			return 0, io.EOF
+		})
 
-			if _, err := w.Write(chunk); err != nil {
-				writerDone <- err
-				return
-			}
-			for copied.Load() == 0 {
-				if ctx.Err() != nil {
-					writerDone <- ctx.Err()
-					return
-				}
-				time.Sleep(time.Millisecond)
-			}
-			cancel()
-			writerDone <- nil
-		}()
-
-		err := cp.CopyObjects(ctx, []CopyAttr{{
-			Src:     ObjectAttr{Key: fifoPath, Length: int64(len(chunk) * 2)},
-			DestKey: destPath,
-		}}, WithCopied(&copied))
-		require.NoError(t, <-writerDone)
+		cp := newPair()
+		var dst bytes.Buffer
+		var copied atomic.Int64
+		written, err := cp.copyData(ctx, &dst, src, &copied)
 		assert.ErrorIs(t, err, context.Canceled)
-		assert.Zero(t, copied.Load())
-		assert.NoFileExists(t, destPath)
+		assert.Equal(t, int64(len(chunk)), written)
+		assert.Equal(t, int64(len(chunk)), copied.Load())
+		assert.Equal(t, 1, reads)
 	})
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

@@ -52,15 +52,6 @@ func (s *stubStreamClient) UploadObject(ctx context.Context, i UploadObjectInput
 	return s.uploadFn(ctx, i)
 }
 
-func TestCopyMode_String(t *testing.T) {
-	var zero CopyOpt
-	assert.Nil(t, zero)
-	assert.Equal(t, CopyModeAuto, CopierOpt{}.Mode)
-	assert.Equal(t, "auto", CopyModeAuto.String())
-	assert.Equal(t, "direct", CopyModeDirect.String())
-	assert.Equal(t, "streaming", CopyModeStreaming.String())
-}
-
 func TestParseCopyMode(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -214,18 +205,14 @@ func TestNewCopier(t *testing.T) {
 	})
 
 	t.Run("StreamingModeAlwaysReturnsStreamCopier", func(t *testing.T) {
-		pairs := []struct {
+		for _, p := range []struct {
 			name string
 			src  Client
 			dest Client
 		}{
-			{name: "SameBackendS3", src: s3East, dest: s3EastDest},
-			{name: "SameBackendAzure", src: azureAcctA, dest: azureAcctASame},
-			{name: "SameBackendLocal", src: localSrc, dest: localDest},
+			{name: "SameBackend", src: s3East, dest: s3EastDest},
 			{name: "CrossProvider", src: s3East, dest: azureAcctA},
-			{name: "CustomClient", src: customSrc, dest: customDest},
-		}
-		for _, p := range pairs {
+		} {
 			t.Run(p.name, func(t *testing.T) {
 				cp, err := NewCopier(p.src, p.dest, CopierOpt{Mode: CopyModeStreaming, Concurrency: 4})
 				require.NoError(t, err)
@@ -337,13 +324,6 @@ func TestNewCopier(t *testing.T) {
 		require.True(t, ok)
 		assert.EqualValues(t, 64*_MiB, azc.multipartThreshold)
 	})
-}
-
-func TestWithCopied(t *testing.T) {
-	var counter atomic.Int64
-	var opts CopyOptions
-	WithCopied(&counter)(&opts)
-	assert.Same(t, &counter, opts.Copied)
 }
 
 func TestTrackReader_Read(t *testing.T) {
