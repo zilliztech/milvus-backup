@@ -61,17 +61,20 @@ type Source struct {
 }
 
 // New resolves where Milvus reads the backup's bundles from. The restore api
-// copies data inside one storage service, so crossServiceOK=false refuses a backup held on
-// another service; the import path reads the source itself, and crossServiceOK=true lets
-// that through on the external spec. SourceKeyRelative hands out the bare key of the
-// backup directory instead of any URI — see relativeSource.
-func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir string, crossServiceOK bool, sourceKey SourceKey) (Source, error) {
+// (importAPI=false) copies data inside one storage service, so it refuses a
+// backup held on another service while reusing instance credentials across
+// buckets on the same backend. The import api (importAPI=true) reads the
+// source itself, so it allows another storage service through an external spec
+// and requires an explicit URI and spec whenever the backup sits outside the
+// instance bucket. SourceKeyRelative hands out the bare key of the backup
+// directory instead of any URI — see relativeSource.
+func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir string, importAPI bool, sourceKey SourceKey) (Source, error) {
 	if sourceKey == SourceKeyRelative {
-		return relativeSource(milvusCfg, backupCfg, backupDir, crossServiceOK)
+		return relativeSource(milvusCfg, backupCfg, backupDir, importAPI)
 	}
 
 	sameService := storage.SnapshotSameService(milvusCfg, backupCfg)
-	if !sameService && !crossServiceOK {
+	if !sameService && !importAPI {
 		return Source{}, fmt.Errorf("snapshot source: the restore api copies data inside one storage service, but the milvus storage (%s) and the backup storage (%s) are not the same one; "+
 			"on a Milvus 3.0.4 or newer target the import_snap strategy reads the source directly, otherwise move the backup onto the milvus storage's service first",
 			storage.SnapshotStoreDescription(milvusCfg), storage.SnapshotStoreDescription(backupCfg))
@@ -79,7 +82,7 @@ func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir str
 
 	// RestoreExternalSnapshot can copy across buckets on one backend with
 	// instance credentials. Import without a spec only reads the instance bucket.
-	useInstance := storage.SameBackend(milvusCfg, backupCfg) && (!crossServiceOK || milvusCfg.Bucket == backupCfg.Bucket)
+	useInstance := storage.SameBackend(milvusCfg, backupCfg) && (!importAPI || milvusCfg.Bucket == backupCfg.Bucket)
 	var uri string
 	var err error
 	if useInstance {
@@ -130,8 +133,8 @@ func New(ctx context.Context, milvusCfg, backupCfg storage.Config, backupDir str
 // keys; the restore api copies data within one storage service and still needs a complete
 // URI, so it is refused here. A source sas is refused too: the import it was minted for
 // never happens, and a spec next to a bare key is rejected by the server anyway.
-func relativeSource(milvusCfg, backupCfg storage.Config, backupDir string, crossServiceOK bool) (Source, error) {
-	if !crossServiceOK {
+func relativeSource(milvusCfg, backupCfg storage.Config, backupDir string, importAPI bool) (Source, error) {
+	if !importAPI {
 		return Source{}, fmt.Errorf("snapshot source: a bucket-relative source key is only taken by the import api; restore with --secondaries or --strategy=import_snap, or keep snapshot_source shared for a complete-uri source")
 	}
 	if backupCfg.SourceSAS != "" {

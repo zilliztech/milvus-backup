@@ -38,44 +38,83 @@ func extfs(t *testing.T, spec string) map[string]string {
 }
 
 func TestNew(t *testing.T) {
-	t.Run("SameBackend", func(t *testing.T) {
-		milvusCfg := storage.Config{
-			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
-			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},
+	newMinioCfg := func(bucket, ak, sk string) storage.Config {
+		return storage.Config{
+			Provider:   cfg.ProviderMinio,
+			Endpoint:   "minio:9000",
+			Bucket:     bucket,
+			Credential: storage.Credential{Type: storage.Static, AK: ak, SK: sk},
 		}
-		source, err := New(t.Context(), milvusCfg, milvusCfg, "backup/mybackup/", true, SourceKeyURI)
+	}
+
+	t.Run("SameBackendSameBucketImportOmitsSpec", func(t *testing.T) {
+		milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+		backupCfg := newMinioCfg("milvus-bucket", "backup-ak", "backup-sk")
+		source, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
 		require.NoError(t, err)
 		assert.Equal(t, "s3://milvus-bucket/backup/mybackup", source.DirURI)
 		assert.Empty(t, source.ExternalSpec)
+	})
 
-		backupCfg := milvusCfg
-		backupCfg.Bucket = "backup-bucket"
-		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
+	t.Run("SameBackendCrossBucketRestoreOmitsSpec", func(t *testing.T) {
+		milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+		backupCfg := newMinioCfg("backup-bucket", "backup-ak", "backup-sk")
+		source, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", false, SourceKeyURI)
 		require.NoError(t, err)
 		assert.Equal(t, "s3://backup-bucket/backup/mybackup", source.DirURI)
 		assert.Empty(t, source.ExternalSpec)
+	})
 
-		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+	t.Run("SameBackendCrossBucketImportUsesBackupSpec", func(t *testing.T) {
+		milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+		backupCfg := newMinioCfg("backup-bucket", "backup-ak", "backup-sk")
+		source, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
 		require.NoError(t, err)
 		assert.True(t, source.SameService)
 		assert.Equal(t, "minio://minio:9000/backup-bucket/backup/mybackup", source.DirURI)
 		spec := extfs(t, source.ExternalSpec)
 		assert.Equal(t, "minio", spec["cloud_provider"])
-		assert.Equal(t, "ak", spec["access_key_id"])
-		assert.Equal(t, "sk", spec["access_key_value"])
+		assert.Equal(t, "backup-ak", spec["access_key_id"])
+		assert.Equal(t, "backup-sk", spec["access_key_value"])
 		assert.Equal(t, "false", spec["use_ssl"])
+	})
 
-		backupCfg.MilvusEndpoint = "internal:9000"
-		source, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
-		require.NoError(t, err)
-		assert.Equal(t, "minio://internal:9000/backup-bucket/backup/mybackup", source.DirURI)
+	t.Run("SameBackendCrossBucketImportEndpointOverrides", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			milvusOverride string
+			backupOverride string
+			wantURI        string
+		}{
+			{name: "MilvusOverrideOnly", milvusOverride: "milvus-internal:9000", wantURI: "minio://minio:9000/backup-bucket/backup/mybackup"},
+			{name: "BackupOverrideOnly", backupOverride: "backup-internal:9000", wantURI: "minio://backup-internal:9000/backup-bucket/backup/mybackup"},
+			{name: "DistinctOverrides", milvusOverride: "milvus-internal:9000", backupOverride: "backup-internal:9000", wantURI: "minio://backup-internal:9000/backup-bucket/backup/mybackup"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+				milvusCfg.MilvusEndpoint = tc.milvusOverride
+				backupCfg := newMinioCfg("backup-bucket", "backup-ak", "backup-sk")
+				backupCfg.MilvusEndpoint = tc.backupOverride
+				source, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantURI, source.DirURI)
+				assert.Equal(t, "backup-ak", extfs(t, source.ExternalSpec)["access_key_id"])
+			})
+		}
+	})
 
+	t.Run("SameBackendCrossBucketImportRejectsSessionToken", func(t *testing.T) {
+		milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+		backupCfg := newMinioCfg("backup-bucket", "backup-ak", "backup-sk")
 		backupCfg.Credential.Token = "temporary"
-		_, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+		_, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
 		assert.ErrorContains(t, err, "session token")
+	})
 
-		backupCfg.Credential = storage.Credential{Type: storage.Static, AK: "ak"}
-		_, err = New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
+	t.Run("SameBackendCrossBucketImportRejectsMissingSK", func(t *testing.T) {
+		milvusCfg := newMinioCfg("milvus-bucket", "milvus-ak", "milvus-sk")
+		backupCfg := newMinioCfg("backup-bucket", "backup-ak", "")
+		_, err := New(t.Context(), milvusCfg, backupCfg, "backup/mybackup/", true, SourceKeyURI)
 		assert.ErrorContains(t, err, "snapshot external spec")
 	})
 

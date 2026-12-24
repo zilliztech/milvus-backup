@@ -55,9 +55,11 @@ func (t *Task) savedPlan(plan tasklet.Tasklet) *restoreplan.Plan {
 		coll := restoreplan.Collection{
 			Target:   target.target,
 			Metadata: collectionMetadata(target.collBackup),
-			HasData:  target.hasData(),
-			EZK:      t.mappedEZK(target.dbBackup),
+			HasData:  !opt.MetaOnly && target.hasData(),
 			Override: target.collOverride,
+		}
+		if !opt.MetaOnly {
+			coll.EZK = t.mappedEZK(target.dbBackup)
 		}
 		p.Collections = append(p.Collections, coll)
 	}
@@ -126,7 +128,7 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 		plan := &metaOnlyPlan{limit: limit, logger: t.logger}
 		for _, coll := range p.Collections {
 			tracker := t.tracker.TrackerForCollection(coll.Target)
-			ddl := newCollDDLTask(t.args.TaskID, &p.Option, coll.Override, coll.Metadata, coll.Target, t.grpc, tracker.DDL())
+			ddl := newCollDDLTask(t.args.TaskID, &p.Option, coll.Override, coll.Metadata, coll.Target, t.grpc, tracker.DDL(), false)
 			plan.colls = append(plan.colls, ddl)
 		}
 		t.plan = plan
@@ -171,8 +173,7 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 			}
 			imp.colls = append(imp.colls, node)
 		default:
-			ddl := newCollDDLTask(t.args.TaskID, t.args.Option, target.collOverride, target.collBackup, target.target, t.grpc, collTracker.DDL())
-			ddl.savedHasData = saved.HasData
+			ddl := newCollDDLTask(t.args.TaskID, t.args.Option, target.collOverride, target.collBackup, target.target, t.grpc, collTracker.DDL(), saved.HasData)
 			node := t.bindBinlog(target, ddl, collTracker, p.Strategy)
 			binlog.colls = append(binlog.colls, node)
 		}

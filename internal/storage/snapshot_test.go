@@ -215,6 +215,26 @@ func TestSnapshotExternalSpec(t *testing.T) {
 			wantErr: "session token",
 		},
 		{
+			name:    "RejectsMissingAK",
+			cfg:     Config{Provider: cfg.ProviderAWS, Credential: Credential{Type: Static, SK: "sk"}},
+			wantErr: "requires both access key ID and secret access key",
+		},
+		{
+			name:    "RejectsMissingSK",
+			cfg:     Config{Provider: cfg.ProviderAWS, Credential: Credential{Type: Static, AK: "ak"}},
+			wantErr: "requires both access key ID and secret access key",
+		},
+		{
+			name:    "RejectsWhitespaceCredentials",
+			cfg:     Config{Provider: cfg.ProviderAWS, Credential: Credential{Type: Static, AK: "  ", SK: "\t"}},
+			wantErr: "requires both access key ID and secret access key",
+		},
+		{
+			name:    "RejectsEmptyStaticCredentials",
+			cfg:     Config{Provider: cfg.ProviderAWS, Credential: Credential{Type: Static}},
+			wantErr: "requires both access key ID and secret access key",
+		},
+		{
 			name:    "RejectsUnsupportedCredential",
 			cfg:     Config{Provider: cfg.ProviderAWS, Credential: Credential{Type: AWSCredProvider}},
 			wantErr: "cannot carry",

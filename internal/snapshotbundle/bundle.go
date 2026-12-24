@@ -293,7 +293,11 @@ func LoadSnapshotData(ctx context.Context, store Store, metadataPath string, inc
 	if metadataPath == "" {
 		return nil, merr.WrapErrServiceInternalMsg("metadata file path cannot be empty")
 	}
-	data, err := store.Read(ctx, NormalizeObjectPath(metadataPath))
+	metadataKey, err := resolveSnapshotObjectKey(metadataPath)
+	if err != nil {
+		return nil, err
+	}
+	data, err := store.Read(ctx, metadataKey)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to read metadata file")
 	}
@@ -322,7 +326,11 @@ func LoadSnapshotData(ctx context.Context, store Store, metadataPath string, inc
 	var segments []*datapb.SegmentDescription
 	if includeManifests {
 		for _, manifestPath := range manifestPaths {
-			manifestData, err := store.Read(ctx, NormalizeObjectPath(manifestPath))
+			manifestKey, err := resolveSnapshotObjectKey(manifestPath)
+			if err != nil {
+				return nil, err
+			}
+			manifestData, err := store.Read(ctx, manifestKey)
 			if err != nil {
 				return nil, merr.Wrap(err, "failed to read manifest file")
 			}

@@ -127,6 +127,20 @@ func NormalizeObjectPath(objectPath string) string {
 	return key
 }
 
+// resolveSnapshotObjectKey converts a metadata or manifest reference to an
+// object key, rejecting malformed URI-form paths without echoing raw URIs that
+// may embed credentials or query tokens.
+func resolveSnapshotObjectKey(objectPath string) (string, error) {
+	if !hasURITransportScheme(objectPath) {
+		return objectPath, nil
+	}
+	_, key, _, err := ParseForeignURI(objectPath)
+	if err != nil {
+		return "", merr.WrapErrDataIntegrityMsg("invalid snapshot object URI")
+	}
+	return key, nil
+}
+
 // ParseForeignURI accepts object keys, bucket-hosted URIs, and endpoint-style
 // URIs, mirroring the server's path parsing. Endpoint-style forms such as
 // minio://host/bucket/key or https://host/bucket/key keep the endpoint in the

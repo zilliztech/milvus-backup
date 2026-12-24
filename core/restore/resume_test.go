@@ -129,7 +129,7 @@ func TestResumeCollectionAtImportBoundary(t *testing.T) {
 	tr, addErr := store.AddRestoreTask("job", true)
 	require.NoError(t, addErr)
 	coll := tr.NewCollTracker(target, 3)
-	ddl := newCollDDLTask("job", &Option{SkipCreateCollection: true, EnableResume: true}, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, client, coll.DDL())
+	ddl := newCollDDLTask("job", &Option{SkipCreateCollection: true, EnableResume: true}, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, client, coll.DDL(), false)
 	identity := &milvuspb.DescribeCollectionResponse{CollectionID: 100, Status: &commonpb.Status{}}
 	mockClient.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(identity, nil).Once()
 	for i, path := range []string{"a", "b", "c"} {
@@ -318,6 +318,57 @@ func TestResumeMixedImportSnapAfterEmptyCollectionDDLFailure(t *testing.T) {
 	assert.Equal(t, jobstate.RestoreDDLSuccess, done.Colls[empty.target].DDL.State)
 	assert.Empty(t, done.Colls[empty.target].Jobs)
 	assert.Equal(t, failed.Colls[data.target].Jobs[0].ID, done.Colls[data.target].Jobs[0].ID)
+}
+
+func TestResumeEmptySnapshotReentersDDLSchemaWithoutFieldIDVerify(t *testing.T) {
+	task, cli, endpoint := newSnapshotImportTask(t, true)
+	task.args.Params = resumeTestConfig(t, cli)
+	task.args.Params.Restore.Concurrency.Collections.Val = 1
+	task.args.Option.SkipCreateCollection = true
+	persist := task.args.Params.Restore.Persistence
+	persist.Enabled.Val = true
+	persist.Storage.Provider.Val, persist.Storage.RootPath.Val = "local", t.TempDir()
+	task.args.Store.ConfigurePersistence(persist)
+
+	empty := addImportBundle(t, task, "empty", false, datapb.SegmentLevel_L0)
+	data := addImportBundle(t, task, "data", false, datapb.SegmentLevel_L1)
+	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
+	cli.EXPECT().HasCollection(mock.Anything, "db", "empty").Return(true, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, "db", "data").Return(true, nil).Once()
+
+	// Fail empty in ddlSchema (initial bind) so cold Resume must re-enter ddlSchema.
+	cli.EXPECT().DescribeCollection(mock.Anything, "db", "empty").Return(nil, assert.AnError).Once()
+
+	require.True(t, task.tracker.Start())
+	require.NoError(t, task.prepare(t.Context()))
+	err := task.plan.Execute(t.Context())
+	require.ErrorIs(t, err, assert.AnError)
+	failed := task.tracker.Finish(err)
+	require.Equal(t, jobstate.RestoreDDLFail, failed.Colls[empty.target].DDL.State)
+	require.Zero(t, endpoint.count("create"))
+
+	// On cold resume, empty's target has a mismatched field ID (999 vs 100),
+	// proving ddlSchema skips field-ID verification for the DDL-only snapshot,
+	// whereas data's mismatched field ID is still caught in ddlSchema.
+	cli.EXPECT().DescribeCollection(mock.Anything, "db", "empty").Return(&milvuspb.DescribeCollectionResponse{
+		Status: &commonpb.Status{}, CollectionID: empty.collBackup.GetCollectionId(),
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 999, Name: "id"}}},
+	}, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, "db", "data").Return(&milvuspb.DescribeCollectionResponse{
+		Status: &commonpb.Status{}, CollectionID: data.collBackup.GetCollectionId(),
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 999, Name: "id"}}},
+	}, nil).Twice()
+
+	cold := jobstate.NewStore()
+	cold.ConfigurePersistence(persist)
+	require.NoError(t, Resume(t.Context(), cold, task.args.TaskID))
+	done := waitForResumedTask(t, cold, task.args.TaskID)
+	require.Equal(t, jobstate.RestoreStateFail, done.State)
+	assert.Equal(t, jobstate.RestoreDDLSuccess, done.Colls[empty.target].DDL.State)
+	assert.Empty(t, done.Colls[empty.target].Jobs)
+	assert.Equal(t, jobstate.RestoreDDLFail, done.Colls[data.target].DDL.State)
+	assert.Contains(t, done.Colls[data.target].DDL.ErrorMessage, "verify target field ids")
+	assert.Zero(t, endpoint.count("create"))
 }
 
 func TestRebuiltImportSnapUsesOriginalJob(t *testing.T) {

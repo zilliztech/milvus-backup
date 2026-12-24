@@ -113,7 +113,8 @@ milvus:
 backup:
   # Where backup data is written. Anything left out is inherited from
   # milvus.storage, so a backup kept in the same backend only names what
-  # differs. rootPath is the exception and always defaults to "backup".
+  # differs. rootPath always defaults to "backup", and endpoint/token
+  # overrides (milvusAddress, milvusPort, sourceSASToken) are not inherited.
   storage:
     provider: "minio"
     address: localhost

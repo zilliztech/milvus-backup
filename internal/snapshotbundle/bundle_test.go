@@ -265,3 +265,17 @@ func TestStorageStoreObjectNotFound(t *testing.T) {
 		assert.ErrorIs(t, NewStorageStore(cli).Remove(t.Context(), "bundle/staging.json"), assert.AnError)
 	})
 }
+
+func TestLoadSnapshotDataRedactsMalformedManifestURI(t *testing.T) {
+	store := newMapStore()
+	const secretURI = "https://user:super-secret@example.com/bucket/manifest.avro?sig=secret-token"
+	metaPath := "snapshots/1/metadata/2.json"
+	require.NoError(t, store.Write(t.Context(), metaPath, []byte(
+		`{"snapshot_info":{"id":"2","collection_id":"1"},"collection":{"schema":{"name":"c"}},"manifest_list":["`+secretURI+`"]}`,
+	)))
+
+	_, err := LoadSnapshotData(t.Context(), store, metaPath, true)
+	require.ErrorContains(t, err, "invalid snapshot object URI")
+	assert.NotContains(t, err.Error(), "super-secret")
+	assert.NotContains(t, err.Error(), "secret-token")
+}

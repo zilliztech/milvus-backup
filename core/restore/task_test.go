@@ -129,6 +129,46 @@ func TestNewTask_SnapshotSource(t *testing.T) {
 	assert.Equal(t, "s3://backup-bucket/backup/mybackup", task.snapshotSource.DirURI)
 	// Both sides are the same backend, so Milvus reads with its own credential.
 	assert.Empty(t, task.snapshotSource.ExternalSpec)
+
+	t.Run("MetaOnlySkipsSnapshotSourceEvenWithSessionToken", func(t *testing.T) {
+		milvusCLI := storagetest.NewMockClient(t)
+		backupCLI := storagetest.NewMockClient(t)
+		metaOnlyArgs := TaskArgs{
+			TaskID:        "task-meta-only",
+			Backup:        &backuppb.BackupInfo{Name: "mybackup", Format: meta.FormatSnapshot},
+			Plan:          &Plan{},
+			Option:        &Option{Strategy: StrategyImportSnap, MetaOnly: true},
+			Params:        &cfg.Config{},
+			BackupDir:     "backup/mybackup/",
+			BackupStorage: backupCLI,
+			MilvusStorage: milvusCLI,
+			Store:         jobstate.NewStore(),
+		}
+		got, err := NewTask(t.Context(), metaOnlyArgs)
+		require.NoError(t, err)
+		assert.Empty(t, got.snapshotSource.DirURI)
+		assert.Empty(t, got.snapshotSource.ExternalSpec)
+
+		// Without MetaOnly, the same cross-bucket STS config fails upfront.
+		milvusCLI.EXPECT().Config().Return(storage.Config{
+			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket",
+			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk"},
+		}).Once()
+		backupCLI.EXPECT().Config().Return(storage.Config{
+			Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "backup-bucket",
+			Credential: storage.Credential{Type: storage.Static, AK: "ak", SK: "sk", Token: "sts-token"},
+		}).Once()
+		metaOnlyArgs.TaskID = "task-data"
+		metaOnlyArgs.Option = &Option{Strategy: StrategyImportSnap, MetaOnly: false}
+		_, err = NewTask(t.Context(), metaOnlyArgs)
+		assert.ErrorContains(t, err, "session token")
+
+		// restore_snap + MetaOnly is still refused by checkSnapshotSupport.
+		metaOnlyArgs.TaskID = "task-restore-meta-only"
+		metaOnlyArgs.Option = &Option{Strategy: StrategyRestoreSnap, MetaOnly: true}
+		_, err = NewTask(t.Context(), metaOnlyArgs)
+		assert.ErrorContains(t, err, "meta_only")
+	})
 }
 
 // A backup on another storage service than the target's cannot ride the restore
@@ -462,6 +502,7 @@ func TestTask_SnapshotImport2PCPreflight(t *testing.T) {
 		t.Run(tt.name+"RunsPreflightBeforeDDL", func(t *testing.T) {
 			grpcCli := milvus.NewMockGrpc(t)
 			grpcCli.EXPECT().HasFeature(milvus.Snapshot).Return(true)
+			grpcCli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
 			grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(false)
 			secondaries := []Secondary{{Address: "http://secondary:19530"}}
 
@@ -473,6 +514,7 @@ func TestTask_SnapshotImport2PCPreflight(t *testing.T) {
 	t.Run("ImportSnapWithoutSecondariesRejectsReplicatingTarget", func(t *testing.T) {
 		grpcCli := milvus.NewMockGrpc(t)
 		grpcCli.EXPECT().HasFeature(milvus.Snapshot).Return(true)
+		grpcCli.EXPECT().HasFeature(milvus.ImportSnapshot).Return(true)
 		grpcCli.EXPECT().HasFeature(milvus.Import2PC).Return(true)
 		grpcCli.EXPECT().GetReplicateConfiguration(mock.Anything).Return(&commonpb.ReplicateConfiguration{
 			Clusters: []*commonpb.MilvusCluster{{ClusterId: "a"}, {ClusterId: "b"}},
@@ -519,6 +561,31 @@ func TestTask_SnapshotImport2PCPreflight(t *testing.T) {
 			assert.NoError(t, task.prepare(t.Context()))
 		})
 	})
+}
+
+func TestConflictingCollectionOptionsBeforeRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		format   string
+		strategy Strategy
+	}{
+		{name: "Binlog", format: meta.FormatBinlog, strategy: StrategyAuto},
+		{name: "SnapshotImport", format: meta.FormatSnapshot, strategy: StrategyImportSnap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newSelectPlanTask(t, tc.format, tc.strategy, false)
+			task.args.Option.SkipCreateCollection = true
+			task.args.Option.DropExistCollection = true
+			task.args.Option.RestoreRBAC = true
+			cli := milvus.NewMockGrpc(t)
+			task.grpc = cli
+
+			err := task.prepare(t.Context())
+			assert.ErrorContains(t, err, "skip_create_collection")
+			assert.ErrorContains(t, err, "drop_exist_collection")
+			cli.AssertNotCalled(t, "BackupRBAC", mock.Anything)
+		})
+	}
 }
 
 func TestTask_CheckCollExist(t *testing.T) {

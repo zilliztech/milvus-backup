@@ -210,16 +210,18 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 				zap.Strings("options", ignored))
 		}
 
-		source, err := snapshotsource.New(ctx, args.MilvusStorage.Config(), args.BackupStorage.Config(), args.BackupDir,
-			strategy == StrategyImportSnap, args.Option.SnapshotSourceKey)
-		if err != nil {
-			return nil, err
+		if !args.Option.MetaOnly {
+			source, err := snapshotsource.New(ctx, args.MilvusStorage.Config(), args.BackupStorage.Config(), args.BackupDir,
+				strategy == StrategyImportSnap, args.Option.SnapshotSourceKey)
+			if err != nil {
+				return nil, err
+			}
+			task.snapshotSource = source
+			logger.Info("restore from snapshot bundles",
+				zap.String("source_uri", source.DirURI),
+				zap.Bool("external_spec_set", source.ExternalSpec != ""),
+				zap.Bool("source_sas_set", source.SourceSASSet))
 		}
-		task.snapshotSource = source
-		logger.Info("restore from snapshot bundles",
-			zap.String("source_uri", source.DirURI),
-			zap.Bool("external_spec_set", source.ExternalSpec != ""),
-			zap.Bool("source_sas_set", source.SourceSASSet))
 	} else {
 		task.streaming = storage.UseStreaming(args.Params.Transfer.Mode.Val,
 			args.BackupStorage.Config(), args.MilvusStorage.Config())
@@ -578,9 +580,15 @@ func (t *Task) prepare(ctx context.Context) error {
 	}
 
 	importSnap := t.format == meta.FormatSnapshot && snapshotStrategy(t.args.Option) == StrategyImportSnap
-	if importSnap && !t.args.Option.MetaOnly {
-		if err := t.checkSnapshotImports(ctx); err != nil {
-			return err
+	if importSnap {
+		if !t.grpc.HasFeature(milvus.ImportSnapshot) {
+			return errors.New("restore: the import_snap strategy restores through the target's import api, " +
+				"which needs a Milvus 3.0.4 or newer server")
+		}
+		if !t.args.Option.MetaOnly {
+			if err := t.checkSnapshotImports(ctx); err != nil {
+				return err
+			}
 		}
 	}
 

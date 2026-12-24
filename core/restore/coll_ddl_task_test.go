@@ -34,7 +34,7 @@ func newResumeDDLTask(t *testing.T, opt *Option, backup *backuppb.CollectionBack
 	if backup == nil {
 		backup = &backuppb.CollectionBackupInfo{}
 	}
-	ddl := newCollDDLTask("restore", opt, CollOverride{}, backup, target, cli, tracker)
+	ddl := newCollDDLTask("restore", opt, CollOverride{}, backup, target, cli, tracker, !opt.MetaOnly && backupHasData(backup))
 	return ddl, cli, tracker
 }
 
@@ -277,49 +277,40 @@ func TestCollDDLTask_createColl(t *testing.T) {
 }
 
 func TestCollDDLTask_checkFieldIDs(t *testing.T) {
-	newTask := func() *collDDLTask {
-		return &collDDLTask{
-			option: &Option{},
-			target: collref.New("db", "coll"),
-			logger: zap.NewNop(),
-			collBackup: &backuppb.CollectionBackupInfo{
-				Size: 1,
-				Schema: &backuppb.CollectionSchema{
-					Fields: []*backuppb.FieldSchema{{FieldID: common.StartOfUserFieldID, Name: "id", DataType: backuppb.DataType_Int64}},
-				},
+	newTask := func(t *testing.T, cli milvus.Grpc, verifyFieldIDs bool) *collDDLTask {
+		t.Helper()
+		restoreTracker, err := jobstate.NewStore().AddRestoreTask("restore", false)
+		require.NoError(t, err)
+		target := collref.New("db", "coll")
+		backup := &backuppb.CollectionBackupInfo{
+			Size: 1,
+			Schema: &backuppb.CollectionSchema{
+				Fields: []*backuppb.FieldSchema{{FieldID: common.StartOfUserFieldID, Name: "id", DataType: backuppb.DataType_Int64}},
 			},
 		}
+		return newCollDDLTask("restore", &Option{}, CollOverride{}, backup, target, cli, restoreTracker.NewCollTracker(target, 1).DDL(), verifyFieldIDs)
 	}
 
-	t.Run("MetaOnlySkips", func(t *testing.T) {
-		ddlt := newTask()
-		ddlt.option.MetaOnly = true
-		assert.NoError(t, ddlt.checkFieldIDs(t.Context()))
-	})
-
-	t.Run("EmptyCollectionSkips", func(t *testing.T) {
-		ddlt := newTask()
-		ddlt.collBackup.Size = 0
+	t.Run("DisabledSkipsVerify", func(t *testing.T) {
+		ddlt := newTask(t, milvus.NewMockGrpc(t), false)
 		assert.NoError(t, ddlt.checkFieldIDs(t.Context()))
 	})
 
 	t.Run("MatchingIDs", func(t *testing.T) {
-		ddlt := newTask()
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: common.StartOfUserFieldID, Name: "id"}}},
 		}, nil).Once()
-		ddlt.grpcCli = cli
+		ddlt := newTask(t, cli, true)
 		assert.NoError(t, ddlt.checkFieldIDs(t.Context()))
 	})
 
 	t.Run("MismatchedIDs", func(t *testing.T) {
-		ddlt := newTask()
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: common.StartOfUserFieldID + 1, Name: "id"}}},
 		}, nil).Once()
-		ddlt.grpcCli = cli
+		ddlt := newTask(t, cli, true)
 		err := ddlt.checkFieldIDs(t.Context())
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "verify target field ids")
@@ -373,7 +364,7 @@ func TestDDLResumeCreateWithoutRecordedID(t *testing.T) {
 			}}
 			ddl, cli, tracker := newResumeDDLTask(t, &Option{EnableResume: true}, backup)
 			newDDL := func() *collDDLTask {
-				return newCollDDLTask("restore", &Option{EnableResume: true}, CollOverride{}, backup, ddl.target, cli, tracker)
+				return newCollDDLTask("restore", &Option{EnableResume: true}, CollOverride{}, backup, ddl.target, cli, tracker, false)
 			}
 			cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, nil).Once()
 			if tc.createAcked {
@@ -415,7 +406,7 @@ func TestDDLResumeRejectsTargetBeforeCreateAttempt(t *testing.T) {
 func TestDDLResumeDropBeforeCreate(t *testing.T) {
 	ddl, cli, tracker := newResumeDDLTask(t, &Option{EnableResume: true, DropExistCollection: true}, nil)
 	newDDL := func() *collDDLTask {
-		return newCollDDLTask("restore", &Option{EnableResume: true, DropExistCollection: true}, CollOverride{}, ddl.collBackup, ddl.target, cli, tracker)
+		return newCollDDLTask("restore", &Option{EnableResume: true, DropExistCollection: true}, CollOverride{}, ddl.collBackup, ddl.target, cli, tracker, false)
 	}
 	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, assert.AnError).Once()
 	require.ErrorIs(t, newDDL().Execute(t.Context()), assert.AnError)

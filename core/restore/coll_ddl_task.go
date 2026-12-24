@@ -35,9 +35,9 @@ const (
 )
 
 type collDDLTask struct {
-	step         ddlStep
-	collectionID int64
-	savedHasData bool
+	step           ddlStep
+	collectionID   int64
+	verifyFieldIDs bool
 
 	option       *Option
 	collOverride CollOverride
@@ -52,15 +52,16 @@ type collDDLTask struct {
 	logger *zap.Logger
 }
 
-func newCollDDLTask(taskID string, opt *Option, override CollOverride, collBackup *backuppb.CollectionBackupInfo, target collref.Name, grpcCli milvus.Grpc, tracker *jobstate.RestoreCollDDLTracker) *collDDLTask {
+func newCollDDLTask(taskID string, opt *Option, override CollOverride, collBackup *backuppb.CollectionBackupInfo, target collref.Name, grpcCli milvus.Grpc, tracker *jobstate.RestoreCollDDLTracker, verifyFieldIDs bool) *collDDLTask {
 	return &collDDLTask{
-		option:       opt,
-		collOverride: override,
-		collBackup:   collBackup,
-		target:       target,
-		grpcCli:      grpcCli,
-		tracker:      tracker,
-		logger:       log.With(zap.String("task_id", taskID), zap.String("target_coll", target.String())),
+		verifyFieldIDs: verifyFieldIDs,
+		option:         opt,
+		collOverride:   override,
+		collBackup:     collBackup,
+		target:         target,
+		grpcCli:        grpcCli,
+		tracker:        tracker,
+		logger:         log.With(zap.String("task_id", taskID), zap.String("target_coll", target.String())),
 	}
 }
 
@@ -199,7 +200,7 @@ func (ddlt *collDDLTask) fields() ([]*schemapb.FieldSchema, []*schemapb.FieldSch
 // A collection without data and a meta_only restore are exempt: no row can be
 // read from the wrong slot.
 func (ddlt *collDDLTask) checkFieldIDs(ctx context.Context) error {
-	if ddlt.option.MetaOnly || (!ddlt.savedHasData && !backupHasData(ddlt.collBackup)) {
+	if !ddlt.verifyFieldIDs {
 		return nil
 	}
 	if err := fieldid.Verify(ctx, ddlt.grpcCli, ddlt.target, ddlt.collBackup.GetSchema()); err != nil {

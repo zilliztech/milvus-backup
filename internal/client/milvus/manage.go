@@ -137,7 +137,7 @@ func (m *ManageImpl) PauseGC(ctx context.Context, opts ...Option[pauseGCOption])
 	}
 
 	if !resp.IsSuccessState() {
-		return "", fmt.Errorf("client: pause gc: %v", resp)
+		return "", fmt.Errorf("client: pause gc: HTTP %d", resp.StatusCode)
 	}
 
 	return result.Ticket, nil
@@ -158,10 +158,10 @@ func (m *ManageImpl) ResumeGC(ctx context.Context, opts ...Option[resumeGCOpt]) 
 	if err != nil {
 		return fmt.Errorf("client: resume gc: %w", err)
 	}
-	log.Debug("resume gc resp", zap.String("resp", resp.String()))
+	log.Debug("resume gc resp", zap.Int("status_code", resp.StatusCode))
 
 	if !resp.IsSuccessState() {
-		return fmt.Errorf("client: resume gc: %v", resp)
+		return fmt.Errorf("client: resume gc: HTTP %d", resp.StatusCode)
 	}
 
 	return nil

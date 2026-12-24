@@ -365,7 +365,7 @@ func (t *Task) newCollSchemaTask(tgt collTarget) (*collDDLTask, *jobstate.Restor
 	})
 	collTracker := t.tracker.NewCollTracker(tgt.target, size)
 
-	ddl := newCollDDLTask(t.args.TaskID, t.args.Option, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL())
+	ddl := newCollDDLTask(t.args.TaskID, t.args.Option, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL(), !t.args.Option.MetaOnly && tgt.hasData())
 
 	return ddl, collTracker
 }
@@ -572,7 +572,7 @@ func newImportSnapPlan(t *Task, targets []collTarget) (*importSnapPlan, error) {
 	for _, tgt := range targets {
 		collTracker := t.tracker.NewCollTracker(tgt.target, tgt.collBackup.GetSize())
 		var job *jobstate.RestoreJobTracker
-		if !tgt.emptySnapshot {
+		if tgt.hasData() {
 			job = collTracker.NewJob(tgt.collBackup.GetSize())
 		}
 		coll, err := t.newImportSnapCollTask(tgt, collTracker, job)
@@ -605,10 +605,7 @@ func (p *importSnapPlan) Execute(ctx context.Context) error {
 // relocated backup imports from wherever it sits now.
 func (t *Task) newImportSnapCollTask(tgt collTarget, collTracker *jobstate.RestoreCollTracker, job *jobstate.RestoreJobTracker) (*collImportSnapTask, error) {
 	// A DDL-only collection has no rows whose field IDs must be reproduced.
-	// Keep that exemption local to this collection, including on resume.
-	opt := *t.args.Option
-	opt.MetaOnly = job == nil
-	ddl := newCollDDLTask(t.args.TaskID, &opt, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL())
+	ddl := newCollDDLTask(t.args.TaskID, t.args.Option, tgt.collOverride, tgt.collBackup, tgt.target, t.grpc, collTracker.DDL(), job != nil)
 
 	src := collref.New(tgt.collBackup.GetDbName(), tgt.collBackup.GetCollectionName())
 	logger := log.With(
