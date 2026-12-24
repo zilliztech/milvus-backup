@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
@@ -30,7 +31,8 @@ type CopyMode uint8
 
 const (
 	// CopyModeAuto uses a backend-native copy when both endpoints sit on the
-	// same backend, and streams through this process otherwise.
+	// same backend (including cross-account Azure Blob Storage within the same
+	// Azure cloud), and streams through this process otherwise.
 	CopyModeAuto CopyMode = iota // auto
 	// CopyModeDirect requires a backend-native copy without streaming bytes
 	// through this process.
@@ -39,6 +41,21 @@ const (
 	// destination through this process.
 	CopyModeStreaming // streaming
 )
+
+// ParseCopyMode parses a transfer mode name ("auto", "direct", "streaming")
+// into a CopyMode. An empty string selects CopyModeAuto.
+func ParseCopyMode(mode string) (CopyMode, error) {
+	switch mode {
+	case "", cfg.TransferAuto:
+		return CopyModeAuto, nil
+	case cfg.TransferDirect:
+		return CopyModeDirect, nil
+	case cfg.TransferStreaming:
+		return CopyModeStreaming, nil
+	default:
+		return CopyModeAuto, fmt.Errorf("storage: unsupported copy mode %q", mode)
+	}
+}
 
 // CopierOpt configures a Copier between a source and destination Client.
 type CopierOpt struct {
@@ -84,6 +101,122 @@ type Copier interface {
 }
 
 const _defaultCopyConcurrency = 128
+
+// NewCopier constructs a Copier transferring objects from src to dest under opt.
+//
+// In CopyModeAuto, compatible concrete clients on the same backend (or across
+// Azure storage accounts within the same Azure cloud) use a backend-native
+// copier, and all other pairs fall back to streamCopier. In CopyModeDirect,
+// incompatible client pairs fail immediately instead of streaming.
+func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
+	if src == nil || dest == nil {
+		return nil, errors.New("storage: new copier requires non-nil src and dest clients")
+	}
+
+	srcCfg, destCfg := src.Config(), dest.Config()
+
+	var (
+		cp   Copier
+		kind string
+	)
+
+	switch opt.Mode {
+	case CopyModeStreaming:
+		cp, kind = newStreamCopier(src, dest, opt.Concurrency), "stream"
+	case CopyModeDirect:
+		var err error
+		cp, kind, err = newDirectCopier(src, dest, srcCfg, destCfg, opt)
+		if err != nil {
+			return nil, err
+		}
+	case CopyModeAuto:
+		if canAutoDirectCopy(srcCfg, destCfg) {
+			if direct, directKind, err := newDirectCopier(src, dest, srcCfg, destCfg, opt); err == nil {
+				cp, kind = direct, directKind
+			}
+		}
+		if cp == nil {
+			cp, kind = newStreamCopier(src, dest, opt.Concurrency), "stream"
+		}
+	default:
+		return nil, fmt.Errorf("storage: unsupported copy mode %q", opt.Mode)
+	}
+
+	concurrency := opt.Concurrency
+	if concurrency <= 0 {
+		concurrency = _defaultCopyConcurrency
+	}
+	log.Info("create storage copier",
+		zap.String("mode", opt.Mode.String()),
+		zap.String("copier", kind),
+		zap.String("src_provider", srcCfg.Provider),
+		zap.String("src_bucket", srcCfg.Bucket),
+		zap.String("dest_provider", destCfg.Provider),
+		zap.String("dest_bucket", destCfg.Bucket),
+		zap.Int("concurrency", concurrency))
+
+	return cp, nil
+}
+
+// canAutoDirectCopy reports whether CopyModeAuto should pick a backend-native
+// copier instead of streaming through this process.
+//
+// Most backends require SameBackend (same provider, endpoint, region, and TLS
+// setting). Azure Blob Storage's Copy Blob From URL and Put Block From URL
+// natively copy across storage accounts and regions within the same Azure
+// cloud using a source SAS token (minted and cached by azureClient.sourceSAS),
+// so two Azure clients sharing the same cloud endpoint qualify even when their
+// storage account or region differs.
+func canAutoDirectCopy(src, dest Config) bool {
+	if SameBackend(src, dest) {
+		return true
+	}
+	return sameAzureCloud(src, dest)
+}
+
+func sameAzureCloud(a, b Config) bool {
+	return a.Provider == cfg.ProviderAzure &&
+		b.Provider == cfg.ProviderAzure &&
+		strings.TrimSuffix(a.Endpoint, ":443") == strings.TrimSuffix(b.Endpoint, ":443")
+}
+
+func newDirectCopier(src, dest Client, srcCfg, destCfg Config, opt CopierOpt) (Copier, string, error) {
+	if s, ok := src.(*localClient); ok {
+		if d, ok := dest.(*localClient); ok {
+			return newLocalCopier(s, d, opt.Concurrency), "local", nil
+		}
+	}
+	if s, ok := src.(*gcpNativeClient); ok {
+		if d, ok := dest.(*gcpNativeClient); ok {
+			return newGCPNativeCopier(s, d, opt.Concurrency), "gcp_native", nil
+		}
+	}
+	if s, ok := unwrapMinioClient(src); ok {
+		if d, ok := unwrapMinioClient(dest); ok {
+			return newMinioCopier(s, d, opt.Concurrency), "minio", nil
+		}
+	}
+	if s, ok := src.(*s3Client); ok {
+		if d, ok := dest.(*s3Client); ok {
+			return newS3Copier(s, d, opt), "s3", nil
+		}
+	}
+	if s, ok := src.(*azureClient); ok {
+		if d, ok := dest.(*azureClient); ok {
+			return newAzureCopier(s, d, opt), "azure", nil
+		}
+	}
+
+	return nil, "", fmt.Errorf("storage: direct copy is not supported between %s and %s",
+		providerLabel(srcCfg), providerLabel(destCfg))
+}
+
+func providerLabel(c Config) string {
+	if c.Provider == "" {
+		return "unknown"
+	}
+	return c.Provider
+}
 
 var _ Copier = (*streamCopier)(nil)
 
