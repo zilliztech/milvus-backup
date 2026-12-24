@@ -220,11 +220,11 @@ func (st *collSnapshotTask) fillBundleFileSizes(ctx context.Context, set *bundle
 			continue
 		}
 		group.Go(func() error {
-			if st.copySem != nil {
-				if err := st.copySem.Acquire(groupCtx, 1); err != nil {
-					return fmt.Errorf("backup: acquire copy semaphore: %w", err)
+			if st.headSem != nil {
+				if err := st.headSem.Acquire(groupCtx, 1); err != nil {
+					return fmt.Errorf("backup: acquire head semaphore: %w", err)
 				}
-				defer st.copySem.Release(1)
+				defer st.headSem.Release(1)
 			}
 			attr, err := st.milvusStorage.HeadObject(groupCtx, set.attrs[index].Src.Key)
 			if err != nil {

@@ -21,7 +21,10 @@ import (
 // Transports may ask the caller to retry the same create request.
 var ErrStorageNotReady = errors.New("storage not ready")
 
-const createStoragePreflightTimeout = 10 * time.Second
+const (
+	createStoragePreflightTimeout = 10 * time.Second
+	mib                           = 1 << 20
+)
 
 // BackupJob is one registered create-backup run. A job is what a create call
 // makes: the backup artifact is what a
@@ -137,6 +140,15 @@ func newBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store
 		return nil, err
 	}
 
+	var copier storage.Copier
+	if req.Option.Strategy != backup.StrategyMetaOnly {
+		var err error
+		copier, err = newBackupCopier(params, milvusStorage, backupStorage)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Registration is the last admission step, and its answer is the job's
 	// whole state handle: a duplicate live name fails here, and the tracker
 	// the store mints serves both the task tree's progress writes and Wait.
@@ -150,12 +162,45 @@ func newBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store
 		Option:        req.Option,
 		MilvusStorage: milvusStorage,
 		BackupStorage: backupStorage,
+		Copier:        copier,
 		BackupDir:     backupDir,
 		Params:        params,
 		Tracker:       tracker,
 	})
 
 	return &BackupJob{task: task, tracker: tracker, done: make(chan struct{})}, nil
+}
+
+func backupCopierOpt(params *cfg.Config) (storage.CopierOpt, error) {
+	mode, err := storage.ParseCopyMode(params.Transfer.Mode.Val)
+	if err != nil {
+		return storage.CopierOpt{}, fmt.Errorf("app: parse transfer mode: %w", err)
+	}
+
+	var threshold int64
+	if mb := params.Transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
+		threshold = mb * mib
+	}
+
+	return storage.CopierOpt{
+		Mode:               mode,
+		Concurrency:        params.Transfer.Concurrency.Val,
+		MultipartThreshold: threshold,
+	}, nil
+}
+
+func newBackupCopier(params *cfg.Config, milvusStorage, backupStorage storage.Client) (storage.Copier, error) {
+	opt, err := backupCopierOpt(params)
+	if err != nil {
+		return nil, err
+	}
+
+	copier, err := storage.NewCopier(milvusStorage, backupStorage, opt)
+	if err != nil {
+		return nil, fmt.Errorf("app: create storage copier: %w", err)
+	}
+
+	return copier, nil
 }
 
 func preflightSourceStorage(ctx context.Context, params *cfg.Config, milvusStorage storage.Client, strategy backup.Strategy) error {

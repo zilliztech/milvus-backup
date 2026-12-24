@@ -21,7 +21,7 @@ import (
 )
 
 // expectClientConfigs teaches both mock clients everything a clean admission
-// runs: the config probe NewTask does to resolve the transfer mode, the source
+// runs: the config probe NewCopier does to build the storage copier, the source
 // list preflight, and the artifact dir preflight finding the dir free.
 func expectClientConfigs(t *testing.T, milvusStorage, backupStorage *storagetest.MockClient, backupDir string) {
 	t.Helper()
@@ -119,6 +119,51 @@ func TestNewBackupJob(t *testing.T) {
 		_, err = store.GetBackupTask("task-1")
 		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 	})
+
+	t.Run("RefusesIncompatibleDirectCopyWithoutRegisteringJob", func(t *testing.T) {
+		params := cfg.New()
+		params.Transfer.Mode.Val = cfg.TransferDirect
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		milvusStorage.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderAWS})
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
+		backupStorage.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderAzure})
+		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
+
+		store := jobstate.NewStore()
+		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+
+		assert.Nil(t, job)
+		assert.ErrorContains(t, err, "direct copy is not supported")
+		assert.NotErrorIs(t, err, ErrStorageNotReady)
+		_, err = store.GetBackupTask("task-1")
+		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+		_, err = store.GetBackupTaskByName("backup1")
+		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+	})
+
+	t.Run("RefusesInvalidTransferModeWithoutRegisteringJob", func(t *testing.T) {
+		params := cfg.New()
+		params.Transfer.Mode.Val = "invalid"
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
+		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
+
+		store := jobstate.NewStore()
+		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+
+		assert.Nil(t, job)
+		assert.ErrorContains(t, err, "unsupported copy mode")
+		_, err = store.GetBackupTask("task-1")
+		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+		_, err = store.GetBackupTaskByName("backup1")
+		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+	})
 }
 
 func TestNewBackupJobPreflight(t *testing.T) {
@@ -158,14 +203,14 @@ func TestNewBackupJobPreflight(t *testing.T) {
 		assert.Equal(t, req.Option.BackupName, status.Name)
 	})
 
-	t.Run("MetaOnlyDoesNotListSource", func(t *testing.T) {
+	t.Run("MetaOnlyDoesNotListSourceOrBuildCopier", func(t *testing.T) {
 		source := storagetest.NewMockClient(t)
 		dest := storagetest.NewMockClient(t)
-		source.EXPECT().Config().Return(storage.Config{})
-		dest.EXPECT().Config().Return(storage.Config{})
 		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(cfg.New().Backup.Storage.RootPath.Val, "meta_backup"), false).
 			Return(storagetest.NewMockObjectIterator(nil)).Once()
-		job, err := newBackupJob(context.Background(), cfg.New(), jobstate.NewStore(), source, dest,
+		params := cfg.New()
+		params.Transfer.Mode.Val = cfg.TransferDirect
+		job, err := newBackupJob(context.Background(), params, jobstate.NewStore(), source, dest,
 			CreateBackupRequest{TaskID: "meta", Option: backup.Option{BackupName: "meta_backup", Strategy: backup.StrategyMetaOnly}})
 		assert.NoError(t, err)
 		assert.NotNil(t, job)
@@ -256,6 +301,103 @@ func TestBackupJobWait(t *testing.T) {
 		_, err := job.Wait(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func TestBackupCopierOpt(t *testing.T) {
+	tests := []struct {
+		name         string
+		mode         string
+		concurrency  int
+		thresholdMiB int64
+		want         storage.CopierOpt
+		wantErr      string
+	}{
+		{
+			name:         "EmptyDefaultsToAuto",
+			mode:         "",
+			concurrency:  16,
+			thresholdMiB: 64,
+			want: storage.CopierOpt{
+				Mode:               storage.CopyModeAuto,
+				Concurrency:        16,
+				MultipartThreshold: 64 * mib,
+			},
+		},
+		{
+			name:         "DirectModeAndZeroThreshold",
+			mode:         cfg.TransferDirect,
+			concurrency:  32,
+			thresholdMiB: 0,
+			want: storage.CopierOpt{
+				Mode:               storage.CopyModeDirect,
+				Concurrency:        32,
+				MultipartThreshold: 0,
+			},
+		},
+		{
+			name:         "StreamingMode",
+			mode:         cfg.TransferStreaming,
+			concurrency:  8,
+			thresholdMiB: 500,
+			want: storage.CopierOpt{
+				Mode:               storage.CopyModeStreaming,
+				Concurrency:        8,
+				MultipartThreshold: 500 * mib,
+			},
+		},
+		{
+			name:    "InvalidModeReturnsError",
+			mode:    "bogus",
+			wantErr: "unsupported copy mode",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := cfg.New()
+			params.Transfer.Mode.Val = tt.mode
+			params.Transfer.Concurrency.Val = tt.concurrency
+			params.Transfer.MultipartCopyThresholdMiB.Val = tt.thresholdMiB
+
+			got, err := backupCopierOpt(params)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestNewBackupCopier(t *testing.T) {
+	localSrc, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
+	localDest, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		mode string
+	}{
+		{name: "DefaultAuto", mode: ""},
+		{name: "Auto", mode: cfg.TransferAuto},
+		{name: "Direct", mode: cfg.TransferDirect},
+		{name: "Streaming", mode: cfg.TransferStreaming},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := cfg.New()
+			params.Transfer.Mode.Val = tt.mode
+			params.Transfer.Concurrency.Val = 8
+			params.Transfer.MultipartCopyThresholdMiB.Val = 64
+
+			cp, err := newBackupCopier(params, localSrc, localDest)
+			require.NoError(t, err)
+			assert.NotNil(t, cp)
+		})
+	}
 }
 
 // errorSeq fails the listing on its first iteration, standing in for listing
