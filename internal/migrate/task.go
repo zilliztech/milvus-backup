@@ -8,7 +8,6 @@ import (
 
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/log"
@@ -77,23 +76,23 @@ func (s uploadStage) phase() string {
 	}
 }
 
-type uploadTask struct {
-	logger    *zap.Logger
-	src       storage.Client
-	srcPrefix string
-	sem       *semaphore.Weighted
-	staging   task.SlotReader[stagingTarget]
+type copierFactory func(src, dest storage.Client, opt storage.CopierOpt) (storage.Copier, error)
 
-	copyTask   atomic.Pointer[storage.CopyPrefixTask]
+type uploadTask struct {
+	logger      *zap.Logger
+	src         storage.Client
+	srcPrefix   string
+	concurrency int
+	newCopier   copierFactory
+	staging     task.SlotReader[stagingTarget]
+
+	copied     atomic.Int64
 	discovered atomic.Int64
 	stage      atomic.Uint32
 }
 
 func (t *uploadTask) Meter() task.Meter {
-	var done int64
-	if cp := t.copyTask.Load(); cp != nil {
-		done = cp.Copied()
-	}
+	done := t.copied.Load()
 	stage := uploadStage(t.stage.Load())
 	exact := stage >= uploadStageUploading
 	total := max(t.discovered.Load(), done)
@@ -108,7 +107,7 @@ func (t *uploadTask) Meter() task.Meter {
 }
 
 func (t *uploadTask) reset() {
-	t.copyTask.Store(nil)
+	t.copied.Store(0)
 	t.discovered.Store(0)
 	t.stage.Store(uint32(uploadStageListing))
 }
@@ -121,17 +120,22 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 		return fmt.Errorf("migrate: upload %w", err)
 	}
 
-	t.logger.Info("copy backup to cloud")
-	cpTask := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{
-		Src:        t.src,
-		Dest:       target.cli,
-		SrcPrefix:  t.srcPrefix,
-		DestPrefix: target.uploadPath,
-		Sem:        t.sem,
-		Streaming:  true,
+	newCopier := t.newCopier
+	if newCopier == nil {
+		newCopier = storage.NewCopier
+	}
+	// The cloud staging volume uses Zilliz-owned temporary credentials that
+	// cannot read the source bucket, so migration always streams through this
+	// process.
+	cp, err := newCopier(t.src, target.cli, storage.CopierOpt{
+		Mode:        storage.CopyModeStreaming,
+		Concurrency: t.concurrency,
 	})
-	t.copyTask.Store(cpTask)
+	if err != nil {
+		return fmt.Errorf("migrate: new copier %w", err)
+	}
 
+	t.logger.Info("copy backup to cloud")
 	var expected map[string]int64
 	g, subCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
@@ -140,7 +144,7 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 		return scanErr
 	})
 	g.Go(func() error {
-		if err := cpTask.Execute(subCtx); err != nil {
+		if err := cp.CopyPrefix(subCtx, t.srcPrefix, target.uploadPath, storage.WithCopied(&t.copied)); err != nil {
 			return fmt.Errorf("migrate: copy to cloud %w", err)
 		}
 		return nil
@@ -172,7 +176,7 @@ func (t *uploadTask) scanExpected(ctx context.Context, destPrefix string) (map[s
 		if err != nil {
 			return nil, fmt.Errorf("migrate: build expected %w", err)
 		}
-		if attr.IsEmpty() && strings.HasSuffix(attr.Key, "/") {
+		if attr.IsDirPlaceholder() {
 			continue
 		}
 		destKey := strings.Replace(attr.Key, t.srcPrefix, destPrefix, 1)
@@ -224,6 +228,7 @@ type PlanArgs struct {
 	JobIDOut      task.SlotWriter[string]
 
 	newVolumeStorage volumeStorageFactory
+	newCopier        copierFactory
 }
 
 // Plan builds the 3-leaf serial task node (apply-volume -> upload -> start-migrate)
@@ -234,7 +239,10 @@ func Plan(args PlanArgs) task.Node {
 	if newStorage == nil {
 		newStorage = newVolumeStorage
 	}
-	concurrency := max(args.Concurrency, 1)
+	newCopier := args.newCopier
+	if newCopier == nil {
+		newCopier = storage.NewCopier
+	}
 
 	vol := newVolume(args.ClusterID, args.TaskID, args.CloudCli)
 	staging := task.NewSlot[stagingTarget]("staging-volume")
@@ -246,11 +254,12 @@ func Plan(args PlanArgs) task.Node {
 			out:        staging.Writer(),
 		}),
 		task.Leaf("upload", &uploadTask{
-			logger:    logger,
-			src:       args.BackupStorage,
-			srcPrefix: args.BackupDir,
-			sem:       semaphore.NewWeighted(int64(concurrency)),
-			staging:   staging.Reader(),
+			logger:      logger,
+			src:         args.BackupStorage,
+			srcPrefix:   args.BackupDir,
+			concurrency: args.Concurrency,
+			newCopier:   newCopier,
+			staging:     staging.Reader(),
 		}),
 		task.Leaf("start-migrate", &startMigrateTask{
 			logger:    logger,

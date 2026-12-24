@@ -23,6 +23,18 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
+type fakeCopier struct {
+	copyPrefixFn func(ctx context.Context, srcPrefix, destPrefix string, opts ...storage.CopyOpt) error
+}
+
+func (f *fakeCopier) CopyObjects(context.Context, []storage.CopyAttr, ...storage.CopyOpt) error {
+	return errors.New("unexpected CopyObjects call")
+}
+
+func (f *fakeCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...storage.CopyOpt) error {
+	return f.copyPrefixFn(ctx, srcPrefix, destPrefix, opts...)
+}
+
 func TestUploadTaskMeterPhases(t *testing.T) {
 	ut := &uploadTask{logger: log.L()}
 	assert.Equal(t, task.Meter{
@@ -33,20 +45,30 @@ func TestUploadTaskMeterPhases(t *testing.T) {
 		Phase:      "listing objects",
 	}, ut.Meter())
 
+	ut.copied.Store(512)
+	assert.Equal(t, task.Meter{
+		Unit:       task.UnitBytes,
+		Done:       512,
+		Total:      512,
+		TotalExact: false,
+		Phase:      "listing objects",
+	}, ut.Meter())
+
 	ut.discovered.Store(1024)
 	ut.stage.Store(uint32(uploadStageUploading))
 	assert.Equal(t, task.Meter{
 		Unit:       task.UnitBytes,
-		Done:       0,
+		Done:       512,
 		Total:      1024,
 		TotalExact: true,
 		Phase:      "uploading",
 	}, ut.Meter())
 
+	ut.copied.Store(1024)
 	ut.stage.Store(uint32(uploadStageVerifying))
 	assert.Equal(t, task.Meter{
 		Unit:       task.UnitBytes,
-		Done:       0,
+		Done:       1024,
 		Total:      1024,
 		TotalExact: true,
 		Phase:      "verifying",
@@ -226,6 +248,178 @@ func TestMigratePlanExecution(t *testing.T) {
 
 		runErr := tree.Run(context.Background())
 		require.ErrorContains(t, runErr, "verify copy to cloud")
+		assert.False(t, migrateCalled.Load())
+
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, task.StateFailed, snap.Children[1].State)
+		assert.Equal(t, task.StatePending, snap.Children[2].State)
+	})
+
+	t.Run("ConfiguresStreamingCopierWithConcurrency", func(t *testing.T) {
+		src := storagetest.NewMockClient(t)
+		dest := storagetest.NewMockClient(t)
+		src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: "root/backup1/meta/", Length: 0},
+				{Key: "root/backup1/meta/full_meta.json", Length: 12},
+			})).Once()
+		dest.EXPECT().NewObjectIter(mock.Anything, "upload/task-1/", true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: "upload/task-1/meta/full_meta.json", Length: 12},
+			})).Once()
+
+		cloudCli := &fakeCloudClient{
+			applyFn: func(context.Context, string, string) (*cloud.ApplyVolumeResp, error) {
+				resp := volumeResp(1, time.Now().Add(time.Hour))
+				resp.UploadPath = "upload/task-1/"
+				resp.VolumeName = "vol-1"
+				return resp, nil
+			},
+			migrateFn: func(context.Context, cloud.Source, cloud.Destination) (string, error) {
+				return "job-7", nil
+			},
+		}
+
+		var gotOpt storage.CopierOpt
+		var gotSrcPrefix, gotDestPrefix string
+		cloudJobID := task.NewSlot[string]("cloud-job-id")
+		tree, err := task.NewTree(Plan(PlanArgs{
+			TaskID:        "task-1",
+			BackupName:    "backup1",
+			ClusterID:     "cluster-1",
+			CloudCli:      cloudCli,
+			BackupStorage: src,
+			BackupDir:     "root/backup1/",
+			Concurrency:   7,
+			JobIDOut:      cloudJobID.Writer(),
+			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+				return dest, nil
+			},
+			newCopier: func(gotSrc, gotDest storage.Client, opt storage.CopierOpt) (storage.Copier, error) {
+				assert.Same(t, src, gotSrc)
+				assert.Same(t, dest, gotDest)
+				gotOpt = opt
+				return &fakeCopier{
+					copyPrefixFn: func(_ context.Context, srcPrefix, destPrefix string, opts ...storage.CopyOpt) error {
+						gotSrcPrefix = srcPrefix
+						gotDestPrefix = destPrefix
+						var co storage.CopyOptions
+						for _, fn := range opts {
+							if fn != nil {
+								fn(&co)
+							}
+						}
+						require.NotNil(t, co.Copied)
+						co.Copied.Add(12)
+						return nil
+					},
+				}, nil
+			},
+		}))
+		require.NoError(t, err)
+
+		require.NoError(t, tree.Run(context.Background()))
+		assert.Equal(t, storage.CopierOpt{
+			Mode:        storage.CopyModeStreaming,
+			Concurrency: 7,
+		}, gotOpt)
+		assert.Equal(t, "root/backup1/", gotSrcPrefix)
+		assert.Equal(t, "upload/task-1/", gotDestPrefix)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateSucceeded, snap.State)
+		require.NotNil(t, snap.Meter)
+		assert.EqualValues(t, 12, snap.Meter.Done)
+		assert.EqualValues(t, 12, snap.Meter.Total)
+		assert.True(t, snap.Meter.TotalExact)
+	})
+
+	t.Run("NewCopierFailureShortCircuitsStartMigrate", func(t *testing.T) {
+		var migrateCalled atomic.Bool
+		cloudCli := &fakeCloudClient{
+			applyFn: func(context.Context, string, string) (*cloud.ApplyVolumeResp, error) {
+				resp := volumeResp(1, time.Now().Add(time.Hour))
+				resp.UploadPath = "upload/task-1/"
+				resp.VolumeName = "vol-1"
+				return resp, nil
+			},
+			migrateFn: func(context.Context, cloud.Source, cloud.Destination) (string, error) {
+				migrateCalled.Store(true)
+				return "job-1", nil
+			},
+		}
+
+		tree, err := task.NewTree(Plan(PlanArgs{
+			TaskID:        "task-1",
+			BackupName:    "backup1",
+			ClusterID:     "cluster-1",
+			CloudCli:      cloudCli,
+			BackupStorage: storagetest.NewMockClient(t),
+			BackupDir:     "root/backup1/",
+			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+				return storagetest.NewMockClient(t), nil
+			},
+			newCopier: func(storage.Client, storage.Client, storage.CopierOpt) (storage.Copier, error) {
+				return nil, errors.New("copier init failed")
+			},
+		}))
+		require.NoError(t, err)
+
+		runErr := tree.Run(context.Background())
+		require.ErrorContains(t, runErr, "new copier")
+		require.ErrorContains(t, runErr, "copier init failed")
+		assert.False(t, migrateCalled.Load())
+
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, task.StateFailed, snap.Children[1].State)
+		assert.Equal(t, task.StatePending, snap.Children[2].State)
+	})
+
+	t.Run("CopyFailureSkipsVerifyAndShortCircuitsStartMigrate", func(t *testing.T) {
+		src := storagetest.NewMockClient(t)
+		dest := storagetest.NewMockClient(t)
+		src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
+			Return(storagetest.NewMockObjectIterator(nil)).Maybe()
+
+		var migrateCalled atomic.Bool
+		cloudCli := &fakeCloudClient{
+			applyFn: func(context.Context, string, string) (*cloud.ApplyVolumeResp, error) {
+				resp := volumeResp(1, time.Now().Add(time.Hour))
+				resp.UploadPath = "upload/task-1/"
+				resp.VolumeName = "vol-1"
+				return resp, nil
+			},
+			migrateFn: func(context.Context, cloud.Source, cloud.Destination) (string, error) {
+				migrateCalled.Store(true)
+				return "job-1", nil
+			},
+		}
+
+		tree, err := task.NewTree(Plan(PlanArgs{
+			TaskID:        "task-1",
+			BackupName:    "backup1",
+			ClusterID:     "cluster-1",
+			CloudCli:      cloudCli,
+			BackupStorage: src,
+			BackupDir:     "root/backup1/",
+			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+				return dest, nil
+			},
+			newCopier: func(storage.Client, storage.Client, storage.CopierOpt) (storage.Copier, error) {
+				return &fakeCopier{
+					copyPrefixFn: func(context.Context, string, string, ...storage.CopyOpt) error {
+						return errors.New("stream upload failed")
+					},
+				}, nil
+			},
+		}))
+		require.NoError(t, err)
+
+		runErr := tree.Run(context.Background())
+		require.ErrorContains(t, runErr, "copy to cloud")
+		require.ErrorContains(t, runErr, "stream upload failed")
 		assert.False(t, migrateCalled.Load())
 
 		snap := tree.Snapshot()
