@@ -13,12 +13,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 type twoPCHarness struct {
@@ -406,7 +406,9 @@ func TestTwoPCResumeRetainsStagedBinlogs(t *testing.T) {
 	im.args.milvusRootPath = t.TempDir()
 	im.args.backupStorage = newTestStorageClient(t, cfg.ProviderLocal)
 	im.args.milvusStorage = newTestStorageClient(t, cfg.ProviderLocal)
-	im.args.copySem = semaphore.NewWeighted(1)
+	copier, err := storage.NewCopier(im.args.backupStorage, im.args.milvusStorage, storage.CopierOpt{Concurrency: 1})
+	require.NoError(t, err)
+	im.args.copier = copier
 	src := filepath.Join(im.args.backupDir, "insert")
 	require.NoError(t, os.Mkdir(src, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(src, "log"), []byte("binlog"), 0o644))

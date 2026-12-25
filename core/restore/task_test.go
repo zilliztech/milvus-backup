@@ -725,3 +725,67 @@ func TestNewTaskChecksEffectiveTargetsBeforeRegistration(t *testing.T) {
 		})
 	}
 }
+
+func TestNewTask_StagingCopier(t *testing.T) {
+	newBinlogArgs := func(store *jobstate.Store, mode string, metaOnly bool, backupCli, milvusCli storage.Client) TaskArgs {
+		params := cfg.New()
+		if mode != "" {
+			params.Transfer.Mode.Val = mode
+		}
+		return TaskArgs{
+			TaskID:        "job-copier",
+			Backup:        &backuppb.BackupInfo{Name: "bak1", Format: meta.FormatBinlog},
+			Plan:          &Plan{},
+			Option:        &Option{MetaOnly: metaOnly},
+			Params:        params,
+			BackupDir:     "backup/bak1/",
+			BackupStorage: backupCli,
+			MilvusStorage: milvusCli,
+			Store:         store,
+		}
+	}
+
+	shared := newTestStorageClient(t, cfg.ProviderMinio, "shared-bucket")
+	otherBucket := newTestStorageClient(t, cfg.ProviderMinio, "milvus-bucket")
+	localCli := newTestStorageClient(t, cfg.ProviderLocal)
+
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		metaOnly   bool
+		backupCli  storage.Client
+		milvusCli  storage.Client
+		wantCopier bool
+	}{
+		{name: "InPlaceAutoSkipsCopier", backupCli: shared, milvusCli: shared, wantCopier: false},
+		{name: "StreamingBuildsCopier", mode: cfg.TransferStreaming, backupCli: shared, milvusCli: shared, wantCopier: true},
+		{name: "CrossBucketAutoBuildsCopier", backupCli: shared, milvusCli: otherBucket, wantCopier: true},
+		{name: "MetaOnlySkipsCopierAcrossIncompatibleDirect", mode: cfg.TransferDirect, metaOnly: true, backupCli: localCli, milvusCli: otherBucket, wantCopier: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := NewTask(t.Context(), newBinlogArgs(jobstate.NewStore(), tc.mode, tc.metaOnly, tc.backupCli, tc.milvusCli))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCopier, task.copier != nil)
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		backupCli storage.Client
+		milvusCli storage.Client
+		wantErr   string
+	}{
+		{name: "InvalidTransferMode", mode: "bogus", backupCli: localCli, milvusCli: localCli, wantErr: "restore: parse transfer mode"},
+		{name: "IncompatibleDirect", mode: cfg.TransferDirect, backupCli: localCli, milvusCli: otherBucket, wantErr: "restore: create storage copier"},
+	} {
+		t.Run(tc.name+"FailsBeforeRegistration", func(t *testing.T) {
+			store := jobstate.NewStore()
+			task, err := NewTask(t.Context(), newBinlogArgs(store, tc.mode, false, tc.backupCli, tc.milvusCli))
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, task)
+			_, lookupErr := store.GetRestoreTask("job-copier")
+			assert.ErrorIs(t, lookupErr, jobstate.ErrTaskNotFound)
+		})
+	}
+}

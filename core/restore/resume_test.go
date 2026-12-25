@@ -30,6 +30,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
 	"github.com/zilliztech/milvus-backup/internal/snapshotsource"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 // Serve the resumed plan over a new gRPC connection using the same expectations.
@@ -612,4 +613,126 @@ func TestColdCleanupRejectsInvalidStagingBeforeDeletingFiles(t *testing.T) {
 	for _, dir := range dirs {
 		assert.FileExists(t, filepath.Join(root, dir, "data"))
 	}
+}
+
+func TestResumeStagedBinlogRestore(t *testing.T) {
+	backupRoot, milvusRoot := t.TempDir(), t.TempDir()
+	dirA := filepath.Join(backupRoot, "binlogs/part_a") + "/"
+	dirB := filepath.Join(backupRoot, "binlogs/part_b") + "/"
+	require.NoError(t, os.MkdirAll(dirA, 0o755))
+	require.NoError(t, os.MkdirAll(dirB, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dirA, "a.bin"), []byte("payload-a"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dirB, "b.bin"), []byte("payload-b"), 0o644))
+
+	mockClient := milvus.NewMockGrpc(t)
+	params := resumeTestConfig(t, mockClient)
+	params.Transfer.Mode.Val = cfg.TransferStreaming
+	params.Transfer.Concurrency.Val = 2
+	params.Restore.Concurrency.ImportJobs.Val = 1
+	params.Restore.Concurrency.Collections.Val = 1
+	params.Backup.Storage.Provider.Val = cfg.ProviderLocal
+	params.Backup.Storage.RootPath.Val = backupRoot
+	params.Milvus.Storage.Provider.Val = cfg.ProviderLocal
+	params.Milvus.Storage.RootPath.Val = milvusRoot
+	params.Milvus.Storage.LocalPath.Val = milvusRoot
+
+	store := jobstate.NewStore()
+	tr, err := store.AddRestoreTask("job", true)
+	require.NoError(t, err)
+	target := collref.New("db", "coll")
+	coll := tr.NewCollTracker(target, 2)
+	opt := &Option{SkipCreateCollection: true, EnableResume: true}
+	ddl := newCollDDLTask("job", opt, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, mockClient, coll.DDL())
+
+	mockClient.EXPECT().DescribeCollection(mock.Anything, "db", "coll").
+		Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100, Status: &commonpb.Status{}}, nil).Once()
+	// First leveled batch submits and fails during poll; L0 batch has not staged or submitted yet.
+	mockClient.EXPECT().BulkInsert(mock.Anything, mock.MatchedBy(func(in milvus.GrpcBulkInsertInput) bool {
+		return len(in.Paths) > 0 && filepath.Base(filepath.Clean(in.Paths[0])) == "part_a"
+	})).RunAndReturn(func(_ context.Context, in milvus.GrpcBulkInsertInput) (int64, error) {
+		data, readErr := os.ReadFile(filepath.Join(in.Paths[0], "a.bin"))
+		assert.NoError(t, readErr)
+		assert.Equal(t, "payload-a", string(data))
+		return 1, nil
+	}).Once()
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(1)).Return(nil, assert.AnError).Once()
+
+	require.True(t, tr.Start())
+	{
+		backupCli, err := storage.NewClient(t.Context(), storage.BackupStorageConfig(params))
+		require.NoError(t, err)
+		milvusCli, err := storage.NewMilvusStorage(t.Context(), params)
+		require.NoError(t, err)
+		copier, err := newStagingCopier(params.Transfer, storage.CopyModeStreaming, backupCli, milvusCli)
+		require.NoError(t, err)
+
+		original := &Task{
+			tracker:       tr,
+			copyMode:      storage.CopyModeStreaming,
+			copier:        copier,
+			args:          TaskArgs{TaskID: "job", Params: params, BackupDir: backupRoot + "/", Option: opt, BackupStorage: backupCli, MilvusStorage: milvusCli},
+			grpc:          mockClient,
+			bulkInsertSem: semaphore.NewWeighted(1),
+			logger:        zap.NewNop(),
+			collTargets:   []collTarget{{target: target, collBackup: ddl.collBackup}},
+		}
+		require.True(t, original.needStaging())
+		planner := &grpcImportPlanner{args: original.newImportTaskArgs(original.collTargets[0], coll)}
+		plan := &collBinlogTask{
+			ddl:    ddl,
+			sem:    original.bulkInsertSem,
+			logger: original.logger,
+			parts: []partBinlogTasks{{
+				leveled: planner.planTasks("p1", []dirGroup{{dirs: []partitionDir{{insertLogDir: dirA, size: 1}}}}),
+				l0:      planner.planTasks("p1", []dirGroup{{isL0: true, dirs: []partitionDir{{insertLogDir: dirB, size: 1}}}}),
+			}},
+		}
+		tr.SavePlan(original.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
+		execErr := plan.Execute(t.Context())
+		require.ErrorIs(t, execErr, assert.AnError)
+		tr.SetFail(execErr)
+	}
+
+	// Resume rebuilds the storage clients and storage.Copier, adopts batch 1, and stages + submits batch 2.
+	complete := &milvuspb.GetImportStateResponse{Status: &commonpb.Status{}, State: commonpb.ImportState_ImportCompleted}
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(1)).Return(complete, nil).Once()
+	mockClient.EXPECT().BulkInsert(mock.Anything, mock.MatchedBy(func(in milvus.GrpcBulkInsertInput) bool {
+		return len(in.Paths) > 0 && filepath.Base(filepath.Clean(in.Paths[0])) == "part_b"
+	})).RunAndReturn(func(_ context.Context, in milvus.GrpcBulkInsertInput) (int64, error) {
+		data, readErr := os.ReadFile(filepath.Join(in.Paths[0], "b.bin"))
+		assert.NoError(t, readErr)
+		assert.Equal(t, "payload-b", string(data))
+		return 2, nil
+	}).Once()
+	mockClient.EXPECT().GetBulkInsertState(mock.Anything, int64(2)).Return(complete, nil).Once()
+
+	require.NoError(t, Resume(t.Context(), store, "job"))
+	done := waitForResumedTask(t, store, "job")
+	require.Equal(t, jobstate.RestoreStateSuccess, done.State, done.ErrorMessage)
+
+	leftovers, err := filepath.Glob(filepath.Join(milvusRoot, "restore-temp-*"))
+	require.NoError(t, err)
+	assert.Empty(t, leftovers, "staged temp directories must be cleaned after resumed imports complete")
+}
+
+func TestRebuildRejectsInvalidOrIncompatibleTransferMode(t *testing.T) {
+	t.Run("InvalidTransferMode", func(t *testing.T) {
+		task := newSelectPlanTask(t, meta.FormatBinlog, StrategyPerSeg, true)
+		task.args.Params.Transfer.Mode.Val = "bogus"
+		err := task.rebuild(t.Context(), task.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
+		require.ErrorContains(t, err, "restore: parse transfer mode")
+	})
+
+	t.Run("IncompatibleDirectMode", func(t *testing.T) {
+		task := newSelectPlanTask(t, meta.FormatBinlog, StrategyPerSeg, true)
+		task.args.Params.Transfer.Mode.Val = cfg.TransferDirect
+		task.args.Params.Backup.Storage.Provider.Val = cfg.ProviderLocal
+		task.args.Params.Milvus.Storage.Provider.Val = cfg.ProviderMinio
+		task.args.Params.Milvus.Storage.Address.Val = "localhost"
+		task.args.Params.Milvus.Storage.Port.Val = 9000
+		task.args.Params.Milvus.Storage.Region.Val = "us-east-1"
+		task.args.Params.Milvus.Storage.BucketName.Val = "milvus"
+		err := task.rebuild(t.Context(), task.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
+		require.ErrorContains(t, err, "restore: create storage copier")
+	})
 }

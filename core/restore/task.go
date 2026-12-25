@@ -144,9 +144,11 @@ type Task struct {
 	// snapshot format.
 	snapshotSource snapshotsource.Source
 
-	// streaming is decided once: it depends on the transfer policy and the two
-	// backends, none of which vary per collection.
-	streaming bool
+	// copyMode is parsed once from the transfer policy for binlog restores.
+	copyMode storage.CopyMode
+	// copier stages binlogs from BackupStorage into MilvusStorage under a
+	// shared concurrency budget when staging is needed.
+	copier storage.Copier
 
 	grpc    milvus.Grpc
 	restful milvus.Restful
@@ -158,7 +160,6 @@ type Task struct {
 	// best-effort 2.6 replication probe; zero uses the default.
 	replicateProbeTimeout time.Duration
 
-	copySem       *semaphore.Weighted
 	bulkInsertSem *semaphore.Weighted
 
 	// tracker is the job's write handle on the job state store, minted at
@@ -191,7 +192,6 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 
 		format: format,
 
-		copySem:       semaphore.NewWeighted(int64(args.Params.Transfer.Concurrency.Val)),
 		bulkInsertSem: semaphore.NewWeighted(int64(args.Params.Restore.Concurrency.ImportJobs.Val)),
 
 		logger: logger,
@@ -221,11 +221,14 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 			zap.Bool("external_spec_set", source.ExternalSpec != ""),
 			zap.Bool("source_sas_set", source.SourceSASSet))
 	} else {
-		task.streaming = storage.UseStreaming(args.Params.Transfer.Mode.Val,
-			args.BackupStorage.Config(), args.MilvusStorage.Config())
+		mode, err := storage.ParseCopyMode(args.Params.Transfer.Mode.Val)
+		if err != nil {
+			return nil, fmt.Errorf("restore: parse transfer mode: %w", err)
+		}
+		task.copyMode = mode
 		logger.Info("resolved transfer mode",
-			zap.String("transfer_mode", args.Params.Transfer.Mode.Val),
-			zap.Bool("streaming", task.streaming))
+			zap.String("transfer_mode", mode.String()),
+			zap.Bool("staging", task.needStaging()))
 	}
 
 	task.collTargets = task.collectionTargets(args.Backup)
@@ -235,6 +238,15 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 			return nil, fmt.Errorf("%w %s", ErrDuplicateTarget, coll.target)
 		}
 		seen[coll.target] = true
+	}
+
+	metaOnly := args.Option != nil && args.Option.MetaOnly
+	if format == meta.FormatBinlog && !metaOnly && task.needStaging() {
+		copier, err := newStagingCopier(args.Params.Transfer, task.copyMode, args.BackupStorage, args.MilvusStorage)
+		if err != nil {
+			return nil, err
+		}
+		task.copier = copier
 	}
 
 	enableResume := args.Option != nil && args.Option.EnableResume
