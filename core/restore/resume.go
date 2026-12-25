@@ -41,7 +41,7 @@ func (t *Task) savedPlan(plan tasklet.Tasklet) *restoreplan.Plan {
 		BackupDir:      t.args.BackupDir,
 		Option:         opt,
 		SnapshotSource: t.snapshotSource,
-		Streaming:      t.streaming,
+		Streaming:      t.copyMode == storage.CopyModeStreaming,
 	}
 	switch plan := plan.(type) {
 	case *restoreSnapPlan:
@@ -110,9 +110,7 @@ func Resume(ctx context.Context, store *jobstate.Store, id string) error {
 			},
 			tracker:        tracker,
 			snapshotSource: p.SnapshotSource,
-			streaming:      p.Streaming,
 			logger:         log.With(zap.String("task_id", id)),
-			copySem:        semaphore.NewWeighted(int64(config.Transfer.Concurrency.Val)),
 			bulkInsertSem:  semaphore.NewWeighted(int64(config.Restore.Concurrency.ImportJobs.Val)),
 		}
 		_, _ = task.run(ctx, p)
@@ -137,7 +135,18 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 	imp := &importSnapPlan{limit: limit, logger: t.logger}
 	switch p.Strategy {
 	case StrategyPerSeg, StrategyMergedSeg:
-		var err error
+		if t.args.Params == nil {
+			t.args.Params = &cfg.Config{
+				Milvus:   p.Milvus,
+				Backup:   p.Backup,
+				Transfer: p.Transfer,
+				Restore:  p.Restore,
+			}
+		}
+		mode, err := storage.ParseCopyMode(t.args.Params.Transfer.Mode.Val)
+		if err != nil {
+			return fmt.Errorf("restore: parse transfer mode: %w", err)
+		}
 		t.args.BackupStorage, err = storage.NewClient(ctx, storage.BackupStorageConfig(t.args.Params))
 		if err != nil {
 			return err
@@ -145,6 +154,17 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 		t.args.MilvusStorage, err = storage.NewMilvusStorage(ctx, t.args.Params)
 		if err != nil {
 			return err
+		}
+		if mode == storage.CopyModeAuto && p.Streaming &&
+			storage.SameBackend(t.args.BackupStorage.Config(), t.args.MilvusStorage.Config()) {
+			mode = storage.CopyModeStreaming
+		}
+		t.copyMode = mode
+		if t.needStaging() {
+			t.copier, err = newStagingCopier(t.args.Params.Transfer, mode, t.args.BackupStorage, t.args.MilvusStorage)
+			if err != nil {
+				return err
+			}
 		}
 		t.plan = binlog
 	case StrategyRestoreSnap:

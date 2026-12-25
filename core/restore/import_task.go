@@ -11,7 +11,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/core/tasklet"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
@@ -42,12 +41,12 @@ type importTaskArgs struct {
 
 	// staging reports whether import jobs copy the backup's data into the
 	// target's storage first. The decision's inputs — both storages and the
-	// streaming flag — are job-level invariants, so the plan makes it once and
+	// transfer mode — are job-level invariants, so the plan makes it once and
 	// the tasks below only read it.
 	staging       bool
 	backupDir     string
 	backupStorage storage.Client
-	copySem       *semaphore.Weighted
+	copier        storage.Copier
 
 	keepTempFiles bool
 	// maxSegsPerImportJob caps how many dirs one import task carries, because

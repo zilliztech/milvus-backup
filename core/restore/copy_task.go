@@ -2,18 +2,42 @@ package restore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 )
+
+const _mib = 1 << 20
+
+func stagingCopierOpt(transfer cfg.TransferConfig, mode storage.CopyMode) storage.CopierOpt {
+	var threshold int64
+	if mb := transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
+		threshold = mb * _mib
+	}
+
+	return storage.CopierOpt{
+		Mode:               mode,
+		Concurrency:        transfer.Concurrency.Val,
+		MultipartThreshold: threshold,
+	}
+}
+
+func newStagingCopier(transfer cfg.TransferConfig, mode storage.CopyMode, backupStorage, milvusStorage storage.Client) (storage.Copier, error) {
+	opt := stagingCopierOpt(transfer, mode)
+	copier, err := storage.NewCopier(backupStorage, milvusStorage, opt)
+	if err != nil {
+		return nil, fmt.Errorf("restore: create storage copier: %w", err)
+	}
+	return copier, nil
+}
 
 // copyTask stages binlog dirs from the backup storage into a temp dir on the
 // target Milvus storage, so the bulk insert API can read them. Each import
@@ -27,7 +51,7 @@ type copyTask struct {
 	tempDir string
 	job     *jobstate.RestoreJobTracker
 
-	sem *semaphore.Weighted
+	copier storage.Copier
 
 	keepTempFiles bool
 
@@ -51,9 +75,9 @@ func newCopyTask(args importTaskArgs) *copyTask {
 	return &copyTask{
 		src:       args.backupStorage,
 		dest:      args.milvusStorage,
+		copier:    args.copier,
 		backupDir: args.backupDir,
 		tempDir:   tempDir,
-		sem:       args.copySem,
 
 		keepTempFiles: args.keepTempFiles,
 
@@ -111,20 +135,15 @@ func (t *copyTask) Execute(ctx context.Context, dirs []partitionDir) ([]partitio
 }
 
 func (t *copyTask) copyPrefix(ctx context.Context, srcPrefix string) (string, error) {
-	dest := path.Join(t.tempDir, strings.Replace(srcPrefix, t.backupDir, "", 1)) + "/"
-	destKey := destKey(t.dest, t.milvusRootPath, dest)
-	opt := storage.CopyPrefixOpt{
-		Sem:        t.sem,
-		Src:        t.src,
-		Dest:       t.dest,
-		SrcPrefix:  srcPrefix,
-		DestPrefix: destKey,
-		Streaming:  true,
+	if t.copier == nil {
+		return "", errors.New("restore: storage copier is nil")
 	}
 
+	dest := path.Join(t.tempDir, strings.Replace(srcPrefix, t.backupDir, "", 1)) + "/"
+	destKey := destKey(t.dest, t.milvusRootPath, dest)
+
 	t.logger.Info("copy temporary restore file", zap.String("src", srcPrefix), zap.String("dest", destKey))
-	task := storage.NewCopyPrefixTask(opt)
-	if err := task.Execute(ctx); err != nil {
+	if err := t.copier.CopyPrefix(ctx, srcPrefix, destKey); err != nil {
 		return "", fmt.Errorf("restore: copy temporary restore file: %w", err)
 	}
 

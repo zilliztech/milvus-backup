@@ -13,6 +13,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/snapshotsource"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 // newSelectPlanTask builds a task whose plan selection sees the given format
@@ -347,21 +348,51 @@ func TestTask_selectPlan(t *testing.T) {
 
 func TestTask_needStaging(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		backupBucket string
-		milvusBucket string
-		streaming    bool
-		want         bool
+		name           string
+		backupProvider string
+		backupBucket   string
+		milvusBucket   string
+		mode           storage.CopyMode
+		want           bool
 	}{
-		{name: "SameBucketAndNotStreaming", backupBucket: "bucket", milvusBucket: "bucket", want: false},
-		{name: "DifferentBucket", backupBucket: "bucket", milvusBucket: "another", want: true},
-		{name: "StreamingForcesCopy", backupBucket: "bucket", milvusBucket: "bucket", streaming: true, want: true},
+		{
+			name:           "SameBackendSameBucketAuto",
+			backupProvider: cfg.ProviderMinio,
+			backupBucket:   "bucket",
+			milvusBucket:   "bucket",
+			mode:           storage.CopyModeAuto,
+			want:           false,
+		},
+		{
+			name:           "SameBackendSameBucketStreaming",
+			backupProvider: cfg.ProviderMinio,
+			backupBucket:   "bucket",
+			milvusBucket:   "bucket",
+			mode:           storage.CopyModeStreaming,
+			want:           true,
+		},
+		{
+			name:           "SameBackendDifferentBucket",
+			backupProvider: cfg.ProviderMinio,
+			backupBucket:   "bucket",
+			milvusBucket:   "another",
+			mode:           storage.CopyModeAuto,
+			want:           true,
+		},
+		{
+			name:           "DifferentBackendSameBucket",
+			backupProvider: cfg.ProviderS3,
+			backupBucket:   "bucket",
+			milvusBucket:   "bucket",
+			mode:           storage.CopyModeAuto,
+			want:           true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := newTestTask(t, false)
-			task.args.BackupStorage = newTestStorageClient(t, cfg.ProviderMinio, tc.backupBucket)
+			task.args.BackupStorage = newTestStorageClient(t, tc.backupProvider, tc.backupBucket)
 			task.args.MilvusStorage = newTestStorageClient(t, cfg.ProviderMinio, tc.milvusBucket)
-			task.streaming = tc.streaming
+			task.copyMode = tc.mode
 			assert.Equal(t, tc.want, task.needStaging())
 		})
 	}

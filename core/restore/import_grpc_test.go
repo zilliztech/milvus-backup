@@ -14,12 +14,12 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 func TestGRPCImportPlannerPlanTasks(t *testing.T) {
@@ -107,6 +107,8 @@ func newLocalGRPCTask(t *testing.T, enableResume, keepTempFiles bool) (*importVi
 
 	backupCli := newTestStorageClient(t, cfg.ProviderLocal)
 	milvusCli := newTestStorageClient(t, cfg.ProviderLocal)
+	copier, err := storage.NewCopier(backupCli, milvusCli, storage.CopierOpt{Concurrency: 4})
+	require.NoError(t, err)
 
 	mgr := jobstate.NewStore()
 	target := collref.New("db", "coll")
@@ -120,7 +122,7 @@ func newLocalGRPCTask(t *testing.T, enableResume, keepTempFiles bool) (*importVi
 		staging:         true,
 		backupDir:       backupRoot + "/",
 		backupStorage:   backupCli,
-		copySem:         semaphore.NewWeighted(4),
+		copier:          copier,
 		keepTempFiles:   keepTempFiles,
 		milvusStorage:   milvusCli,
 		milvusRootPath:  milvusRoot,

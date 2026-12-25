@@ -17,6 +17,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 // collTarget is one collection the restore task will land: the backup's view
@@ -144,9 +145,8 @@ func formatWord(format string) string {
 // directory two ways: the path milvus-backup reaches it at (rootPath) and the
 // path the Milvus process itself resolves (localPath, falling back to
 // rootPath). Whether the restore stages data is a job-level invariant — both
-// storages and the streaming flag are fixed for the whole job — so the
-// decision is made here, once per collection, and the import tasks only read
-// it.
+// storages and the transfer mode are fixed for the whole job — so the decision
+// is made here, once per collection, and the import tasks only read it.
 func (t *Task) newImportTaskArgs(tgt collTarget, jobs *jobstate.RestoreCollTracker) importTaskArgs {
 	milvusLocalPath := t.args.Params.Milvus.Storage.LocalPath.Val
 	if milvusLocalPath == "" {
@@ -167,7 +167,7 @@ func (t *Task) newImportTaskArgs(tgt collTarget, jobs *jobstate.RestoreCollTrack
 		staging:       t.needStaging(),
 		backupDir:     t.args.BackupDir,
 		backupStorage: t.args.BackupStorage,
-		copySem:       t.copySem,
+		copier:        t.copier,
 
 		keepTempFiles:       t.args.Params.Restore.KeepTempFiles.Val,
 		maxSegsPerImportJob: t.args.Params.Restore.MaxSegmentsPerImportJob.Val,
@@ -185,14 +185,16 @@ func (t *Task) newImportTaskArgs(tgt collTarget, jobs *jobstate.RestoreCollTrack
 }
 
 // needStaging decides whether the backup's data must be copied into the
-// target's storage before the import: when backup and target share bucket and
-// provider and the transfer is not streamed, Milvus imports the backup in
-// place. The inputs are job-level invariants, so the tasks below only read the
-// answer this computes once per collection.
+// target's storage before the import: when backup and target share the same
+// backend and bucket and the transfer mode is not streaming, Milvus imports
+// the backup in place. The inputs are job-level invariants, so the tasks
+// below only read the answer this computes once per collection.
 func (t *Task) needStaging() bool {
-	sameService := t.args.BackupStorage.Config().Bucket == t.args.MilvusStorage.Config().Bucket &&
-		t.args.BackupStorage.Config().Provider == t.args.MilvusStorage.Config().Provider
-	return !sameService || t.streaming
+	backupCfg := t.args.BackupStorage.Config()
+	milvusCfg := t.args.MilvusStorage.Config()
+	return !storage.SameBackend(backupCfg, milvusCfg) ||
+		backupCfg.Bucket != milvusCfg.Bucket ||
+		t.copyMode == storage.CopyModeStreaming
 }
 
 // mappedEZK resolves the EZK the target imports with: the option's mapping
