@@ -22,6 +22,20 @@ type MigrateRequest struct {
 	ClusterID  string
 }
 
+// PlanMigrate validates that the backup artifact's metadata is readable and
+// builds its migration task tree without executing or registering it.
+func PlanMigrate(ctx context.Context, params *cfg.Config, req MigrateRequest) (*task.Tree, error) {
+	cloudCli := cloud.NewClient(params.Cloud.Endpoint.Val, params.Cloud.APIKey.Val)
+
+	backupStorage, err := storage.NewBackupStorage(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
+	tree, _, err := planMigrate(ctx, cloudCli, backupStorage, params, req)
+	return tree, err
+}
+
 // StartMigrate validates that the backup artifact's metadata is readable,
 // builds its migration task tree, and submits it to mgr. Admission runs on ctx
 // so a wrong root path, corrupted backup, or canceled caller fails before any
@@ -38,10 +52,10 @@ func StartMigrate(ctx context.Context, params *cfg.Config, mgr *task.Manager, re
 	return startMigrate(ctx, mgr, cloudCli, backupStorage, params, req)
 }
 
-func startMigrate(ctx context.Context, mgr *task.Manager, cloudCli cloud.Client, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (task.SlotReader[string], error) {
+func planMigrate(ctx context.Context, cloudCli cloud.Client, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (*task.Tree, task.SlotReader[string], error) {
 	backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, req.BackupName)
 	if _, err := meta.Read(ctx, backupStorage, backupDir); err != nil {
-		return task.SlotReader[string]{}, fmt.Errorf("app: read backup info: %w", err)
+		return nil, task.SlotReader[string]{}, fmt.Errorf("app: read backup info: %w", err)
 	}
 
 	cloudJobID := task.NewSlot[string]("cloud-job-id")
@@ -56,12 +70,21 @@ func startMigrate(ctx context.Context, mgr *task.Manager, cloudCli cloud.Client,
 		JobIDOut:      cloudJobID.Writer(),
 	}))
 	if err != nil {
-		return task.SlotReader[string]{}, fmt.Errorf("app: build migrate task tree: %w", err)
+		return nil, task.SlotReader[string]{}, fmt.Errorf("app: build migrate task tree: %w", err)
+	}
+
+	return tree, cloudJobID.Reader(), nil
+}
+
+func startMigrate(ctx context.Context, mgr *task.Manager, cloudCli cloud.Client, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (task.SlotReader[string], error) {
+	tree, cloudJobID, err := planMigrate(ctx, cloudCli, backupStorage, params, req)
+	if err != nil {
+		return task.SlotReader[string]{}, err
 	}
 
 	if err := mgr.Submit(req.TaskID, tree, task.WithExclusiveKey("backup:"+req.BackupName)); err != nil {
 		return task.SlotReader[string]{}, fmt.Errorf("app: submit migrate task: %w", err)
 	}
 
-	return cloudJobID.Reader(), nil
+	return cloudJobID, nil
 }

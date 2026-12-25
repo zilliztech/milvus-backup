@@ -18,6 +18,7 @@ import (
 type options struct {
 	backupName string
 	clusterID  string
+	explain    bool
 }
 
 func (o *options) validate() error {
@@ -34,10 +35,22 @@ func (o *options) validate() error {
 func (o *options) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&o.backupName, "name", "n", "", "need to migrate backup name")
 	cmd.Flags().StringVarP(&o.clusterID, "cluster_id", "c", "", "target cluster id")
+	cmd.Flags().BoolVar(&o.explain, "explain", false, "print the execution plan without running the migration")
 }
 
 func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	ctx := context.Background()
+
+	if o.explain {
+		tree, err := app.PlanMigrate(ctx, params, app.MigrateRequest{
+			BackupName: o.backupName,
+			ClusterID:  o.clusterID,
+		})
+		if err != nil {
+			return fmt.Errorf("cmd: plan migrate backup: %w", err)
+		}
+		return ui.WritePlan(cmd.OutOrStdout(), tree.Snapshot())
+	}
 
 	mgr := task.DefaultManager()
 	taskID := uuid.NewString()

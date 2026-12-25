@@ -176,12 +176,14 @@ func TestMigratePlanExecution(t *testing.T) {
 		}
 
 		cloudJobID := task.NewSlot[string]("cloud-job-id")
+		src := storagetest.NewMockClient(t)
+		src.EXPECT().Config().Return(storage.Config{}).Maybe()
 		tree, err := task.NewTree(Plan(PlanArgs{
 			TaskID:        "task-1",
 			BackupName:    "backup1",
 			ClusterID:     "cluster-1",
 			CloudCli:      cloudCli,
-			BackupStorage: storagetest.NewMockClient(t),
+			BackupStorage: src,
 			BackupDir:     "root/backup1/",
 			JobIDOut:      cloudJobID.Writer(),
 		}))
@@ -259,6 +261,7 @@ func TestMigratePlanExecution(t *testing.T) {
 	t.Run("ConfiguresStreamingCopierWithConcurrency", func(t *testing.T) {
 		src := storagetest.NewMockClient(t)
 		dest := storagetest.NewMockClient(t)
+		src.EXPECT().Config().Return(storage.Config{}).Maybe()
 		src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
 			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
 				{Key: "root/backup1/meta/", Length: 0},
@@ -350,12 +353,14 @@ func TestMigratePlanExecution(t *testing.T) {
 			},
 		}
 
+		src := storagetest.NewMockClient(t)
+		src.EXPECT().Config().Return(storage.Config{}).Maybe()
 		tree, err := task.NewTree(Plan(PlanArgs{
 			TaskID:        "task-1",
 			BackupName:    "backup1",
 			ClusterID:     "cluster-1",
 			CloudCli:      cloudCli,
-			BackupStorage: storagetest.NewMockClient(t),
+			BackupStorage: src,
 			BackupDir:     "root/backup1/",
 			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
 				return storagetest.NewMockClient(t), nil
@@ -380,6 +385,7 @@ func TestMigratePlanExecution(t *testing.T) {
 	t.Run("CopyFailureSkipsVerifyAndShortCircuitsStartMigrate", func(t *testing.T) {
 		src := storagetest.NewMockClient(t)
 		dest := storagetest.NewMockClient(t)
+		src.EXPECT().Config().Return(storage.Config{}).Maybe()
 		src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
 			Return(storagetest.NewMockObjectIterator(nil)).Maybe()
 
@@ -426,5 +432,36 @@ func TestMigratePlanExecution(t *testing.T) {
 		assert.Equal(t, task.StateSucceeded, snap.Children[0].State)
 		assert.Equal(t, task.StateFailed, snap.Children[1].State)
 		assert.Equal(t, task.StatePending, snap.Children[2].State)
+	})
+
+	t.Run("DescribesPlannedLeaves", func(t *testing.T) {
+		s3Src := storagetest.NewMockClient(t)
+		s3Src.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderS3, Bucket: "my-bucket"}).Once()
+
+		tree, err := task.NewTree(Plan(PlanArgs{
+			BackupName:    "backup1",
+			ClusterID:     "in01-abc",
+			BackupStorage: s3Src,
+			BackupDir:     "root/backup1/",
+			Concurrency:   4,
+		}))
+		require.NoError(t, err)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, "migrate", snap.Name)
+		assert.Equal(t, task.KindSerial, snap.Kind)
+		assert.Equal(t, "backup=backup1", snap.Desc)
+		require.Len(t, snap.Children, 3)
+		assert.Equal(t, "cluster=in01-abc", snap.Children[0].Desc)
+		assert.Equal(t, "src=s3://my-bucket/root/backup1/, mode=streaming, concurrency=4", snap.Children[1].Desc)
+		assert.Equal(t, "cluster=in01-abc", snap.Children[2].Desc)
+
+		defaultTree, err := task.NewTree(Plan(PlanArgs{
+			BackupName: "backup1",
+			ClusterID:  "in01-abc",
+			BackupDir:  "root/backup1/",
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "src=root/backup1/, mode=streaming", defaultTree.Snapshot().Children[1].Desc)
 	})
 }

@@ -18,6 +18,17 @@ type DeleteBackupRequest struct {
 	BackupName string
 }
 
+// PlanDelete validates that the backup artifact's metadata is readable and
+// builds its deletion task tree without executing or registering it.
+func PlanDelete(ctx context.Context, params *cfg.Config, req DeleteBackupRequest) (*task.Tree, error) {
+	cli, err := storage.NewBackupStorage(ctx, params)
+	if err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+
+	return planDelete(ctx, cli, params.Backup.Storage.RootPath.Val, req.BackupName)
+}
+
 // StartDelete validates that the backup artifact's metadata is readable, builds
 // its deletion task tree, and submits it to mgr. Admission runs on ctx so a
 // wrong root path, corrupted backup, or canceled caller fails before anything
@@ -32,18 +43,27 @@ func StartDelete(ctx context.Context, params *cfg.Config, mgr *task.Manager, req
 	return startDelete(ctx, mgr, cli, params.Backup.Storage.RootPath.Val, req)
 }
 
-func startDelete(ctx context.Context, mgr *task.Manager, cli storage.Client, rootPath string, req DeleteBackupRequest) error {
-	backupDir := mpath.BackupDir(rootPath, req.BackupName)
+func planDelete(ctx context.Context, cli storage.Client, rootPath, backupName string) (*task.Tree, error) {
+	backupDir := mpath.BackupDir(rootPath, backupName)
 	if _, err := meta.Read(ctx, cli, backupDir); err != nil {
-		return fmt.Errorf("app: read backup info: %w", err)
+		return nil, fmt.Errorf("app: read backup info: %w", err)
 	}
 
-	tree, err := task.NewTree(storage.DeletePrefixPlan(req.BackupName, storage.DeletePrefixOpt{
+	tree, err := task.NewTree(storage.DeletePrefixPlan("delete", storage.DeletePrefixOpt{
 		Cli:    cli,
 		Prefix: backupDir,
 	}))
 	if err != nil {
-		return fmt.Errorf("app: build delete task tree: %w", err)
+		return nil, fmt.Errorf("app: build delete task tree: %w", err)
+	}
+
+	return tree, nil
+}
+
+func startDelete(ctx context.Context, mgr *task.Manager, cli storage.Client, rootPath string, req DeleteBackupRequest) error {
+	tree, err := planDelete(ctx, cli, rootPath, req.BackupName)
+	if err != nil {
+		return err
 	}
 
 	if err := mgr.Submit(req.TaskID, tree, task.WithExclusiveKey("backup:"+req.BackupName)); err != nil {
