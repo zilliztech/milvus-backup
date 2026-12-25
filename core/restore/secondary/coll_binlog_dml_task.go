@@ -18,7 +18,6 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/internal/collref"
 
@@ -93,8 +92,8 @@ type binlogDMLTaskArgs struct {
 
 	MilvusStorage  storage.Client
 	MilvusRootPath string
-	Streaming      bool
-	CopySem        *semaphore.Weighted
+	CopyMode       storage.CopyMode
+	Copier         storage.Copier
 
 	StreamCli  milvus.Stream
 	RestfulCli milvus.Restful
@@ -112,8 +111,8 @@ type collBinlogDMLTask struct {
 
 	milvusStorage  storage.Client
 	milvusRootPath string
-	streaming      bool
-	copySem        *semaphore.Weighted
+	copyMode       storage.CopyMode
+	copier         storage.Copier
 
 	pchTS      map[string]uint64
 	collBackup *backuppb.CollectionBackupInfo
@@ -138,8 +137,8 @@ func newCollBinlogDMLTask(args binlogDMLTaskArgs, collBackup *backuppb.Collectio
 
 		milvusStorage:  args.MilvusStorage,
 		milvusRootPath: args.MilvusRootPath,
-		streaming:      args.Streaming,
-		copySem:        args.CopySem,
+		copyMode:       args.CopyMode,
+		copier:         args.Copier,
 
 		streamCli:  args.StreamCli,
 		restfulCli: args.RestfulCli,
@@ -442,15 +441,20 @@ func (dmlt *collBinlogDMLTask) buildBackupPartitionDir(ctx context.Context, size
 
 // needStaging reports whether binlogs must be copied into the target's own
 // storage before import. DataCoord resolves import paths only against its own
-// bucket, so a backup kept in a different bucket or backend is unreachable to
-// it. Mirrors the rule used by the plain restore path (copyAndRewriteDir).
+// bucket and backend, so a backup kept in a different bucket or backend (or
+// explicitly configured to stream) must be staged first.
 func (dmlt *collBinlogDMLTask) needStaging() bool {
-	if dmlt.milvusStorage == nil {
+	return needStaging(dmlt.backupStorage, dmlt.milvusStorage, dmlt.copyMode)
+}
+
+func needStaging(backupStorage, milvusStorage storage.Client, mode storage.CopyMode) bool {
+	if backupStorage == nil || milvusStorage == nil {
 		return false
 	}
-	isSameBucket := dmlt.milvusStorage.Config().Bucket == dmlt.backupStorage.Config().Bucket
-	isSameStorage := dmlt.milvusStorage.Config().Provider == dmlt.backupStorage.Config().Provider
-	return !isSameBucket || !isSameStorage || dmlt.streaming
+	backupCfg, milvusCfg := backupStorage.Config(), milvusStorage.Config()
+	return !storage.SameBackend(backupCfg, milvusCfg) ||
+		backupCfg.Bucket != milvusCfg.Bucket ||
+		mode == storage.CopyModeStreaming
 }
 
 func (dmlt *collBinlogDMLTask) isLocal() bool {
@@ -492,20 +496,16 @@ func (dmlt *collBinlogDMLTask) stageBatch(ctx context.Context, b batch, tempDir 
 }
 
 func (dmlt *collBinlogDMLTask) copyToMilvusStorage(ctx context.Context, tempDir, srcPrefix string) (string, error) {
+	if dmlt.copier == nil {
+		return "", errors.New("secondary: storage copier is nil")
+	}
+
 	dest := path.Join(tempDir, strings.Replace(srcPrefix, dmlt.backupDir, "", 1)) + "/"
 	destKey := dmlt.destKey(dest)
 	dmlt.logger.Info("milvus and backup store in different bucket, stage binlogs first",
 		zap.String("src", srcPrefix), zap.String("dest", destKey))
 
-	task := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{
-		Sem:        dmlt.copySem,
-		Src:        dmlt.backupStorage,
-		Dest:       dmlt.milvusStorage,
-		SrcPrefix:  srcPrefix,
-		DestPrefix: destKey,
-		Streaming:  true,
-	})
-	if err := task.Execute(ctx); err != nil {
+	if err := dmlt.copier.CopyPrefix(ctx, srcPrefix, destKey); err != nil {
 		return "", fmt.Errorf("secondary: copy binlogs: %w", err)
 	}
 

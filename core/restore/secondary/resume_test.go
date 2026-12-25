@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -633,10 +632,12 @@ func TestResubmissionRecopiesBinlogsIntoSavedDirectory(t *testing.T) {
 	ctx := t.Context()
 	client, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
 	require.NoError(t, err)
+	copier, err := storage.NewCopier(client, client, storage.CopierOpt{Concurrency: 1})
+	require.NoError(t, err)
 	const stagingDir = "restore-temp-test/"
 	task := &collBinlogDMLTask{
 		backupStorage: client, milvusStorage: client, backupDir: t.TempDir(), milvusRootPath: t.TempDir(),
-		copySem: semaphore.NewWeighted(1), logger: zap.NewNop(),
+		copier: copier, logger: zap.NewNop(),
 	}
 	source := filepath.Join(task.backupDir, "binlogs")
 	dest := filepath.Join(task.milvusRootPath, stagingDir, "binlogs")
@@ -670,6 +671,8 @@ func TestSecondaryPartialCopyCleanup(t *testing.T) {
 			ctx := t.Context()
 			local, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
 			require.NoError(t, err)
+			copier, err := storage.NewCopier(local, local, storage.CopierOpt{Concurrency: 1})
+			require.NoError(t, err)
 			root := t.TempDir()
 			insert := filepath.Join(root, "insert")
 			require.NoError(t, os.MkdirAll(insert, 0o755))
@@ -687,7 +690,7 @@ func TestSecondaryPartialCopyCleanup(t *testing.T) {
 				collBackup:   &backuppb.CollectionBackupInfo{DbName: "db", CollectionName: "coll"},
 				saved:        plan, progress: jobstate.NewSecondaryCollectionProgress(plan),
 				backupDir: root, backupStorage: local, milvusStorage: local, milvusRootPath: t.TempDir(),
-				copySem: semaphore.NewWeighted(1), logger: zap.NewNop(),
+				copier: copier, logger: zap.NewNop(),
 			}
 			if tc.enableResume {
 				task.streamCheckpoint = milvus.NewStreamCheckpoint(nil)
@@ -728,4 +731,52 @@ func TestSecondaryLocalStagingKey(t *testing.T) {
 	assert.Empty(t, task.destKey(""))
 	task.milvusRootPath = "/mnt/milvus/"
 	assert.Equal(t, "/mnt/milvus/stage/binlogs/", task.destKey("stage/binlogs/"))
+}
+
+func TestResumedTaskConstructsSingleJobWideCopier(t *testing.T) {
+	flush := message.NewFlushAllMessageBuilderV2().WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+		WithBroadcast([]string{resumePch + "_vcchan"}).MustBuildBroadcast().WithBroadcastID(77).SplitIntoMutableMessage()[0].
+		WithTimeTick(100).WithLastConfirmed(milvus.NewFakeMessageID(100, message.WALNameKafka)).IntoImmutableMessage(milvus.NewFakeMessageID(100, message.WALNameKafka)).IntoImmutableMessageProto()
+	raw, err := proto.Marshal(flush)
+	require.NoError(t, err)
+
+	local, err := storage.NewClient(t.Context(), storage.Config{Provider: cfg.ProviderLocal})
+	require.NoError(t, err)
+
+	vch := resumePch + "_123v0"
+	collA := newTestCollBackup([]string{vch}, nil, nil)
+	collB := newTestCollBackup([]string{vch}, nil, nil)
+	collB.CollectionId, collB.CollectionName = 124, "test_coll_2"
+
+	// Resumed task honors StageBinlogs persisted in the plan even under same-backend auto mode.
+	task := &Task{
+		plan: &restoreplan.Secondary{
+			Collections: map[int64]*restoreplan.SecondaryCollection{
+				123: {StageBinlogs: true},
+				124: {StageBinlogs: true},
+			},
+		},
+		args: TaskArgs{
+			TaskID: "resumed-job", EnableResume: true, Params: cfg.New(),
+			BackupDir: t.TempDir(), BackupStorage: local, MilvusStorage: local,
+			Backup: &backuppb.BackupInfo{
+				Format:               meta.FormatBinlog,
+				PhysicalChannelNames: []string{resumePch},
+				FlushAllMsgsBase64:   map[string]string{resumePch: base64.StdEncoding.EncodeToString(raw)},
+				CollectionBackups:    []*backuppb.CollectionBackupInfo{collA, collB},
+			},
+		},
+		logger: zap.NewNop(),
+	}
+
+	factory, err := task.newCollDMLTaskFactory()
+	require.NoError(t, err)
+	require.NotNil(t, task.copier)
+
+	dmlA, err := factory(collA)
+	require.NoError(t, err)
+	dmlB, err := factory(collB)
+	require.NoError(t, err)
+	assert.Same(t, task.copier, dmlA.(*collBinlogDMLTask).copier)
+	assert.Same(t, task.copier, dmlB.(*collBinlogDMLTask).copier)
 }
