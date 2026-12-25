@@ -29,9 +29,11 @@ type DeletePrefixOpt struct {
 }
 
 var (
-	_ task.Executor = (*deletePrefixTask)(nil)
-	_ task.Metered  = (*deletePrefixTask)(nil)
-	_ task.Executor = (*cleanEmptyDirsTask)(nil)
+	_ task.Executor  = (*deletePrefixTask)(nil)
+	_ task.Metered   = (*deletePrefixTask)(nil)
+	_ task.Describer = (*deletePrefixTask)(nil)
+	_ task.Executor  = (*cleanEmptyDirsTask)(nil)
+	_ task.Describer = (*cleanEmptyDirsTask)(nil)
 )
 
 // deletePrefixTask discovers and deletes all objects under a storage prefix
@@ -115,6 +117,10 @@ func newCleanEmptyDirsTask(cli *localClient, prefix string) *cleanEmptyDirsTask 
 	}
 }
 
+func (t *cleanEmptyDirsTask) Describe() string {
+	return fmt.Sprintf("prefix=%s", t.prefix)
+}
+
 func (t *cleanEmptyDirsTask) Execute(ctx context.Context) error {
 	if t.prefix == "" {
 		return errors.New("storage: delete prefix: prefix is empty")
@@ -124,6 +130,10 @@ func (t *cleanEmptyDirsTask) Execute(ctx context.Context) error {
 		return fmt.Errorf("storage: delete prefix clean empty dirs: %w", err)
 	}
 	return nil
+}
+
+func (t *deletePrefixTask) Describe() string {
+	return fmt.Sprintf("prefix=%s", Location(t.cli, t.prefix))
 }
 
 // Meter reports live object discovery, deletion counts, and current sub-stage.

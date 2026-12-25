@@ -22,6 +22,7 @@ import (
 func TestStartDelete(t *testing.T) {
 	t.Run("DeletesEveryObjectUnderTheBackupDir", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().Config().Return(storage.Config{}).Maybe()
 
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
@@ -55,6 +56,7 @@ func TestStartDelete(t *testing.T) {
 
 	t.Run("FailsWhenListingFails", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().Config().Return(storage.Config{}).Maybe()
 
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
@@ -134,6 +136,7 @@ func TestStartDelete(t *testing.T) {
 
 	t.Run("RefusesDuplicateNameInFlight", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().Config().Return(storage.Config{}).Maybe()
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
@@ -152,5 +155,37 @@ func TestStartDelete(t *testing.T) {
 			DeleteBackupRequest{TaskID: "task-1", BackupName: "backup1"})
 		assert.ErrorIs(t, err, task.ErrConflict)
 		assert.ErrorContains(t, err, "backup1")
+	})
+}
+
+func TestPlanDelete(t *testing.T) {
+	t.Run("BuildsTreeWithoutDeletingObjects", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().Config().Return(storage.Config{
+			Provider: cfg.ProviderS3,
+			Bucket:   "backup-bucket",
+		}).Once()
+		expectFullMeta(t, cli, "root/backup1",
+			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
+
+		tree, err := planDelete(context.Background(), cli, "root", "backup1")
+		require.NoError(t, err)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, "delete", snap.Name)
+		assert.Equal(t, task.KindLeaf, snap.Kind)
+		assert.Equal(t, "prefix=s3://backup-bucket/root/backup1/", snap.Desc)
+		assert.Equal(t, task.StatePending, snap.State)
+	})
+
+	t.Run("RefusesWhenMetaUnreadable", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().
+			NewObjectIter(mock.Anything, "root/backup1/meta/full_meta.json", false).
+			Return(errorSeq(errors.New("stat denied")))
+
+		tree, err := planDelete(context.Background(), cli, "root", "backup1")
+		assert.Nil(t, tree)
+		assert.ErrorContains(t, err, "stat denied")
 	})
 }

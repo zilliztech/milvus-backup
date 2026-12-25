@@ -23,6 +23,7 @@ import (
 type stubDeleteClient struct {
 	Client
 
+	cfg      Config
 	objs     []ObjectAttr
 	iterFn   func(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error]
 	deleteFn func(ctx context.Context, key string) error
@@ -31,6 +32,8 @@ type stubDeleteClient struct {
 	mu          sync.Mutex
 	deletedKeys []string
 }
+
+func (s *stubDeleteClient) Config() Config { return s.cfg }
 
 func (s *stubDeleteClient) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	s.iterCalls.Add(1)
@@ -261,9 +264,14 @@ func TestDeletePrefixPlanLocalStorageAppendsCleanNode(t *testing.T) {
 
 	// Local storage produces a 2-node Serial subtree.
 	before := tree.Snapshot()
+	assert.Equal(t, task.KindSerial, before.Kind)
 	require.Len(t, before.Children, 2)
 	assert.Equal(t, "delete-objects", before.Children[0].Name)
+	assert.Equal(t, task.KindLeaf, before.Children[0].Kind)
+	assert.Equal(t, "prefix="+targetDir+string(os.PathSeparator), before.Children[0].Desc)
 	assert.Equal(t, "clean-empty-dirs", before.Children[1].Name)
+	assert.Equal(t, task.KindLeaf, before.Children[1].Kind)
+	assert.Equal(t, "prefix="+targetDir+string(os.PathSeparator), before.Children[1].Desc)
 
 	require.NoError(t, tree.Run(ctx))
 	assert.NoDirExists(t, targetDir)

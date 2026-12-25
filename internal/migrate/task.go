@@ -16,10 +16,13 @@ import (
 )
 
 var (
-	_ task.Executor = (*applyVolumeTask)(nil)
-	_ task.Executor = (*uploadTask)(nil)
-	_ task.Metered  = (*uploadTask)(nil)
-	_ task.Executor = (*startMigrateTask)(nil)
+	_ task.Executor  = (*applyVolumeTask)(nil)
+	_ task.Describer = (*applyVolumeTask)(nil)
+	_ task.Executor  = (*uploadTask)(nil)
+	_ task.Metered   = (*uploadTask)(nil)
+	_ task.Describer = (*uploadTask)(nil)
+	_ task.Executor  = (*startMigrateTask)(nil)
+	_ task.Describer = (*startMigrateTask)(nil)
 )
 
 // stagingTarget carries the resolved cloud staging client and destination coordinates
@@ -34,6 +37,10 @@ type applyVolumeTask struct {
 	vol        *volume
 	newStorage volumeStorageFactory
 	out        task.SlotWriter[stagingTarget]
+}
+
+func (t *applyVolumeTask) Describe() string {
+	return fmt.Sprintf("cluster=%s", t.vol.clusterID)
 }
 
 func (t *applyVolumeTask) Execute(ctx context.Context) error {
@@ -89,6 +96,14 @@ type uploadTask struct {
 	copied     atomic.Int64
 	discovered atomic.Int64
 	stage      atomic.Uint32
+}
+
+func (t *uploadTask) Describe() string {
+	src := storage.Location(t.src, t.srcPrefix)
+	if t.concurrency > 0 {
+		return fmt.Sprintf("src=%s, mode=%s, concurrency=%d", src, storage.CopyModeStreaming, t.concurrency)
+	}
+	return fmt.Sprintf("src=%s, mode=%s", src, storage.CopyModeStreaming)
 }
 
 func (t *uploadTask) Meter() task.Meter {
@@ -196,6 +211,10 @@ type startMigrateTask struct {
 	jobIDOut  task.SlotWriter[string]
 }
 
+func (t *startMigrateTask) Describe() string {
+	return fmt.Sprintf("cluster=%s", t.clusterID)
+}
+
 func (t *startMigrateTask) Execute(ctx context.Context) error {
 	target, err := t.staging.Get()
 	if err != nil {
@@ -232,7 +251,7 @@ type PlanArgs struct {
 }
 
 // Plan builds the 3-leaf serial task node (apply-volume -> upload -> start-migrate)
-// rooted at args.BackupName without performing any remote side effects.
+// rooted at "migrate" without performing any remote side effects.
 func Plan(args PlanArgs) task.Node {
 	logger := log.With(zap.String("task_id", args.TaskID))
 	newStorage := args.newVolumeStorage
@@ -243,7 +262,7 @@ func Plan(args PlanArgs) task.Node {
 	vol := newVolume(args.ClusterID, args.TaskID, args.CloudCli)
 	staging := task.NewSlot[stagingTarget]("staging-volume")
 
-	return task.Serial(args.BackupName,
+	return task.Serial("migrate",
 		task.Leaf("apply-volume", &applyVolumeTask{
 			vol:        vol,
 			newStorage: newStorage,
@@ -265,5 +284,5 @@ func Plan(args PlanArgs) task.Node {
 			staging:   staging.Reader(),
 			jobIDOut:  args.JobIDOut,
 		}),
-	)
+	).WithDesc(fmt.Sprintf("backup=%s", args.BackupName))
 }

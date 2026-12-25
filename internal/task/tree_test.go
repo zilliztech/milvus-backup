@@ -478,3 +478,53 @@ func TestNodeLabels(t *testing.T) {
 		assert.Equal(t, Labels{"phase": "copy"}, again.Children[1].Labels)
 	})
 }
+
+type describedTask struct {
+	desc string
+}
+
+func (t *describedTask) Execute(context.Context) error { return nil }
+func (t *describedTask) Describe() string              { return t.desc }
+
+func TestSnapshotKindAndDescribe(t *testing.T) {
+	t.Run("PopulatesKindAndStaticDescAcrossSubtree", func(t *testing.T) {
+		d := &describedTask{desc: "prefix=root/b1/"}
+		tree, err := NewTree(Serial("job",
+			Parallel("empty").WithDesc("no-op"),
+			Parallel("stage",
+				Leaf("step-a", d),
+				noopLeaf("step-b"),
+			).WithDesc("workers=2"),
+		).WithDesc("backup=b1"))
+		require.NoError(t, err)
+
+		// Mutating the underlying struct after Leaf construction must not
+		// change the snapshot's captured description.
+		d.desc = "mutated"
+
+		snap := tree.Snapshot()
+		assert.Equal(t, KindSerial, snap.Kind)
+		assert.Equal(t, "backup=b1", snap.Desc)
+		require.Len(t, snap.Children, 2)
+
+		assert.Equal(t, KindParallel, snap.Children[0].Kind)
+		assert.Equal(t, "no-op", snap.Children[0].Desc)
+
+		stage := snap.Children[1]
+		assert.Equal(t, KindParallel, stage.Kind)
+		assert.Equal(t, "workers=2", stage.Desc)
+		require.Len(t, stage.Children, 2)
+
+		assert.Equal(t, KindLeaf, stage.Children[0].Kind)
+		assert.Equal(t, "prefix=root/b1/", stage.Children[0].Desc)
+
+		assert.Equal(t, KindLeaf, stage.Children[1].Kind)
+		assert.Empty(t, stage.Children[1].Desc)
+	})
+
+	t.Run("KindStrings", func(t *testing.T) {
+		assert.Equal(t, "leaf", KindLeaf.String())
+		assert.Equal(t, "serial", KindSerial.String())
+		assert.Equal(t, "parallel", KindParallel.String())
+	})
+}

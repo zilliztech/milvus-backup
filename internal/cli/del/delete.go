@@ -16,7 +16,8 @@ import (
 )
 
 type options struct {
-	name string
+	name    string
+	explain bool
 }
 
 func (o *options) validate() error {
@@ -29,10 +30,21 @@ func (o *options) validate() error {
 
 func (o *options) addFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&o.name, "name", "n", "", "delete backup with this name")
+	cmd.Flags().BoolVar(&o.explain, "explain", false, "print the execution plan without deleting the backup")
 }
 
 func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	ctx := context.Background()
+
+	if o.explain {
+		tree, err := app.PlanDelete(ctx, params, app.DeleteBackupRequest{
+			BackupName: o.name,
+		})
+		if err != nil {
+			return fmt.Errorf("cmd: plan delete backup: %w", err)
+		}
+		return ui.WritePlan(cmd.OutOrStdout(), tree.Snapshot())
+	}
 
 	mgr := task.DefaultManager()
 	taskID := uuid.NewString()

@@ -34,6 +34,8 @@ type leafRecord struct {
 type NodeSnapshot struct {
 	Name      string
 	Path      string
+	Kind      Kind
+	Desc      string
 	State     State
 	Error     error
 	StartTime time.Time
@@ -58,9 +60,9 @@ func snapshotNode(node Node, relPath string) (NodeSnapshot, bool) {
 	case *LeafNode:
 		return snapshotLeaf(n, relPath), true
 	case *SerialNode:
-		return snapshotInterior(n.nodeMeta, relPath, n.children)
+		return snapshotInterior(n.nodeMeta, relPath, KindSerial, n.children)
 	case *ParallelNode:
-		return snapshotInterior(n.nodeMeta, relPath, n.children)
+		return snapshotInterior(n.nodeMeta, relPath, KindParallel, n.children)
 	default:
 		return NodeSnapshot{}, false
 	}
@@ -70,6 +72,8 @@ func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
 	snap := NodeSnapshot{
 		Name:   n.name,
 		Path:   relPath,
+		Kind:   KindLeaf,
+		Desc:   n.desc,
 		State:  StatePending,
 		Labels: maps.Clone(n.labels),
 	}
@@ -98,7 +102,7 @@ func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
 	return snap
 }
 
-func snapshotInterior(meta nodeMeta, relPath string, rawChildren []Node) (NodeSnapshot, bool) {
+func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []Node) (NodeSnapshot, bool) {
 	children := make([]NodeSnapshot, len(rawChildren))
 
 	var (
@@ -156,6 +160,8 @@ func snapshotInterior(meta nodeMeta, relPath string, rawChildren []Node) (NodeSn
 		return NodeSnapshot{
 			Name:     meta.name,
 			Path:     relPath,
+			Kind:     kind,
+			Desc:     meta.desc,
 			State:    StateSucceeded,
 			Labels:   maps.Clone(meta.labels),
 			Children: children,
@@ -179,6 +185,8 @@ func snapshotInterior(meta nodeMeta, relPath string, rawChildren []Node) (NodeSn
 	snap := NodeSnapshot{
 		Name:      meta.name,
 		Path:      relPath,
+		Kind:      kind,
+		Desc:      meta.desc,
 		State:     state,
 		StartTime: startTime,
 		Labels:    maps.Clone(meta.labels),

@@ -51,6 +51,25 @@ type Metered interface {
 // project domain views from tree snapshots without coupling the engine.
 type Labels map[string]string
 
+// Describer is an optional read-only capability implemented by tasks that can
+// summarize their planned action for plan inspection (--explain). Describe is
+// called once when the LeafNode is constructed so the description stays
+// immutable and never races with Execute.
+type Describer interface {
+	Describe() string
+}
+
+// Kind identifies the structural role of a node in a task tree.
+//
+//go:generate stringer -type=Kind -linecomment
+type Kind uint8
+
+const (
+	KindLeaf     Kind = iota // leaf
+	KindSerial               // serial
+	KindParallel             // parallel
+)
+
 // Node is the closed sum-type interface implemented by *SerialNode,
 // *ParallelNode, and *LeafNode.
 type Node interface {
@@ -59,6 +78,7 @@ type Node interface {
 
 type nodeMeta struct {
 	name   string
+	desc   string
 	labels Labels
 }
 
@@ -96,6 +116,13 @@ func (n *SerialNode) WithLabels(labels Labels) *SerialNode {
 	return n
 }
 
+// WithDesc attaches a static human-readable summary to the node for plan
+// inspection (--explain) and returns n for fluent chaining.
+func (n *SerialNode) WithDesc(desc string) *SerialNode {
+	n.desc = desc
+	return n
+}
+
 // ParallelNode fans out all children concurrently and waits for all of them to finish.
 type ParallelNode struct {
 	nodeMeta
@@ -117,6 +144,13 @@ func (n *ParallelNode) WithLabels(labels Labels) *ParallelNode {
 	return n
 }
 
+// WithDesc attaches a static human-readable summary to the node for plan
+// inspection (--explain) and returns n for fluent chaining.
+func (n *ParallelNode) WithDesc(desc string) *ParallelNode {
+	n.desc = desc
+	return n
+}
+
 // LeafNode wraps one atomic business operation.
 type LeafNode struct {
 	nodeMeta
@@ -135,6 +169,9 @@ func Leaf(name string, exec Executor) *LeafNode {
 	if !isNilExecutor(exec) {
 		if m, ok := exec.(Metered); ok {
 			n.metered = m
+		}
+		if d, ok := exec.(Describer); ok {
+			n.desc = d.Describe()
 		}
 	}
 	return n
