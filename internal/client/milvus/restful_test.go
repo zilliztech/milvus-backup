@@ -310,7 +310,7 @@ func newTestRestServer(t *testing.T, pki testPKIPaths, mutual bool, peerCount *a
 			peerCount.Store(int32(len(r.TLS.PeerCertificates)))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"segmentInfos":[{"segmentID":1}]}}`))
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{pki.serverCert}}
 	if mutual {
@@ -379,7 +379,8 @@ func TestNewRestfulTLS(t *testing.T) {
 		require.NoError(t, cli.CommitImport(t.Context(), "db1", "job1"))
 		assert.Equal(t, int32(1), peerCount.Load())
 
-		// Without a client certificate, mTLS handshake is rejected.
+		// Without a client certificate, mTLS handshake is rejected before the handler runs.
+		peerCount.Store(-1)
 		cServerOnly := &cfg.MilvusConfig{
 			Rest: cfg.MilvusRestConfig{
 				Endpoint:   param.Value[string]{Val: srv.URL},
@@ -391,6 +392,7 @@ func TestNewRestfulTLS(t *testing.T) {
 		require.NoError(t, err)
 		_, err = cliServerOnly.GetSegmentInfo(t.Context(), "db1", 1, 1)
 		assert.Error(t, err)
+		assert.Equal(t, int32(-1), peerCount.Load())
 	})
 
 	// REST behind https with gRPC in plaintext: the gRPC section says nothing
@@ -424,7 +426,7 @@ func TestNewRestfulTLS(t *testing.T) {
 		c := &cfg.MilvusConfig{
 			Grpc: cfg.MilvusGrpcConfig{
 				TLSMode:    param.Value[string]{Val: cfg.TLSServer},
-				CACertPath: param.Value[string]{Val: pki.caCert},
+				CACertPath: param.Value[string]{Val: pkiIP.caCert},
 				ServerName: param.Value[string]{Val: "milvus.internal"},
 			},
 			Rest: cfg.MilvusRestConfig{
@@ -434,8 +436,8 @@ func TestNewRestfulTLS(t *testing.T) {
 		cli, err := NewRestful(c)
 		require.NoError(t, err)
 		_, err = cli.GetSegmentInfo(t.Context(), "db1", 1, 1)
-		var unknownAuth x509.UnknownAuthorityError
-		assert.ErrorAs(t, err, &unknownAuth)
+		var certErr *tls.CertificateVerificationError
+		assert.ErrorAs(t, err, &certErr)
 	})
 
 	t.Run("MutualTLSMissingKeyPairReturnsError", func(t *testing.T) {
