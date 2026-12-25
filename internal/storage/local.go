@@ -32,50 +32,6 @@ func (l *localClient) Config() Config {
 	return l.config
 }
 
-func (l *localClient) CopyObject(_ context.Context, i CopyObjectInput) error {
-	_, ok := i.SrcCli.(*localClient)
-	if !ok {
-		return fmt.Errorf("storage: local copy object only supports a local source client")
-	}
-
-	srcDir := filepath.Dir(i.SrcAttr.Key)
-	srcDirInfo, err := os.Stat(srcDir)
-	if err != nil {
-		return fmt.Errorf("storage: local copy object get src parent dir info: %w", err)
-	}
-	destDir := filepath.Dir(i.DestKey)
-	err = os.MkdirAll(destDir, srcDirInfo.Mode())
-	if err != nil {
-		return fmt.Errorf("storage: local copy object create dest parent dir: %w", err)
-	}
-
-	src, err := os.Open(i.SrcAttr.Key)
-	if err != nil {
-		return fmt.Errorf("storage: local copy object open src file: %w", err)
-	}
-	defer src.Close()
-	dest, err := os.Create(i.DestKey)
-	if err != nil {
-		return fmt.Errorf("storage: local copy object create dest file: %w", err)
-	}
-	defer dest.Close()
-	// os package does not support copy file, use io.Copy instead
-	if _, err = io.Copy(dest, src); err != nil {
-		return fmt.Errorf("storage: local copy object copy file: %w", err)
-	}
-
-	srcStat, err := os.Stat(i.SrcAttr.Key)
-	if err != nil {
-		return fmt.Errorf("storage: local copy object get src file stat: %w", err)
-	}
-
-	if err = os.Chmod(i.DestKey, srcStat.Mode()); err != nil {
-		return fmt.Errorf("storage: local copy object chmod dest file: %w", err)
-	}
-
-	return nil
-}
-
 func (l *localClient) HeadObject(_ context.Context, key string) (ObjectAttr, error) {
 	info, err := os.Stat(key)
 	if err != nil {

@@ -14,10 +14,8 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 )
 
-// _sourceSASTTL is how long a minted source SAS stays valid. Milvus keeps the
-// spec holding it until the export or restore job goes terminal, so the token
-// has to outlive the whole copy window — the same budget the streamed-copy SAS
-// in azure.go works with.
+// _sourceSASTTL is how long a minted source SAS stays valid, shared by both
+// Milvus snapshot extfs specs and azureClient's cached server-side copy SAS.
 const _sourceSASTTL = 48 * time.Hour
 
 // CrossAccountAzure reports whether a snapshot-format copy from src to dest

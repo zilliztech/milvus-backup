@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -56,10 +55,11 @@ func NewCheck(ctx context.Context, params *cfg.Config) (*Check, error) {
 }
 
 func newCheck(grpc milvus.Grpc, milvusStorage, backupStorage storage.Client, params *cfg.Config) (*Check, error) {
-	opt, err := checkCopierOpt(params)
+	opt, err := storage.NewCopierOpt(params.Transfer)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("app: parse transfer mode: %w", err)
 	}
+	opt.Concurrency = 1
 
 	copier, err := storage.NewCopier(milvusStorage, backupStorage, opt)
 	if err != nil {
@@ -73,18 +73,6 @@ func newCheck(grpc milvus.Grpc, milvusStorage, backupStorage storage.Client, par
 		copier:         copier,
 		milvusRootPath: params.Milvus.Storage.RootPath.Val,
 		backupRootPath: params.Backup.Storage.RootPath.Val,
-	}, nil
-}
-
-func checkCopierOpt(params *cfg.Config) (storage.CopierOpt, error) {
-	mode, err := storage.ParseCopyMode(params.Transfer.Mode.Val)
-	if err != nil {
-		return storage.CopierOpt{}, fmt.Errorf("app: parse transfer mode: %w", err)
-	}
-
-	return storage.CopierOpt{
-		Mode:        mode,
-		Concurrency: 1,
 	}, nil
 }
 
@@ -180,10 +168,6 @@ func (uc *Check) checkBackupStorage(ctx context.Context) error {
 }
 
 func (uc *Check) checkWriteAndCopy(ctx context.Context) error {
-	if uc.copier == nil {
-		return errors.New("app: storage copier is nil")
-	}
-
 	log.Info("check write and copy")
 	payload := []byte{1}
 	srcKey := path.Join(uc.milvusRootPath, "milvus_backup_check_src_"+uuid.NewString())

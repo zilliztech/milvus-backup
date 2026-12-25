@@ -663,7 +663,10 @@ func TestResumeStagedBinlogRestore(t *testing.T) {
 		require.NoError(t, err)
 		milvusCli, err := storage.NewMilvusStorage(t.Context(), params)
 		require.NoError(t, err)
-		copier, err := newStagingCopier(params.Transfer, storage.CopyModeStreaming, backupCli, milvusCli)
+		copyOpt, err := storage.NewCopierOpt(params.Transfer)
+		require.NoError(t, err)
+		copyOpt.Mode = storage.CopyModeStreaming
+		copier, err := storage.NewCopier(backupCli, milvusCli, copyOpt)
 		require.NoError(t, err)
 
 		original := &Task{

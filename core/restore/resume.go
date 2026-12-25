@@ -143,7 +143,7 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 				Restore:  p.Restore,
 			}
 		}
-		mode, err := storage.ParseCopyMode(t.args.Params.Transfer.Mode.Val)
+		copyOpt, err := storage.NewCopierOpt(t.args.Params.Transfer)
 		if err != nil {
 			return fmt.Errorf("restore: parse transfer mode: %w", err)
 		}
@@ -155,15 +155,15 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 		if err != nil {
 			return err
 		}
-		if mode == storage.CopyModeAuto && p.Streaming &&
+		if copyOpt.Mode == storage.CopyModeAuto && p.Streaming &&
 			storage.SameBackend(t.args.BackupStorage.Config(), t.args.MilvusStorage.Config()) {
-			mode = storage.CopyModeStreaming
+			copyOpt.Mode = storage.CopyModeStreaming
 		}
-		t.copyMode = mode
+		t.copyMode = copyOpt.Mode
 		if t.needStaging() {
-			t.copier, err = newStagingCopier(t.args.Params.Transfer, mode, t.args.BackupStorage, t.args.MilvusStorage)
+			t.copier, err = storage.NewCopier(t.args.BackupStorage, t.args.MilvusStorage, copyOpt)
 			if err != nil {
-				return err
+				return fmt.Errorf("restore: create storage copier: %w", err)
 			}
 		}
 		t.plan = binlog

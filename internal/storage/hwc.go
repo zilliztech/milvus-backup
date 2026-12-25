@@ -144,7 +144,6 @@ func newHwcClient(ctx context.Context, cfg Config) (*s3Client, error) {
 		return nil, fmt.Errorf("storage: hwc unsupported credential type: %s", cfg.Credential.Type.String())
 	}
 
-	// OBS resolves buckets by virtual host, so the client keeps the DNS-style
-	// lookup the minio client used.
+	// OBS resolves buckets by virtual host.
 	return newS3ClientWithCreds(ctx, cfg, provider, false)
 }

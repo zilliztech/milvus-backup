@@ -21,10 +21,7 @@ import (
 // Transports may ask the caller to retry the same create request.
 var ErrStorageNotReady = errors.New("storage not ready")
 
-const (
-	createStoragePreflightTimeout = 10 * time.Second
-	mib                           = 1 << 20
-)
+const createStoragePreflightTimeout = 10 * time.Second
 
 // BackupJob is one registered create-backup run. A job is what a create call
 // makes: the backup artifact is what a
@@ -171,28 +168,10 @@ func newBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store
 	return &BackupJob{task: task, tracker: tracker, done: make(chan struct{})}, nil
 }
 
-func backupCopierOpt(params *cfg.Config) (storage.CopierOpt, error) {
-	mode, err := storage.ParseCopyMode(params.Transfer.Mode.Val)
-	if err != nil {
-		return storage.CopierOpt{}, fmt.Errorf("app: parse transfer mode: %w", err)
-	}
-
-	var threshold int64
-	if mb := params.Transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
-		threshold = mb * mib
-	}
-
-	return storage.CopierOpt{
-		Mode:               mode,
-		Concurrency:        params.Transfer.Concurrency.Val,
-		MultipartThreshold: threshold,
-	}, nil
-}
-
 func newBackupCopier(params *cfg.Config, milvusStorage, backupStorage storage.Client) (storage.Copier, error) {
-	opt, err := backupCopierOpt(params)
+	opt, err := storage.NewCopierOpt(params.Transfer)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("app: parse transfer mode: %w", err)
 	}
 
 	copier, err := storage.NewCopier(milvusStorage, backupStorage, opt)

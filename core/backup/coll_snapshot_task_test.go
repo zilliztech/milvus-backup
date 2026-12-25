@@ -385,24 +385,4 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
 		assert.Contains(t, dml.ErrorMessage, "snapshot copy boom")
 	})
-
-	t.Run("NilCopierDropsSnapshotAndFailsTracker", func(t *testing.T) {
-		f := newSnapshotTaskFixture(t)
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
-			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
-
-		task, builder, tracker := f.newTask(t, cli)
-		task.copier = nil
-
-		err := task.Execute(context.Background())
-		assert.ErrorContains(t, err, "storage copier is nil")
-		assert.Nil(t, builder.data.GetCollectionBackups()[0].GetSnapshotBackup())
-
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
-	})
 }

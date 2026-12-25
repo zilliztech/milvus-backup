@@ -158,63 +158,6 @@ func (_c *MockClient_Config_Call) RunAndReturn(run func() storage.Config) *MockC
 	return _c
 }
 
-// CopyObject provides a mock function for the type MockClient
-func (_mock *MockClient) CopyObject(ctx context.Context, i storage.CopyObjectInput) error {
-	ret := _mock.Called(ctx, i)
-
-	if len(ret) == 0 {
-		panic("no return value specified for CopyObject")
-	}
-
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, storage.CopyObjectInput) error); ok {
-		r0 = returnFunc(ctx, i)
-	} else {
-		r0 = ret.Error(0)
-	}
-	return r0
-}
-
-// MockClient_CopyObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CopyObject'
-type MockClient_CopyObject_Call struct {
-	*mock.Call
-}
-
-// CopyObject is a helper method to define mock.On call
-//   - ctx context.Context
-//   - i storage.CopyObjectInput
-func (_e *MockClient_Expecter) CopyObject(ctx any, i any) *MockClient_CopyObject_Call {
-	return &MockClient_CopyObject_Call{Call: _e.mock.On("CopyObject", ctx, i)}
-}
-
-func (_c *MockClient_CopyObject_Call) Run(run func(ctx context.Context, i storage.CopyObjectInput)) *MockClient_CopyObject_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 storage.CopyObjectInput
-		if args[1] != nil {
-			arg1 = args[1].(storage.CopyObjectInput)
-		}
-		run(
-			arg0,
-			arg1,
-		)
-	})
-	return _c
-}
-
-func (_c *MockClient_CopyObject_Call) Return(err error) *MockClient_CopyObject_Call {
-	_c.Call.Return(err)
-	return _c
-}
-
-func (_c *MockClient_CopyObject_Call) RunAndReturn(run func(ctx context.Context, i storage.CopyObjectInput) error) *MockClient_CopyObject_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // CreateBucket provides a mock function for the type MockClient
 func (_mock *MockClient) CreateBucket(ctx context.Context) error {
 	ret := _mock.Called(ctx)

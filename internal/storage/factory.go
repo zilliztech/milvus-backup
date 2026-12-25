@@ -12,10 +12,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
-// newCredential maps a storage section's auth onto the credential the clients
-// take. v2 names the authentication method outright, so this is a switch on
-// auth.type rather than v1's guesswork over the provider, the useIAM flag and
-// whether a GCP credential file happened to be set.
+// newCredential maps a storage section's auth config onto a Credential.
 func newCredential(s *cfg.StorageConfig) Credential {
 	auth := &s.Auth
 
@@ -51,21 +48,17 @@ func newCredential(s *cfg.StorageConfig) Credential {
 }
 
 // storageConfig maps one storage section onto a client config.
-// multipartCopyThresholdMiB is passed in because it belongs to the transfer
-// policy rather than to either backend: it describes how bytes move between
-// them.
-func storageConfig(s *cfg.StorageConfig, multipartCopyThresholdMiB int64) Config {
+func storageConfig(s *cfg.StorageConfig) Config {
 	return Config{
-		Provider:                  s.Provider.Val,
-		Endpoint:                  net.JoinHostPort(s.Address.Val, strconv.Itoa(s.Port.Val)),
-		UseSSL:                    s.UseSSL.Val,
-		CACertPath:                s.CACertPath.Val,
-		Region:                    s.Region.Val,
-		MilvusEndpoint:            milvusEndpoint(s),
-		Credential:                newCredential(s),
-		Bucket:                    s.BucketName.Val,
-		SourceSAS:                 s.SourceSASToken.Val,
-		MultipartCopyThresholdMiB: multipartCopyThresholdMiB,
+		Provider:       s.Provider.Val,
+		Endpoint:       net.JoinHostPort(s.Address.Val, strconv.Itoa(s.Port.Val)),
+		UseSSL:         s.UseSSL.Val,
+		CACertPath:     s.CACertPath.Val,
+		Region:         s.Region.Val,
+		MilvusEndpoint: milvusEndpoint(s),
+		Credential:     newCredential(s),
+		Bucket:         s.BucketName.Val,
+		SourceSAS:      s.SourceSASToken.Val,
 	}
 }
 
@@ -85,17 +78,17 @@ func milvusEndpoint(s *cfg.StorageConfig) string {
 // MilvusStorageConfig describes the backend the Milvus deployment keeps its
 // data in.
 func MilvusStorageConfig(c *cfg.Config) Config {
-	return storageConfig(&c.Milvus.Storage, c.Transfer.MultipartCopyThresholdMiB.Val)
+	return storageConfig(&c.Milvus.Storage)
 }
 
 // BackupStorageConfig describes the backend backup data is written to.
 func BackupStorageConfig(c *cfg.Config) Config {
-	return storageConfig(&c.Backup.Storage, c.Transfer.MultipartCopyThresholdMiB.Val)
+	return storageConfig(&c.Backup.Storage)
 }
 
 // PersistenceStorageConfig uses the same endpoint and credentials as other storage sections.
 func PersistenceStorageConfig(s *cfg.StorageConfig) Config {
-	return storageConfig(s, 0)
+	return storageConfig(s)
 }
 
 func clientLogFields(conf Config) []zap.Field {
@@ -146,23 +139,6 @@ func createBucketIfNotExist(ctx context.Context, cli Client, prefix string) erro
 	return nil
 }
 
-// UseStreaming reports whether objects have to be streamed through
-// milvus-backup rather than copied by the storage service itself.
-//
-// v1 asked this as the boolean minio.crossStorage, and separately forced
-// streaming when the two providers differed. v2 states the policy directly:
-// auto keeps that rule, while direct and streaming pin the answer.
-func UseStreaming(mode string, src, dest Config) bool {
-	switch mode {
-	case cfg.TransferStreaming:
-		return true
-	case cfg.TransferDirect:
-		return false
-	default:
-		return !SameBackend(src, dest)
-	}
-}
-
 // SameBackend reports whether two configs name the same backend, i.e. the same
 // provider reached at the same endpoint. Buckets and root paths may differ
 // within one backend, so they are not compared.
@@ -181,9 +157,6 @@ func NewClient(ctx context.Context, conf Config) (Client, error) {
 }
 
 func newClient(ctx context.Context, conf Config) (Client, error) {
-	// v2 gives each provider exactly one name, so the v1 spelling aliases (ali,
-	// alibaba, alicloud, tc) do not reach here: they are folded into the
-	// canonical name while the configuration is loaded.
 	switch conf.Provider {
 	case cfg.ProviderAliyun:
 		return newAliyunClient(ctx, conf)

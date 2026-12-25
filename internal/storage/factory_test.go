@@ -75,33 +75,3 @@ func TestNewCredential(t *testing.T) {
 		assert.Equal(t, Credential{Type: IAM, AzureAccountName: "accountName"}, got)
 	})
 }
-
-func TestUseStreaming(t *testing.T) {
-	minio := Config{Provider: cfg.ProviderMinio, Endpoint: "localhost:9000"}
-	s3 := Config{Provider: cfg.ProviderS3, Endpoint: "s3.amazonaws.com:443"}
-
-	t.Run("Streaming", func(t *testing.T) {
-		assert.True(t, UseStreaming(cfg.TransferStreaming, minio, minio))
-		assert.True(t, UseStreaming(cfg.TransferStreaming, minio, s3))
-	})
-
-	t.Run("Direct", func(t *testing.T) {
-		assert.False(t, UseStreaming(cfg.TransferDirect, minio, minio))
-		assert.False(t, UseStreaming(cfg.TransferDirect, minio, s3))
-	})
-
-	t.Run("AutoSameBackend", func(t *testing.T) {
-		assert.False(t, UseStreaming(cfg.TransferAuto, minio, minio))
-	})
-
-	t.Run("AutoDifferentBackend", func(t *testing.T) {
-		assert.True(t, UseStreaming(cfg.TransferAuto, minio, s3))
-	})
-
-	// v1 only compared the provider, so two MinIO deployments looked like one
-	// backend and were copied server-side, which cannot work.
-	t.Run("AutoSameProviderDifferentEndpoint", func(t *testing.T) {
-		other := Config{Provider: cfg.ProviderMinio, Endpoint: "elsewhere:9000"}
-		assert.True(t, UseStreaming(cfg.TransferAuto, minio, other))
-	})
-}

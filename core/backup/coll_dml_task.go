@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -536,9 +535,6 @@ func (dmlt *collDMLTask) backupSegmentsData(ctx context.Context, segments []*bac
 	if len(segments) == 0 {
 		dmlt.logger.Info("backup segments done")
 		return nil
-	}
-	if dmlt.copier == nil {
-		return errors.New("backup: storage copier is nil")
 	}
 
 	g, subCtx := errgroup.WithContext(ctx)

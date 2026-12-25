@@ -27,49 +27,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
-
-func TestSplitIntoParts(t *testing.T) {
-	t.Run("TotalSizeLEMinPartSize", func(t *testing.T) {
-		_, err := splitIntoParts(1024)
-		assert.Error(t, err)
-
-		_, err = splitIntoParts(_minPartSize)
-		assert.Error(t, err)
-	})
-
-	t.Run("TotalSizeGTMinPartSize", func(t *testing.T) {
-		tests := []struct {
-			name string
-			size int64
-		}{
-			{"MinPlusOne", _minPartSize + 1},
-			{"OneGiB", 1 * _GiB},
-			{"TenGiB", 10 * _GiB},
-			{"HundredGiB", 100 * _GiB},
-			{"OneTiB", 1 * _TiB},
-			{"MaxMinusOne", _s3MaxObjectSize - 1},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				parts, err := splitIntoParts(tt.size)
-				require.NoError(t, err)
-				assert.LessOrEqual(t, int64(len(parts)), _s3MaxParts)
-				assert.Equal(t, tt.size, lo.SumBy(parts, func(p part) int64 { return p.Size }))
-			})
-		}
-	})
-
-	t.Run("TotalSizeGTMaxPartSize", func(t *testing.T) {
-		_, err := splitIntoParts(_s3MaxObjectSize + 1)
-		assert.Error(t, err)
-	})
-}
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
@@ -215,10 +176,8 @@ func TestObjectIterEarlyStopFetchesNoSecondPage(t *testing.T) {
 	assert.EqualValues(t, 1, listReqCount.Load(), "the broken range must not fetch page two")
 }
 
-// TestObjectIterYieldsCommonPrefixes pins the non-recursive shape: the
-// delimiter goes out on the request, and directory prefixes are yielded after
-// the objects of each page — Exist counts a directory as existing, exactly
-// like the minio client's listing did.
+// TestObjectIterYieldsCommonPrefixes verifies non-recursive listing passes
+// delimiter "/" and yields directory prefixes after objects on each page.
 func TestObjectIterYieldsCommonPrefixes(t *testing.T) {
 	var delimiter string
 	cli := newTestS3Client(t, staticS3Cfg("test-bucket"), func(r *http.Request) (*http.Response, error) {
@@ -253,165 +212,7 @@ func TestObjectIterYieldsCommonPrefixes(t *testing.T) {
 	assert.Equal(t, "backups/sub/", attrs[1].Key)
 }
 
-// TestCopyObjectEmbeddedError simulates the documented S3 behavior where a
-// failed CopyObject still answers 200 OK but embeds an <Error> document in the
-// body. The SDK decodes that body into an error for every S3 operation, and
-// the copy layer must surface it so the retry kicks in instead of silently
-// dropping the object.
-func TestCopyObjectEmbeddedError(t *testing.T) {
-	// The SDK's internal retries on the embedded error back off on a real
-	// clock; run the bubble on a fake one.
-	synctest.Test(t, func(t *testing.T) {
-		src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
-
-		var copyReqCount atomic.Int32
-		cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			copyReqCount.Add(1)
-			// S3's documented "200 OK with an embedded error" response for a
-			// CopyObject that failed midway.
-			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<Error>
-  <Code>InternalError</Code>
-  <Message>We encountered an internal error. Please try again.</Message>
-</Error>`), nil
-		})
-
-		err := cli.copyObject(context.Background(), src.cfg, CopyObjectInput{
-			SrcCli:  src,
-			SrcAttr: ObjectAttr{Key: "src-key", Length: 1},
-			DestKey: "dest-key",
-		})
-		require.ErrorContains(t, err, "InternalError")
-		assert.Greater(t, copyReqCount.Load(), int32(1), "embedded error must trigger SDK retries")
-	})
-}
-
-// TestCopyObject pins the happy path: a copy that returns a well-formed
-// CopyObjectResult succeeds, addressed by an escaped x-amz-copy-source.
-func TestCopyObject(t *testing.T) {
-	src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
-
-	var copySourceHeader string
-	cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-		copySourceHeader = r.Header.Get("x-amz-copy-source")
-
-		return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <LastModified>2026-09-14T01:00:00.000Z</LastModified>
-  <ETag>"9dd7d2e2f0a63a6e6f8e8c0a2b3c4d5e"</ETag>
-</CopyObjectResult>`), nil
-	})
-
-	err := cli.copyObject(context.Background(), src.cfg, CopyObjectInput{
-		SrcCli:  src,
-		SrcAttr: ObjectAttr{Key: "src key/with spaces", Length: 1},
-		DestKey: "dest-key",
-	})
-	require.NoError(t, err)
-	assert.Equal(t, "src-bucket/src%20key/with%20spaces", copySourceHeader)
-}
-
 const _multipartUploadID = "upload-id-1"
-
-// TestMultiPartCopy pins the hand-written multipart copy against the stubbed
-// S3 flow: create, one UploadPartCopy per split part, then a complete request.
-func TestMultiPartCopy(t *testing.T) {
-	src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
-
-	var mu sync.Mutex
-	var ranges []string
-	cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-		q := r.URL.Query()
-		switch {
-		case q.Has("uploads"):
-			return xmlResponse(http.StatusOK, fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Bucket>dest-bucket</Bucket>
-  <Key>dest-key</Key>
-  <UploadId>%s</UploadId>
-</InitiateMultipartUploadResult>`, _multipartUploadID)), nil
-		case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
-			return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Location>https://dest-bucket.example.com/dest-key</Location>
-  <Bucket>dest-bucket</Bucket>
-  <Key>dest-key</Key>
-  <ETag>"done"</ETag>
-</CompleteMultipartUploadResult>`), nil
-		case q.Get("uploadId") == _multipartUploadID:
-			mu.Lock()
-			ranges = append(ranges, r.Header.Get("x-amz-copy-source-range"))
-			mu.Unlock()
-			return xmlResponse(http.StatusOK, fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <ETag>"etag-%s"</ETag>
-</CopyPartResult>`, q.Get("partNumber"))), nil
-		default:
-			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-		}
-	})
-
-	// 11 MiB splits into a 10 MiB part and a 1 MiB part.
-	err := cli.multiPartCopy(context.Background(), src.cfg, CopyObjectInput{
-		SrcCli:  src,
-		SrcAttr: ObjectAttr{Key: "src-key", Length: 11 * _MiB},
-		DestKey: "dest-key",
-	})
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"bytes=0-10485759", "bytes=10485760-11534335"}, ranges)
-}
-
-// TestCopyPartMissingETagRetries absorbs the guard PR #1367 pinned on the
-// minio path: a 200 answer whose body carries no ETag is a failure the SDK
-// cannot decode, and copyPart must reject it so the retry loop reruns the
-// part instead of completing the upload with an invalid part.
-func TestCopyPartMissingETagRetries(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		src := &s3Client{cfg: Config{Bucket: "src-bucket"}}
-
-		var partReqCount atomic.Int32
-		var abortReqCount atomic.Int32
-		cli := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query()
-			switch {
-			case q.Has("uploads"):
-				return xmlResponse(http.StatusOK, fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Bucket>dest-bucket</Bucket>
-  <Key>dest-key</Key>
-  <UploadId>%s</UploadId>
-</InitiateMultipartUploadResult>`, _multipartUploadID)), nil
-			case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPost:
-				return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Bucket>dest-bucket</Bucket>
-  <Key>dest-key</Key>
-</CompleteMultipartUploadResult>`), nil
-			case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodDelete:
-				abortReqCount.Add(1)
-				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
-			case q.Get("uploadId") == _multipartUploadID && r.Method == http.MethodPut:
-				partReqCount.Add(1)
-				// A well-formed 200 whose CopyPartResult carries no ETag —
-				// the shape that used to slip through as a silently skipped
-				// part (an <Error> body would be caught by the SDK itself).
-				return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
-<CopyPartResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></CopyPartResult>`), nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
-		})
-
-		err := cli.multiPartCopy(context.Background(), src.cfg, CopyObjectInput{
-			SrcCli:  src,
-			SrcAttr: ObjectAttr{Key: "src-key", Length: 11 * _MiB},
-			DestKey: "dest-key",
-		})
-		require.ErrorContains(t, err, "missing etag")
-		assert.Greater(t, partReqCount.Load(), int32(2), "missing ETag must trigger part retries")
-		assert.EqualValues(t, 1, abortReqCount.Load(), "failed multipart copy must abort the upload once")
-	})
-}
 
 // TestDeleteObjectsNotImplemented pins the degrade contract: a backend
 // answering 501 to the multi-object delete request gets the error wrapped
@@ -484,8 +285,8 @@ func TestDeleteObjectsCarriesContentMD5(t *testing.T) {
 	assert.Equal(t, base64.StdEncoding.EncodeToString(sum[:]), md5Header)
 }
 
-// TestNewS3ClientDiscoversRegion pins the auto-discovery and fallback the minio
-// client performed when config region is left empty.
+// TestNewS3ClientDiscoversRegion verifies region auto-discovery and fallback
+// when config leaves region empty.
 func TestNewS3ClientDiscoversRegion(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -544,9 +345,8 @@ func TestNewS3ClientDiscoversRegion(t *testing.T) {
 	}
 }
 
-// TestS3ClientPathStyle pins the bucket-resolution rule the minio client
-// applied: only AWS and GCS endpoints resolve by virtual host, everything
-// else by path.
+// TestS3ClientPathStyle verifies virtual-host lookup for AWS/GCS endpoints and
+// path-style lookup for other endpoints.
 func TestS3ClientPathStyle(t *testing.T) {
 	t.Run("CustomEndpointUsesPath", func(t *testing.T) {
 		var requestHost, requestPath string
@@ -1075,6 +875,31 @@ func TestS3Copier(t *testing.T) {
 		require.NoError(t, cp.CopyPrefix(t.Context(), "src/", "dest/", WithCopied(&copied)))
 		assert.ElementsMatch(t, []string{"/dest-bucket/dest/a.bin", "/dest-bucket/dest/sub/b.bin"}, destPaths)
 		assert.EqualValues(t, 300, copied.Load())
+	})
+
+	t.Run("SinglePartEmbedded200ErrorRetries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			src := &s3Client{cfg: staticS3Cfg("src-bucket")}
+			var copyReqCount atomic.Int32
+			dest := newTestS3Client(t, staticS3Cfg("dest-bucket"), func(*http.Request) (*http.Response, error) {
+				copyReqCount.Add(1)
+				return xmlResponse(http.StatusOK, `<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>InternalError</Code>
+  <Message>We encountered an internal error. Please try again.</Message>
+</Error>`), nil
+			})
+
+			cp := newS3Copier(src, dest, CopierOpt{Concurrency: 1})
+			var copied atomic.Int64
+			err := cp.CopyObjects(t.Context(), []CopyAttr{{
+				Src:     ObjectAttr{Key: "src-key", Length: 128},
+				DestKey: "dest-key",
+			}}, WithCopied(&copied))
+			require.ErrorContains(t, err, "InternalError")
+			assert.Greater(t, copyReqCount.Load(), int32(1), "embedded 200 error must trigger SDK retries")
+			assert.Zero(t, copied.Load())
+		})
 	})
 
 	t.Run("SinglePartMissingSourceWrapsErrObjectNotFound", func(t *testing.T) {

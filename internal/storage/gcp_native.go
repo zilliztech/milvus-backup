@@ -43,22 +43,6 @@ func (gcm *gcpNativeClient) UploadObject(ctx context.Context, i UploadObjectInpu
 	return wc.Close()
 }
 
-func (gcm *gcpNativeClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(*gcpNativeClient)
-	if !ok {
-		return fmt.Errorf("storage: gcp native copy object only supports a gcp native source client")
-	}
-
-	srcObj := gcm.client.Bucket(srcCli.cfg.Bucket).Object(i.SrcAttr.Key)
-	dstObj := gcm.client.Bucket(gcm.cfg.Bucket).Object(i.DestKey)
-
-	if _, err := dstObj.CopierFrom(srcObj).Run(ctx); err != nil {
-		return fmt.Errorf("storage: gcp native copy object from %s to %s: %w", i.SrcAttr.Key, i.DestKey, err)
-	}
-
-	return nil
-}
-
 func (gcm *gcpNativeClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	obj := gcm.client.Bucket(gcm.cfg.Bucket).Object(key)
 	attrs, err := obj.Attrs(ctx)

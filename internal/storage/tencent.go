@@ -11,9 +11,8 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
-// newTencentClient returns an S3 client which is compatible for tencent COS.
-// COS resolves buckets by virtual host, so the client keeps the DNS-style
-// lookup the minio client used.
+// newTencentClient returns an S3-compatible client for Tencent Cloud COS.
+// COS resolves buckets by virtual host.
 func newTencentClient(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {

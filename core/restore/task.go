@@ -197,6 +197,7 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 		logger: logger,
 	}
 
+	var copyOpt storage.CopierOpt
 	if format == meta.FormatSnapshot {
 		// Secondaries need an import job to commit two-phase, so their auto path
 		// is the import api rather than the restore api. The target's capabilities
@@ -221,13 +222,14 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 			zap.Bool("external_spec_set", source.ExternalSpec != ""),
 			zap.Bool("source_sas_set", source.SourceSASSet))
 	} else {
-		mode, err := storage.ParseCopyMode(args.Params.Transfer.Mode.Val)
+		var err error
+		copyOpt, err = storage.NewCopierOpt(args.Params.Transfer)
 		if err != nil {
 			return nil, fmt.Errorf("restore: parse transfer mode: %w", err)
 		}
-		task.copyMode = mode
+		task.copyMode = copyOpt.Mode
 		logger.Info("resolved transfer mode",
-			zap.String("transfer_mode", mode.String()),
+			zap.String("transfer_mode", copyOpt.Mode.String()),
 			zap.Bool("staging", task.needStaging()))
 	}
 
@@ -242,9 +244,9 @@ func NewTask(ctx context.Context, args TaskArgs) (*Task, error) {
 
 	metaOnly := args.Option != nil && args.Option.MetaOnly
 	if format == meta.FormatBinlog && !metaOnly && task.needStaging() {
-		copier, err := newStagingCopier(args.Params.Transfer, task.copyMode, args.BackupStorage, args.MilvusStorage)
+		copier, err := storage.NewCopier(args.BackupStorage, args.MilvusStorage, copyOpt)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("restore: create storage copier: %w", err)
 		}
 		task.copier = copier
 	}

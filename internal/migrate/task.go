@@ -239,10 +239,6 @@ func Plan(args PlanArgs) task.Node {
 	if newStorage == nil {
 		newStorage = newVolumeStorage
 	}
-	newCopier := args.newCopier
-	if newCopier == nil {
-		newCopier = storage.NewCopier
-	}
 
 	vol := newVolume(args.ClusterID, args.TaskID, args.CloudCli)
 	staging := task.NewSlot[stagingTarget]("staging-volume")
@@ -258,7 +254,7 @@ func Plan(args PlanArgs) task.Node {
 			src:         args.BackupStorage,
 			srcPrefix:   args.BackupDir,
 			concurrency: args.Concurrency,
-			newCopier:   newCopier,
+			newCopier:   args.newCopier,
 			staging:     staging.Reader(),
 		}),
 		task.Leaf("start-migrate", &startMigrateTask{

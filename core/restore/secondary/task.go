@@ -36,8 +36,6 @@ import (
 )
 
 const (
-	_mib = 1 << 20
-
 	// How long to let the target apply the DDL before concluding that a
 	// collection the restore created is not there.
 	_restoreVerifyTimeout  = 30 * time.Second
@@ -563,24 +561,6 @@ func (t *Task) pchTS() (map[string]uint64, error) {
 	return pchTS, nil
 }
 
-func stagingCopierOpt(params *cfg.Config) (storage.CopierOpt, error) {
-	mode, err := storage.ParseCopyMode(params.Transfer.Mode.Val)
-	if err != nil {
-		return storage.CopierOpt{}, fmt.Errorf("secondary: parse transfer mode: %w", err)
-	}
-
-	var threshold int64
-	if mb := params.Transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
-		threshold = mb * _mib
-	}
-
-	return storage.CopierOpt{
-		Mode:               mode,
-		Concurrency:        params.Transfer.Concurrency.Val,
-		MultipartThreshold: threshold,
-	}, nil
-}
-
 func (t *Task) ensureStagingCopier(opt storage.CopierOpt, stageBinlogs bool) (storage.Copier, error) {
 	if !stageBinlogs && !t.planStagesBinlogs() {
 		return nil, nil
@@ -618,9 +598,9 @@ func (t *Task) binlogDMLTaskArgs() (binlogDMLTaskArgs, error) {
 		return binlogDMLTaskArgs{}, err
 	}
 
-	opt, err := stagingCopierOpt(t.args.Params)
+	opt, err := storage.NewCopierOpt(t.args.Params.Transfer)
 	if err != nil {
-		return binlogDMLTaskArgs{}, err
+		return binlogDMLTaskArgs{}, fmt.Errorf("secondary: parse transfer mode: %w", err)
 	}
 
 	stageBinlogs := needStaging(t.args.BackupStorage, t.args.MilvusStorage, opt.Mode)
