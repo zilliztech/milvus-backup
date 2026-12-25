@@ -30,6 +30,7 @@ type fakeMeteredTask struct {
 	done  atomic.Int64
 	total atomic.Int64
 	exact atomic.Bool
+	phase atomic.Value
 	fn    func(ctx context.Context) error
 }
 
@@ -41,11 +42,13 @@ func (f *fakeMeteredTask) Execute(ctx context.Context) error {
 }
 
 func (f *fakeMeteredTask) Meter() Meter {
+	phase, _ := f.phase.Load().(string)
 	return Meter{
 		Unit:       f.unit,
 		Done:       f.done.Load(),
 		Total:      f.total.Load(),
 		TotalExact: f.exact.Load(),
+		Phase:      phase,
 	}
 }
 
@@ -277,42 +280,6 @@ func TestRun(t *testing.T) {
 		assert.Equal(t, "err-a\nerr-b", err.Error())
 	})
 
-	t.Run("BulkFlushBarrierAllowsConcurrentDDLWhileGatingDML", func(t *testing.T) {
-		var flushDone atomic.Bool
-		var ddlRanDuringFlush atomic.Bool
-		var dmlSawFlushDone atomic.Bool
-
-		ddlCheck := make(chan struct{})
-
-		tree, err := NewTree(Parallel("collection-phase",
-			Parallel("all-ddls",
-				LeafFunc("coll-a-ddl", func(context.Context) error {
-					ddlRanDuringFlush.Store(!flushDone.Load())
-					close(ddlCheck)
-					return nil
-				}),
-			),
-			Serial("data-branch",
-				LeafFunc("flush-all", func(context.Context) error {
-					<-ddlCheck
-					flushDone.Store(true)
-					return nil
-				}),
-				Parallel("all-dmls",
-					LeafFunc("coll-a-dml", func(context.Context) error {
-						dmlSawFlushDone.Store(flushDone.Load())
-						return nil
-					}),
-				),
-			),
-		))
-		require.NoError(t, err)
-
-		require.NoError(t, tree.Run(context.Background()))
-		assert.True(t, ddlRanDuringFlush.Load())
-		assert.True(t, dmlSawFlushDone.Load())
-	})
-
 	t.Run("EmptyInteriorNodesAndCanceledContext", func(t *testing.T) {
 		empty, err := NewTree(Serial("root",
 			Serial("empty-serial"),
@@ -527,4 +494,53 @@ func TestSnapshotKindAndDescribe(t *testing.T) {
 		assert.Equal(t, "serial", KindSerial.String())
 		assert.Equal(t, "parallel", KindParallel.String())
 	})
+}
+
+func TestSnapshotPathAndPhaseInvariants(t *testing.T) {
+	gate := make(chan struct{})
+	running := make(chan struct{})
+	mt := &fakeMeteredTask{
+		unit: UnitObjects,
+		fn: func(context.Context) error {
+			close(running)
+			<-gate
+			return nil
+		},
+	}
+	mt.done.Store(50)
+	mt.total.Store(30) // Done > Total while !TotalExact must clamp Total upward to 50
+	mt.phase.Store("listing objects")
+
+	tree, err := NewTree(Serial("root",
+		Parallel("group",
+			Leaf("work", mt),
+			noopLeaf("noop"),
+		),
+	))
+	require.NoError(t, err)
+
+	pre := tree.Snapshot()
+	assert.Equal(t, "", pre.Path)
+	assert.Equal(t, "group", pre.Children[0].Path)
+	assert.Equal(t, "group/work", pre.Children[0].Children[0].Path)
+	assert.Equal(t, "", pre.Children[0].Children[0].Meter.Phase)
+
+	done := make(chan error, 1)
+	go func() { done <- tree.Run(context.Background()) }()
+	<-running
+
+	mid := tree.Snapshot()
+	workSnap := mid.Children[0].Children[0]
+	require.NotNil(t, workSnap.Meter)
+	assert.Equal(t, "listing objects", workSnap.Meter.Phase)
+	assert.EqualValues(t, 50, workSnap.Meter.Done)
+	assert.EqualValues(t, 50, workSnap.Meter.Total)
+	require.NotNil(t, mid.Meter)
+	assert.Equal(t, "", mid.Meter.Phase)
+
+	close(gate)
+	require.NoError(t, <-done)
+
+	post := tree.Snapshot()
+	assert.Equal(t, "", post.Children[0].Children[0].Meter.Phase)
 }

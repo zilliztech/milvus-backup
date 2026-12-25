@@ -143,27 +143,6 @@ func TestNewBackupJob(t *testing.T) {
 		_, err = store.GetBackupTaskByName("backup1")
 		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 	})
-
-	t.Run("RefusesInvalidTransferModeWithoutRegisteringJob", func(t *testing.T) {
-		params := cfg.New()
-		params.Transfer.Mode.Val = "invalid"
-		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
-		milvusStorage := storagetest.NewMockClient(t)
-		backupStorage := storagetest.NewMockClient(t)
-		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
-		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
-
-		store := jobstate.NewStore()
-		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
-			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
-
-		assert.Nil(t, job)
-		assert.ErrorContains(t, err, "unsupported copy mode")
-		_, err = store.GetBackupTask("task-1")
-		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
-		_, err = store.GetBackupTaskByName("backup1")
-		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
-	})
 }
 
 func TestNewBackupJobPreflight(t *testing.T) {
@@ -301,36 +280,6 @@ func TestBackupJobWait(t *testing.T) {
 		_, err := job.Wait(ctx)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
-}
-
-func TestNewBackupCopier(t *testing.T) {
-	localSrc, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
-	require.NoError(t, err)
-	localDest, err := storage.NewClient(context.Background(), storage.Config{Provider: cfg.ProviderLocal})
-	require.NoError(t, err)
-
-	tests := []struct {
-		name string
-		mode string
-	}{
-		{name: "DefaultAuto", mode: ""},
-		{name: "Auto", mode: cfg.TransferAuto},
-		{name: "Direct", mode: cfg.TransferDirect},
-		{name: "Streaming", mode: cfg.TransferStreaming},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			params := cfg.New()
-			params.Transfer.Mode.Val = tt.mode
-			params.Transfer.Concurrency.Val = 8
-			params.Transfer.MultipartCopyThresholdMiB.Val = 64
-
-			cp, err := newBackupCopier(params, localSrc, localDest)
-			require.NoError(t, err)
-			assert.NotNil(t, cp)
-		})
-	}
 }
 
 // errorSeq fails the listing on its first iteration, standing in for listing

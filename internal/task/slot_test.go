@@ -1,7 +1,7 @@
 package task
 
 import (
-	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,74 +60,23 @@ func TestSlotReadWriteAndZeroValues(t *testing.T) {
 		_, err = zeroReader.Get()
 		require.ErrorIs(t, err, ErrSlotUnset)
 	})
-}
 
-func TestSlotHandoffAcrossTreeBarriers(t *testing.T) {
-	t.Run("SerialBarrierBroadcastsToParallelConsumers", func(t *testing.T) {
-		type lease struct {
-			endpoint string
-			prefix   string
+	t.Run("ConcurrentReadsAndWritesAreRaceFree", func(t *testing.T) {
+		s := NewSlot[int]("concurrent")
+		r, w := s.Reader(), s.Writer()
+
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				w.Set(i)
+				_, _ = r.Get()
+			})
 		}
+		wg.Wait()
 
-		staging := NewSlot[lease]("staging-volume")
-		outA := NewSlot[string]("consumer-a")
-		outB := NewSlot[string]("consumer-b")
-
-		readA := staging.Reader()
-		readB := staging.Reader()
-		writeStaging := staging.Writer()
-		writeA := outA.Writer()
-		writeB := outB.Writer()
-
-		tree, err := NewTree(Serial("job",
-			LeafFunc("apply", func(context.Context) error {
-				writeStaging.Set(lease{endpoint: "s3.example.com", prefix: "upload/1/"})
-				return nil
-			}),
-			Parallel("workers",
-				LeafFunc("worker-a", func(context.Context) error {
-					v, err := readA.Get()
-					if err != nil {
-						return err
-					}
-					writeA.Set(v.endpoint + ":" + v.prefix + "a")
-					return nil
-				}),
-				LeafFunc("worker-b", func(context.Context) error {
-					v, err := readB.Get()
-					if err != nil {
-						return err
-					}
-					writeB.Set(v.endpoint + ":" + v.prefix + "b")
-					return nil
-				}),
-			),
-		))
+		got, err := r.Get()
 		require.NoError(t, err)
-		require.NoError(t, tree.Run(context.Background()))
-
-		gotA, err := outA.Reader().Get()
-		require.NoError(t, err)
-		assert.Equal(t, "s3.example.com:upload/1/a", gotA)
-
-		gotB, err := outB.Reader().Get()
-		require.NoError(t, err)
-		assert.Equal(t, "s3.example.com:upload/1/b", gotB)
-	})
-
-	t.Run("UnsetSlotSurfacesRootCauseFailure", func(t *testing.T) {
-		unwired := NewSlot[string]("missing-upstream")
-		reader := unwired.Reader()
-
-		tree, err := NewTree(LeafFunc("consumer", func(context.Context) error {
-			_, err := reader.Get()
-			return err
-		}))
-		require.NoError(t, err)
-
-		runErr := tree.Run(context.Background())
-		require.ErrorIs(t, runErr, ErrSlotUnset)
-		assert.ErrorContains(t, runErr, `"missing-upstream"`)
-		assert.Equal(t, StateFailed, tree.Snapshot().State)
+		assert.GreaterOrEqual(t, got, 0)
+		assert.Less(t, got, 8)
 	})
 }

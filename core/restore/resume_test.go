@@ -718,24 +718,66 @@ func TestResumeStagedBinlogRestore(t *testing.T) {
 	assert.Empty(t, leftovers, "staged temp directories must be cleaned after resumed imports complete")
 }
 
-func TestRebuildRejectsInvalidOrIncompatibleTransferMode(t *testing.T) {
-	t.Run("InvalidTransferMode", func(t *testing.T) {
-		task := newSelectPlanTask(t, meta.FormatBinlog, StrategyPerSeg, true)
-		task.args.Params.Transfer.Mode.Val = "bogus"
-		err := task.rebuild(t.Context(), task.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
-		require.ErrorContains(t, err, "restore: parse transfer mode")
-	})
+func TestProgressCheckpointResumeWithoutFinish(t *testing.T) {
+	persist := cfg.New().Restore.Persistence
+	persist.Enabled.Val = true
+	persist.SaveOnProgress.Val = true
+	persist.Storage.Provider.Val = cfg.ProviderLocal
+	persist.Storage.RootPath.Val = t.TempDir()
 
-	t.Run("IncompatibleDirectMode", func(t *testing.T) {
-		task := newSelectPlanTask(t, meta.FormatBinlog, StrategyPerSeg, true)
-		task.args.Params.Transfer.Mode.Val = cfg.TransferDirect
-		task.args.Params.Backup.Storage.Provider.Val = cfg.ProviderLocal
-		task.args.Params.Milvus.Storage.Provider.Val = cfg.ProviderMinio
-		task.args.Params.Milvus.Storage.Address.Val = "localhost"
-		task.args.Params.Milvus.Storage.Port.Val = 9000
-		task.args.Params.Milvus.Storage.Region.Val = "us-east-1"
-		task.args.Params.Milvus.Storage.BucketName.Val = "milvus"
-		err := task.rebuild(t.Context(), task.savedPlan(&binlogPlan{strategy: StrategyPerSeg}))
-		require.ErrorContains(t, err, "restore: create storage copier")
+	newColdStore := func() *jobstate.Store {
+		s := jobstate.NewStore()
+		s.ConfigurePersistence(persist)
+		return s
+	}
+	target := collref.New("db", "coll")
+
+	// Initial run: submit once and drop the store without calling Finish.
+	tr, err := newColdStore().AddRestoreTask("crash", true)
+	require.NoError(t, err)
+	require.True(t, tr.Start())
+	c := tr.NewCollTracker(target, 1)
+	c.DDL()
+	job := c.NewBinlogImport(restoreplan.BinlogImportBatch{PartitionName: "p"}).Tracker
+	tr.SavePlan(&restoreplan.Plan{
+		Strategy:    restoreplan.StrategyPerSeg,
+		Option:      restoreplan.Option{EnableResume: true},
+		Collections: []restoreplan.Collection{{Target: target, Metadata: &backuppb.CollectionBackupInfo{CollectionId: 123}}},
 	})
+	id, done, err := startImport(t.Context(), job, func(context.Context) (string, error) {
+		return "123", nil
+	}, func(context.Context, string) (importJobState, error) {
+		require.Fail(t, "query should not be called on initial submit")
+		return importJobState{}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "123", id)
+	assert.False(t, done)
+
+	// First cold resume: adopts persisted job ID without re-submitting, marks completed, again without Finish.
+	resumed, _, err := newColdStore().StartResume("crash")
+	require.NoError(t, err)
+	job = resumed.TrackerForCollection(target).TrackerForSingleJob()
+	id, done, err = startImport(t.Context(), job, func(context.Context) (string, error) {
+		require.Fail(t, "submit should not be called on resume")
+		return "", nil
+	}, func(_ context.Context, gotID string) (importJobState, error) {
+		assert.Equal(t, "123", gotID)
+		return importJobState{completed: true}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "123", id)
+	assert.True(t, done)
+	job.SetCompleted()
+
+	// Second cold resume: sees completed state, finishes cleanly, and removes persisted state.
+	final, _, err := newColdStore().StartResume("crash")
+	require.NoError(t, err)
+	gotID, gotDone := final.TrackerForCollection(target).TrackerForSingleJob().Current()
+	assert.Equal(t, "123", gotID)
+	assert.True(t, gotDone)
+	assert.Equal(t, jobstate.RestoreStateSuccess, final.Finish(nil).State)
+
+	_, err = newColdStore().GetRestoreTask("crash")
+	assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
 }

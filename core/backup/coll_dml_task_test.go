@@ -543,7 +543,9 @@ func TestCollDMLTask_Execute(t *testing.T) {
 						fn(&co)
 					}
 				}
-				require.NotNil(t, co.Copied)
+				if co.Copied == nil {
+					return errors.New("expected non-nil Copied counter")
+				}
 
 				mu.Lock()
 				gotAttrs = append(gotAttrs, attrs...)

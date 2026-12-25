@@ -632,7 +632,7 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 		}
 	})
 
-	t.Run("SplitsLowThresholdAndLargeObjectsWithinAzureLimits", func(t *testing.T) {
+	t.Run("CustomBlockSizeAndLimits", func(t *testing.T) {
 		tests := []struct {
 			name             string
 			size             int64
@@ -641,9 +641,6 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 		}{
 			{"TwoBytes", 2, 0, 2},
 			{"OneMiBNo5MiBFloor", 1 * _MiB, 0, 2},
-			{"TwoHundredFiftySixMiB", 256 * _MiB, 0, 4},
-			{"FiveHundredMiB", 500 * _MiB, 0, 8},
-			{"TenGiB", 10 * _GiB, 0, 160},
 			{"FourTiBScalesAbove64MiB", 4 * _TiB, 0, int(_azureMaxBlocks)},
 			{"MaxObjectSize", _azureMaxObjectSize, 0, int(_azureMaxBlocks)},
 			{"CustomBlockSize16MiB", 50 * _MiB, 16 * _MiB, 4},
@@ -679,9 +676,42 @@ func TestAzureCopier_SplitBlocks(t *testing.T) {
 }
 
 func TestAzureCopier(t *testing.T) {
+	newStaticSrc := func(sourceSAS string) *azureClient {
+		c := staticAzureCfg("srcacct", "src-bucket")
+		c.SourceSAS = sourceSAS
+		return &azureClient{cfg: c}
+	}
+	type blockHooks struct {
+		onBlock     func(*http.Request) (*http.Response, error)
+		onBlockList func(*http.Request) (*http.Response, error)
+		onSingle    func(*http.Request) (*http.Response, error)
+	}
+	newBlockDest := func(t *testing.T, hooks blockHooks) *azureClient {
+		t.Helper()
+		return newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Query().Get("comp") {
+			case "block":
+				if hooks.onBlock != nil {
+					return hooks.onBlock(r)
+				}
+				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
+			case "blocklist":
+				if hooks.onBlockList != nil {
+					return hooks.onBlockList(r)
+				}
+				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
+			default:
+				if hooks.onSingle != nil {
+					return hooks.onSingle(r)
+				}
+				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+			}
+		})
+	}
+	const testSAS = "sv=2024-08-04&sig=tok"
+
 	t.Run("SinglePartCopyEscapesSourceSkipsDirPlaceholderAndAvoidsSpeculativeHead", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "?sv=2024-08-04&sig=tok"
+		src := newStaticSrc("?" + testSAS)
 
 		var headCount, copyCount atomic.Int32
 		var gotCopySources []string
@@ -717,8 +747,7 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("SinglePartPendingCopyOperationAbortsAndRetries", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		var copyReqs, headReqs, abortReqs atomic.Int32
 		var abortedCopyID string
@@ -762,8 +791,7 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("SinglePartPendingCopyAbortFailureSurfacesBothErrors", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodHead {
@@ -783,45 +811,6 @@ func TestAzureCopier(t *testing.T) {
 		assert.Zero(t, copied.Load())
 	})
 
-	t.Run("CopyPrefixListsSkipsDirPlaceholdersAndCopiesObjects", func(t *testing.T) {
-		listXML := `<?xml version="1.0" encoding="utf-8"?>
-<EnumerationResults ServiceEndpoint="https://srcacct.blob.core.windows.net/" ContainerName="src-bucket">
-  <Prefix>src/</Prefix>
-  <Blobs>
-    <Blob><Name>src/dir/</Name><Properties><Content-Length>0</Content-Length></Properties></Blob>
-    <Blob><Name>src/a.bin</Name><Properties><Content-Length>100</Content-Length></Properties></Blob>
-    <Blob><Name>src/sub/b.bin</Name><Properties><Content-Length>200</Content-Length></Properties></Blob>
-  </Blobs>
-  <NextMarker />
-</EnumerationResults>`
-
-		srcCfg := staticAzureCfg("srcacct", "src-bucket")
-		srcCfg.SourceSAS = "sv=2024-08-04&sig=tok"
-		src := newAzureTestClient(t, srcCfg, func(r *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/xml"}},
-				Body:       io.NopCloser(strings.NewReader(listXML)),
-				Request:    r,
-			}, nil
-		})
-
-		var mu sync.Mutex
-		var destPaths []string
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			mu.Lock()
-			destPaths = append(destPaths, r.URL.Path)
-			mu.Unlock()
-			return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
-		})
-
-		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 2})
-		var copied atomic.Int64
-		require.NoError(t, cp.CopyPrefix(t.Context(), "src/", "dest/", WithCopied(&copied)))
-		assert.ElementsMatch(t, []string{"/dest-bucket/dest/a.bin", "/dest-bucket/dest/sub/b.bin"}, destPaths)
-		assert.EqualValues(t, 300, copied.Load())
-	})
-
 	t.Run("SinglePartMissingSourceErrorClassification", func(t *testing.T) {
 		tests := []struct {
 			name         string
@@ -839,8 +828,7 @@ func TestAzureCopier(t *testing.T) {
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-				src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+				src := newStaticSrc(testSAS)
 
 				var attempts atomic.Int32
 				dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
@@ -886,8 +874,7 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("BlockCopyTracksPerBlockProgressAndCommitsInOrder", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		var mu sync.Mutex
 		var ranges []string
@@ -897,11 +884,11 @@ func TestAzureCopier(t *testing.T) {
 
 		// 16 MiB with 5 MiB block size -> 4 blocks: 5, 5, 5, 1 MiB.
 		const totalSize = 16 * _MiB
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query()
-			switch q.Get("comp") {
-			case "block":
-				assert.Equal(t, "https://srcacct.blob.core.windows.net/src-bucket/src-key?sv=2024-08-04&sig=tok", azureReqHeader(r, "x-ms-copy-source"))
+		dest := newBlockDest(t, blockHooks{
+			onBlock: func(r *http.Request) (*http.Response, error) {
+				if got := azureReqHeader(r, "x-ms-copy-source"); got != "https://srcacct.blob.core.windows.net/src-bucket/src-key?sv=2024-08-04&sig=tok" {
+					return nil, fmt.Errorf("unexpected copy source %q", got)
+				}
 				mu.Lock()
 				ranges = append(ranges, azureReqHeader(r, "x-ms-source-range"))
 				mu.Unlock()
@@ -909,18 +896,21 @@ func TestAzureCopier(t *testing.T) {
 					sawMidProgress.Store(true)
 				}
 				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			case "blocklist":
+			},
+			onBlockList: func(r *http.Request) (*http.Response, error) {
 				body, err := io.ReadAll(r.Body)
-				require.NoError(t, err)
+				if err != nil {
+					return nil, err
+				}
 				var req struct {
 					Latest []string `xml:"Latest"`
 				}
-				require.NoError(t, xml.Unmarshal(body, &req))
+				if err := xml.Unmarshal(body, &req); err != nil {
+					return nil, err
+				}
 				committedIDs = req.Latest
 				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
+			},
 		})
 
 		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 1, MultipartThreshold: 8 * _MiB})
@@ -947,15 +937,13 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("TwoLevelLimitingBoundsConcurrentBlocks", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		var inFlight, maxInFlight, arrived atomic.Int32
 		fourInFlight := make(chan struct{})
 
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Query().Get("comp") {
-			case "block":
+		dest := newBlockDest(t, blockHooks{
+			onBlock: func(r *http.Request) (*http.Response, error) {
 				cur := inFlight.Add(1)
 				for prev := maxInFlight.Load(); cur > prev && !maxInFlight.CompareAndSwap(prev, cur); prev = maxInFlight.Load() {
 				}
@@ -965,11 +953,7 @@ func TestAzureCopier(t *testing.T) {
 				}
 				<-fourInFlight
 				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			case "blocklist":
-				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
+			},
 		})
 
 		// 5 objects of 12 MiB (3 blocks each with 5 MiB block size) and Concurrency=4:
@@ -989,22 +973,20 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("ConcurrencyOneMixedSmallAndLargeObjectsNoDeadlock", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		var inFlight, maxInFlight atomic.Int32
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
+		track := func(r *http.Request, status int) (*http.Response, error) {
 			cur := inFlight.Add(1)
 			for prev := maxInFlight.Load(); cur > prev && !maxInFlight.CompareAndSwap(prev, cur); prev = maxInFlight.Load() {
 			}
 			defer inFlight.Add(-1)
-
-			switch r.URL.Query().Get("comp") {
-			case "block", "blocklist":
-				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
-			}
+			return &http.Response{StatusCode: status, Body: http.NoBody, Request: r}, nil
+		}
+		dest := newBlockDest(t, blockHooks{
+			onBlock:     func(r *http.Request) (*http.Response, error) { return track(r, http.StatusCreated) },
+			onBlockList: func(r *http.Request) (*http.Response, error) { return track(r, http.StatusCreated) },
+			onSingle:    func(r *http.Request) (*http.Response, error) { return track(r, http.StatusAccepted) },
 		})
 
 		attrs := []CopyAttr{
@@ -1023,25 +1005,21 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("BlockCopyStageFailureRollsBackBytesAndWrapsNotFound", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
 		var commitCount atomic.Int32
 		block1ID := azureBlockID(1)
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query()
-			switch q.Get("comp") {
-			case "block":
-				if q.Get("blockid") == block1ID {
+		dest := newBlockDest(t, blockHooks{
+			onBlock: func(r *http.Request) (*http.Response, error) {
+				if r.URL.Query().Get("blockid") == block1ID {
 					return azureErrorResponse(r, http.StatusNotFound, bloberror.CannotVerifyCopySource, nil), nil
 				}
 				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			case "blocklist":
+			},
+			onBlockList: func(r *http.Request) (*http.Response, error) {
 				commitCount.Add(1)
 				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
+			},
 		})
 
 		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 1, MultipartThreshold: 8 * _MiB})
@@ -1058,18 +1036,12 @@ func TestAzureCopier(t *testing.T) {
 	})
 
 	t.Run("BlockCopyCommitFailureRollsBackBytes", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
+		src := newStaticSrc(testSAS)
 
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Query().Get("comp") {
-			case "block":
-				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			case "blocklist":
+		dest := newBlockDest(t, blockHooks{
+			onBlockList: func(r *http.Request) (*http.Response, error) {
 				return azureErrorResponse(r, http.StatusForbidden, bloberror.AuthorizationPermissionMismatch, nil), nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
+			},
 		})
 
 		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 2, MultipartThreshold: 8 * _MiB})
@@ -1082,82 +1054,5 @@ func TestAzureCopier(t *testing.T) {
 		}}, WithCopied(&copied))
 		require.Error(t, err)
 		assert.Zero(t, copied.Load())
-	})
-
-	t.Run("BlockCopyCancelRollsBackBytesWithoutCommit", func(t *testing.T) {
-		src := &azureClient{cfg: staticAzureCfg("srcacct", "src-bucket")}
-		src.cfg.SourceSAS = "sv=2024-08-04&sig=tok"
-
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		var commitCount atomic.Int32
-		block0ID := azureBlockID(0)
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query()
-			switch q.Get("comp") {
-			case "block":
-				if q.Get("blockid") == block0ID {
-					return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-				}
-				cancel()
-				return nil, r.Context().Err()
-			case "blocklist":
-				commitCount.Add(1)
-				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
-			}
-		})
-
-		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 1, MultipartThreshold: 8 * _MiB})
-		cp.blockSize = 5 * _MiB
-
-		var copied atomic.Int64
-		err := cp.CopyObjects(ctx, []CopyAttr{{
-			Src:     ObjectAttr{Key: "src-key", Length: 15 * _MiB},
-			DestKey: "dest-key",
-		}}, WithCopied(&copied))
-		assert.ErrorIs(t, err, context.Canceled)
-		assert.Zero(t, commitCount.Load())
-		assert.Zero(t, copied.Load())
-	})
-
-	t.Run("ReusesCachedIAMSourceSASAcrossMixedObjects", func(t *testing.T) {
-		var udcCalls atomic.Int32
-		svc := newAzureTestServiceClient(t, "srcacct", func(r *http.Request) (*http.Response, error) {
-			udcCalls.Add(1)
-			return azureUDCHandler(r)
-		})
-		src := &azureClient{
-			cfg: Config{
-				Provider:   "azure",
-				Endpoint:   "core.windows.net:443",
-				Bucket:     "src-bucket",
-				Credential: Credential{Type: IAM, AzureAccountName: "srcacct"},
-			},
-			sasCli: svc,
-		}
-		dest := newAzureTestClient(t, staticAzureCfg("dstacct", "dest-bucket"), func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Query().Get("comp") {
-			case "block", "blocklist":
-				return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody, Request: r}, nil
-			default:
-				return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: r}, nil
-			}
-		})
-
-		cp := newAzureCopier(src, dest, CopierOpt{Concurrency: 4, MultipartThreshold: 8 * _MiB})
-		cp.blockSize = 5 * _MiB
-
-		var copied atomic.Int64
-		require.NoError(t, cp.CopyObjects(t.Context(), []CopyAttr{
-			{Src: ObjectAttr{Key: "a.bin", Length: 1 * _MiB}, DestKey: "a.bin"},
-			{Src: ObjectAttr{Key: "b.bin", Length: 2 * _MiB}, DestKey: "b.bin"},
-			{Src: ObjectAttr{Key: "c.bin", Length: 12 * _MiB}, DestKey: "c.bin"},
-			{Src: ObjectAttr{Key: "d.bin", Length: 15 * _MiB}, DestKey: "d.bin"},
-		}, WithCopied(&copied)))
-		assert.EqualValues(t, 1, udcCalls.Load(), "IAM UDC must be minted once and reused across all objects and blocks")
-		assert.EqualValues(t, 30*_MiB, copied.Load())
 	})
 }

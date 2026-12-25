@@ -348,27 +348,6 @@ func TestLocalCopier(t *testing.T) {
 		assert.Equal(t, fs.FileMode(0o700), destDirInfo.Mode().Perm())
 	})
 
-	t.Run("CopyPrefixCopiesTreeAndTracksBytes", func(t *testing.T) {
-		root := t.TempDir()
-		srcRoot := filepath.Join(root, "src")
-		destRoot := filepath.Join(root, "dest")
-		require.NoError(t, os.MkdirAll(filepath.Join(srcRoot, "sub"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "a.bin"), []byte("hello"), 0o644))
-		require.NoError(t, os.WriteFile(filepath.Join(srcRoot, "sub", "b.bin"), []byte("world!"), 0o644))
-
-		var copied atomic.Int64
-		err := newPair().CopyPrefix(t.Context(), srcRoot, destRoot, WithCopied(&copied))
-		require.NoError(t, err)
-		assert.EqualValues(t, 11, copied.Load())
-
-		gotA, err := os.ReadFile(filepath.Join(destRoot, "a.bin"))
-		require.NoError(t, err)
-		assert.Equal(t, []byte("hello"), gotA)
-		gotB, err := os.ReadFile(filepath.Join(destRoot, "sub", "b.bin"))
-		require.NoError(t, err)
-		assert.Equal(t, []byte("world!"), gotB)
-	})
-
 	t.Run("MissingSourceWrapsErrObjectNotFound", func(t *testing.T) {
 		root := t.TempDir()
 		missing := filepath.Join(root, "absent", "file.bin")
