@@ -128,13 +128,10 @@ func TestCopyTaskExecute(t *testing.T) {
 			})
 		}
 
-		_, err := newTask(nil).Execute(t.Context(), []partitionDir{{insertLogDir: insertSrc}})
-		require.ErrorContains(t, err, "restore: storage copier is nil")
-
 		failCopier := &stubCopier{copyPrefix: func(context.Context, string, string, ...storage.CopyOpt) error {
 			return assert.AnError
 		}}
-		_, err = newTask(failCopier).Execute(t.Context(), []partitionDir{{deltaLogDir: insertSrc}})
+		_, err := newTask(failCopier).Execute(t.Context(), []partitionDir{{deltaLogDir: insertSrc}})
 		require.ErrorIs(t, err, assert.AnError)
 		assert.ErrorContains(t, err, "restore: copy delta log dir")
 

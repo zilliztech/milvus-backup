@@ -13,14 +13,6 @@ import (
 	"golang.org/x/oauth2"
 )
 
-type CopyObjectInput struct {
-	SrcCli Client
-
-	SrcAttr ObjectAttr
-
-	DestKey string
-}
-
 type UploadObjectInput struct {
 	Key  string
 	Body io.Reader
@@ -74,10 +66,6 @@ type Config struct {
 	// credential) and rendered into the extfs handed to Milvus alongside the
 	// destination credentials.
 	SourceSAS string
-
-	// MultipartCopyThresholdMiB is the file size threshold above which multipart copy is used.
-	// Default is 500 MiB if not set. GCP does not support multipart copy.
-	MultipartCopyThresholdMiB int64
 }
 
 type Credential struct {
@@ -145,9 +133,6 @@ func (c CredentialType) String() string {
 type Client interface {
 	Config() Config
 
-	// CopyObject copy an object from src to dest, call on dest client.
-	// The implementation of CopyObject must directly use the copy API provided by the service provider,
-	CopyObject(ctx context.Context, i CopyObjectInput) error
 	// HeadObject determines if an object exists and you have permission to
 	// access it. A missing key returns an error wrapping ErrObjectNotFound.
 	HeadObject(ctx context.Context, key string) (ObjectAttr, error)

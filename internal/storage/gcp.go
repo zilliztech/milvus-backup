@@ -20,7 +20,6 @@ const (
 )
 
 var _ Client = (*gcpClient)(nil)
-var _ s3Backed = (*gcpClient)(nil)
 
 // gcpClient wraps the minio-backed GCS client to lock its method set to
 // exactly Client: embedding the interface (not *minioClient) promotes only
@@ -32,11 +31,6 @@ var _ s3Backed = (*gcpClient)(nil)
 type gcpClient struct {
 	Client
 }
-
-// s3Cfg re-declares the s3Backed capability the embedding hides, so a
-// gcp to gcp server-side copy still resolves its source bucket through
-// CopyObject's capability probe.
-func (g *gcpClient) s3Cfg() Config { return g.Config() }
 
 // gcpTransport wraps http.Transport, add an auth header to support GCP native auth
 type gcpTransport struct {

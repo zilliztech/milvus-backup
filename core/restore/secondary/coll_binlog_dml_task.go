@@ -496,10 +496,6 @@ func (dmlt *collBinlogDMLTask) stageBatch(ctx context.Context, b batch, tempDir 
 }
 
 func (dmlt *collBinlogDMLTask) copyToMilvusStorage(ctx context.Context, tempDir, srcPrefix string) (string, error) {
-	if dmlt.copier == nil {
-		return "", errors.New("secondary: storage copier is nil")
-	}
-
 	dest := path.Join(tempDir, strings.Replace(srcPrefix, dmlt.backupDir, "", 1)) + "/"
 	destKey := dmlt.destKey(dest)
 	dmlt.logger.Info("milvus and backup store in different bucket, stage binlogs first",

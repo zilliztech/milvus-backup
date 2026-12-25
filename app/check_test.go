@@ -112,58 +112,6 @@ func expectWriteAndCopy(t *testing.T, milvusCli, backupCli *storagetest.MockClie
 	return copier
 }
 
-func TestCheckCopierOpt(t *testing.T) {
-	tests := []struct {
-		name    string
-		mode    string
-		want    storage.CopierOpt
-		wantErr bool
-	}{
-		{
-			name: "EmptyDefaultsToAuto",
-			mode: "",
-			want: storage.CopierOpt{Mode: storage.CopyModeAuto, Concurrency: 1},
-		},
-		{
-			name: "Auto",
-			mode: cfg.TransferAuto,
-			want: storage.CopierOpt{Mode: storage.CopyModeAuto, Concurrency: 1},
-		},
-		{
-			name: "Direct",
-			mode: cfg.TransferDirect,
-			want: storage.CopierOpt{Mode: storage.CopyModeDirect, Concurrency: 1},
-		},
-		{
-			name: "Streaming",
-			mode: cfg.TransferStreaming,
-			want: storage.CopierOpt{Mode: storage.CopyModeStreaming, Concurrency: 1},
-		},
-		{
-			name:    "InvalidMode",
-			mode:    "invalid",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			params := cfg.New()
-			params.Transfer.Mode.Val = tt.mode
-			params.Transfer.Concurrency.Val = 64
-			params.Transfer.MultipartCopyThresholdMiB.Val = 500
-
-			got, err := checkCopierOpt(params)
-			if tt.wantErr {
-				assert.ErrorContains(t, err, "parse transfer mode")
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestNewCheck(t *testing.T) {
 	t.Run("BuildsCopierFromConfig", func(t *testing.T) {
 		params := cfg.New()
@@ -317,20 +265,6 @@ func TestCheckExecute(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "write to milvus storage")
 		assert.Contains(t, err.Error(), "quota exceeded")
-	})
-
-	t.Run("FailsWhenCopierIsNil", func(t *testing.T) {
-		grpc := milvus.NewMockGrpc(t)
-		grpc.EXPECT().GetVersion(mock.Anything).Return("2.6.0", nil)
-
-		milvusCli := storagetest.NewMockClient(t)
-		backupCli := storagetest.NewMockClient(t)
-		expectStoragesReadable(t, milvusCli, backupCli, nil)
-
-		uc := newCheckUnderTest(grpc, milvusCli, backupCli, nil)
-		err := uc.Execute(context.Background(), &bytes.Buffer{})
-
-		require.ErrorContains(t, err, "storage copier is nil")
 	})
 
 	t.Run("FailsWhenCopyFails", func(t *testing.T) {

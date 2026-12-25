@@ -46,18 +46,6 @@ func TestLocalClient_CRUD(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, payload, content)
 
-	// Copy creates destination parent directories and copies content.
-	destKey := filepath.Join(dir, "backup", "test.txt")
-	assert.NoFileExists(t, destKey)
-	require.NoError(t, cli.CopyObject(ctx, CopyObjectInput{
-		SrcCli:  cli,
-		SrcAttr: ObjectAttr{Key: key, Length: int64(len(payload))},
-		DestKey: destKey,
-	}))
-	copied, err := os.ReadFile(destKey)
-	require.NoError(t, err)
-	assert.Equal(t, payload, copied)
-
 	// Delete removes the file.
 	require.NoError(t, cli.DeleteObject(ctx, key))
 	assert.NoFileExists(t, key)

@@ -74,6 +74,25 @@ type CopierOpt struct {
 	MultipartThreshold int64
 }
 
+// NewCopierOpt builds a CopierOpt from a TransferConfig.
+func NewCopierOpt(t cfg.TransferConfig) (CopierOpt, error) {
+	mode, err := ParseCopyMode(t.Mode.Val)
+	if err != nil {
+		return CopierOpt{}, err
+	}
+
+	var threshold int64
+	if mb := t.MultipartCopyThresholdMiB.Val; mb > 0 {
+		threshold = mb * _MiB
+	}
+
+	return CopierOpt{
+		Mode:               mode,
+		Concurrency:        t.Concurrency.Val,
+		MultipartThreshold: threshold,
+	}, nil
+}
+
 // CopyOptions holds per-call options for Copier.CopyObjects and Copier.CopyPrefix.
 type CopyOptions struct {
 	// Copied accumulates the net effective bytes copied by the call. Partial
@@ -125,13 +144,13 @@ func NewCopier(src, dest Client, opt CopierOpt) (Copier, error) {
 		cp, kind = newStreamCopier(src, dest, opt.Concurrency), "stream"
 	case CopyModeDirect:
 		var err error
-		cp, kind, err = newDirectCopier(src, dest, srcCfg, destCfg, opt)
+		cp, kind, err = newDirectCopier(src, dest, opt)
 		if err != nil {
 			return nil, err
 		}
 	case CopyModeAuto:
 		if canAutoDirectCopy(srcCfg, destCfg) {
-			if direct, directKind, err := newDirectCopier(src, dest, srcCfg, destCfg, opt); err == nil {
+			if direct, directKind, err := newDirectCopier(src, dest, opt); err == nil {
 				cp, kind = direct, directKind
 			}
 		}
@@ -298,35 +317,34 @@ func sameAzureCloud(a, b Config) bool {
 		strings.TrimSuffix(a.Endpoint, ":443") == strings.TrimSuffix(b.Endpoint, ":443")
 }
 
-func newDirectCopier(src, dest Client, srcCfg, destCfg Config, opt CopierOpt) (Copier, string, error) {
-	if s, ok := src.(*localClient); ok {
+func newDirectCopier(src, dest Client, opt CopierOpt) (Copier, string, error) {
+	switch s := src.(type) {
+	case *localClient:
 		if d, ok := dest.(*localClient); ok {
 			return newLocalCopier(s, d, opt.Concurrency), "local", nil
 		}
-	}
-	if s, ok := src.(*gcpNativeClient); ok {
+	case *gcpNativeClient:
 		if d, ok := dest.(*gcpNativeClient); ok {
 			return newGCPNativeCopier(s, d, opt.Concurrency), "gcp_native", nil
 		}
-	}
-	if s, ok := unwrapMinioClient(src); ok {
-		if d, ok := unwrapMinioClient(dest); ok {
-			return newMinioCopier(s, d, opt.Concurrency), "minio", nil
-		}
-	}
-	if s, ok := src.(*s3Client); ok {
+	case *s3Client:
 		if d, ok := dest.(*s3Client); ok {
 			return newS3Copier(s, d, opt), "s3", nil
 		}
-	}
-	if s, ok := src.(*azureClient); ok {
+	case *azureClient:
 		if d, ok := dest.(*azureClient); ok {
 			return newAzureCopier(s, d, opt), "azure", nil
+		}
+	default:
+		if s, ok := unwrapMinioClient(src); ok {
+			if d, ok := unwrapMinioClient(dest); ok {
+				return newMinioCopier(s, d, opt.Concurrency), "minio", nil
+			}
 		}
 	}
 
 	return nil, "", fmt.Errorf("storage: direct copy is not supported between %s and %s",
-		providerLabel(srcCfg), providerLabel(destCfg))
+		providerLabel(src.Config()), providerLabel(dest.Config()))
 }
 
 func providerLabel(c Config) string {
@@ -407,89 +425,4 @@ func (t *trackReader) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
-}
-
-type copier interface {
-	copy(ctx context.Context, copyAttr CopyAttr) error
-	copied() int64
-	reset()
-}
-
-// directCopier copies data with the destination storage's native COPY API,
-// so the object never passes through this process.
-type directCopier struct {
-	src  Client
-	dest Client
-
-	bytes atomic.Int64
-
-	logger *zap.Logger
-}
-
-func (dc *directCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
-	dc.logger.Debug("copy object", zap.String("src", copyAttr.Src.Key), zap.String("dest", copyAttr.DestKey))
-
-	i := CopyObjectInput{SrcCli: dc.src, SrcAttr: copyAttr.Src, DestKey: copyAttr.DestKey}
-	if err := dc.dest.CopyObject(ctx, i); err != nil {
-		return fmt.Errorf("storage: direct copier copy object: %w", err)
-	}
-
-	dc.bytes.Add(copyAttr.Src.Length)
-
-	return nil
-}
-
-func (dc *directCopier) copied() int64 { return dc.bytes.Load() }
-
-func (dc *directCopier) reset() { dc.bytes.Store(0) }
-
-// streamingCopier downloads from src and uploads to dest, so the object is
-// streamed through this process.
-type streamingCopier struct {
-	src  Client
-	dest Client
-
-	bytes atomic.Int64
-
-	logger *zap.Logger
-}
-
-func (sc *streamingCopier) copy(ctx context.Context, copyAttr CopyAttr) error {
-	sc.logger.Debug("copy object", zap.String("src_key", copyAttr.Src.Key), zap.String("dest_key", copyAttr.DestKey))
-
-	return retry.Do(ctx, func() error {
-		obj, err := sc.src.GetObject(ctx, copyAttr.Src.Key)
-		if err != nil {
-			return fmt.Errorf("storage: streaming copier get object: %w", err)
-		}
-		defer obj.Body.Close()
-
-		tr := newTrackReader(obj.Body, &sc.bytes)
-		i := UploadObjectInput{Body: tr, Key: copyAttr.DestKey, Size: copyAttr.Src.Length}
-		if err := sc.dest.UploadObject(ctx, i); err != nil {
-			if tr.attempt > 0 {
-				sc.bytes.Add(-tr.attempt)
-			}
-			return fmt.Errorf("storage: streaming copier upload object: %w", err)
-		}
-
-		return nil
-	})
-}
-
-func (sc *streamingCopier) copied() int64 { return sc.bytes.Load() }
-
-func (sc *streamingCopier) reset() { sc.bytes.Store(0) }
-
-func newCopier(src, dest Client, streaming bool) copier {
-	logger := log.L().With(
-		zap.String("src", src.Config().Bucket),
-		zap.String("dest", dest.Config().Bucket),
-	)
-
-	if streaming {
-		return &streamingCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "streaming"))}
-	}
-
-	return &directCopier{src: src, dest: dest, logger: logger.With(zap.String("copier", "direct"))}
 }

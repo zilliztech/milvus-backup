@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -153,9 +152,6 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	files, err := st.enumerateBundleFiles(ctx, snapshot)
 	if err != nil {
 		return fmt.Errorf("backup: enumerate snapshot files: %w", err)
-	}
-	if st.copier == nil {
-		return errors.New("backup: storage copier is nil")
 	}
 
 	st.copied.Store(0)

@@ -2,7 +2,6 @@ package restore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -14,30 +13,6 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 )
-
-const _mib = 1 << 20
-
-func stagingCopierOpt(transfer cfg.TransferConfig, mode storage.CopyMode) storage.CopierOpt {
-	var threshold int64
-	if mb := transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
-		threshold = mb * _mib
-	}
-
-	return storage.CopierOpt{
-		Mode:               mode,
-		Concurrency:        transfer.Concurrency.Val,
-		MultipartThreshold: threshold,
-	}
-}
-
-func newStagingCopier(transfer cfg.TransferConfig, mode storage.CopyMode, backupStorage, milvusStorage storage.Client) (storage.Copier, error) {
-	opt := stagingCopierOpt(transfer, mode)
-	copier, err := storage.NewCopier(backupStorage, milvusStorage, opt)
-	if err != nil {
-		return nil, fmt.Errorf("restore: create storage copier: %w", err)
-	}
-	return copier, nil
-}
 
 // copyTask stages binlog dirs from the backup storage into a temp dir on the
 // target Milvus storage, so the bulk insert API can read them. Each import
@@ -135,10 +110,6 @@ func (t *copyTask) Execute(ctx context.Context, dirs []partitionDir) ([]partitio
 }
 
 func (t *copyTask) copyPrefix(ctx context.Context, srcPrefix string) (string, error) {
-	if t.copier == nil {
-		return "", errors.New("restore: storage copier is nil")
-	}
-
 	dest := path.Join(t.tempDir, strings.Replace(srcPrefix, t.backupDir, "", 1)) + "/"
 	destKey := destKey(t.dest, t.milvusRootPath, dest)
 

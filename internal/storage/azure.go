@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +20,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
-	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
@@ -166,88 +163,7 @@ func (a *azureClient) mintContainerReadSAS(ctx context.Context, now time.Time) (
 	}
 }
 
-func (a *azureClient) getSAS(ctx context.Context, srcCli *azureClient) (*sas.QueryParameters, error) {
-	if srcCli.cfg.Credential.Type == IAM {
-		return a.getSASByUserDelegation(ctx, srcCli)
-	}
-	return a.getSASBySharedKeyCredential(srcCli)
-}
-
-func (a *azureClient) getSASBySharedKeyCredential(srcCli *azureClient) (*sas.QueryParameters, error) {
-	return a.signAccountSAS(srcCli, time.Now())
-}
-
-func (a *azureClient) signAccountSAS(srcCli *azureClient, now time.Time) (*sas.QueryParameters, error) {
-	credential, err := azblob.NewSharedKeyCredential(srcCli.cfg.Credential.AK, srcCli.cfg.Credential.SK)
-	if err != nil {
-		return nil, fmt.Errorf("storage: azure create shared key credential: %w", err)
-	}
-
-	// azblob/sas formats timestamps with a literal "Z" layout without converting
-	// local times to UTC, so anchor in UTC to keep SAS valid on non-UTC hosts.
-	sasQueryParams, err := sas.AccountSignatureValues{
-		Protocol:      sas.ProtocolHTTPS,
-		ExpiryTime:    now.UTC().Add(48 * time.Hour),
-		Permissions:   new(sas.AccountPermissions{Read: true, List: true}).String(),
-		ResourceTypes: new(sas.AccountResourceTypes{Container: true, Object: true}).String(),
-	}.SignWithSharedKey(credential)
-
-	if err != nil {
-		return nil, fmt.Errorf("storage: azure sign sas with shared key: %w", err)
-	}
-
-	return &sasQueryParams, nil
-}
-
-func (a *azureClient) getSASByUserDelegation(ctx context.Context, srcCli *azureClient) (*sas.QueryParameters, error) {
-	return a.signUserDelegationSAS(ctx, srcCli, time.Now())
-}
-
-func (a *azureClient) signUserDelegationSAS(ctx context.Context, srcCli *azureClient, now time.Time) (*sas.QueryParameters, error) {
-	// Anchor in UTC: azblob/sas formats timestamps with a literal "Z" layout
-	// without converting local times, which would shift st/skt into the future
-	// on positive-offset hosts.
-	start := now.UTC().Add(-10 * time.Second)
-	expiry := start.Add(48 * time.Hour)
-	info := service.KeyInfo{
-		Start:  new(start.Format(sas.TimeFormat)),
-		Expiry: new(expiry.Format(sas.TimeFormat)),
-	}
-	udc, err := srcCli.sasCli.GetUserDelegationCredential(ctx, info, nil)
-	if err != nil {
-		return nil, fmt.Errorf("storage: azure get user delegation credential: %w", err)
-	}
-	// Create Blob Signature Values with desired permissions and sign with user delegation credential
-	sasQueryParams, err := sas.BlobSignatureValues{
-		Protocol:      sas.ProtocolHTTPS,
-		StartTime:     start,
-		ExpiryTime:    expiry,
-		Permissions:   new(sas.ContainerPermissions{Read: true, List: true}).String(),
-		ContainerName: srcCli.cfg.Bucket,
-	}.SignWithUserDelegation(udc)
-	if err != nil {
-		return nil, fmt.Errorf("storage: azure sign with user delegation: %w", err)
-	}
-	return &sasQueryParams, nil
-}
-
 func (a *azureClient) Config() Config { return a.cfg }
-
-func (a *azureClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(*azureClient)
-	if !ok {
-		return fmt.Errorf("storage: azure copy object src client is not azure")
-	}
-
-	threshold := a.multipartCopyThreshold()
-	if i.SrcAttr.Length >= threshold {
-		a.logger.Debug("copy object by multipart", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-		return a.multiPartCopy(ctx, srcCli, i)
-	}
-
-	a.logger.Debug("copy object by single part", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-	return a.copyObject(ctx, srcCli, i)
-}
 
 const (
 	// Azure Blob Storage copy limits (REST API 2020-10-02+): Copy Blob From URL
@@ -261,143 +177,6 @@ const (
 	_azureDefaultCopyBlock int64 = 64 * _MiB
 	_azureSASRefreshBefore       = 1 * time.Hour
 )
-
-func (a *azureClient) multipartCopyThreshold() int64 {
-	if a.cfg.MultipartCopyThresholdMiB > 0 {
-		threshold := a.cfg.MultipartCopyThresholdMiB * _MiB
-		// Azure CopyFromURL (synchronous copy) has a 256 MB limit,
-		// so we cap the threshold to avoid errors
-		if threshold > _azureMaxSyncCopySize {
-			return _azureMaxSyncCopySize
-		}
-		return threshold
-	}
-	return _azureMaxSyncCopySize
-}
-
-func (a *azureClient) copyObject(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
-	return retry.Do(ctx, func() error {
-		// Remove standard HTTPS port :443 from endpoint if present
-		endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
-		srcURL := fmt.Sprintf("https://%s.blob.%s/%s/%s", srcCli.cfg.Credential.AzureAccountName, endpoint, srcCli.cfg.Bucket, i.SrcAttr.Key)
-		// Azure CopyFromURL always requires authentication for the source URL, even for same account
-		// Generate SAS token for source URL
-		srcSAS, err := a.getSAS(ctx, srcCli)
-		if err != nil {
-			return err
-		}
-		srcURL += "?" + srcSAS.Encode()
-
-		blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(i.DestKey)
-		// we need to abort the previous copy operation before copy from url
-		abortErr := func() error {
-			blobProperties, err := blobCli.BlobClient().GetProperties(ctx, nil)
-			if err != nil {
-				return fmt.Errorf("storage: azure get properties: %w", err)
-			}
-			if blobProperties.CopyID != nil {
-				if _, err = blobCli.AbortCopyFromURL(ctx, *blobProperties.CopyID, nil); err != nil {
-					return fmt.Errorf("storage: azure abort copy from url: %w", err)
-				}
-			}
-			return nil
-		}()
-
-		if _, err := blobCli.CopyFromURL(ctx, srcURL, nil); err != nil {
-			// abortErr is nil when the blob had no previous copy to abort, and
-			// a nil %w renders as "%!w(<nil>)", so wrap it only when set.
-			if abortErr != nil {
-				return fmt.Errorf("storage: azure copy from url: %w, abort previous copy: %w", err, abortErr)
-			}
-			return fmt.Errorf("storage: azure copy from url: %w", err)
-		}
-
-		return nil
-	})
-}
-
-type azureBlockInfo struct {
-	blockID string
-	index   int
-}
-
-func (a *azureClient) multiPartCopy(ctx context.Context, srcCli *azureClient, i CopyObjectInput) error {
-	parts, err := splitIntoParts(i.SrcAttr.Length)
-	if err != nil {
-		return fmt.Errorf("storage: azure split into parts: %w", err)
-	}
-
-	// Generate SAS token for source URL
-	endpoint := strings.TrimSuffix(srcCli.cfg.Endpoint, ":443")
-	srcBaseURL := fmt.Sprintf("https://%s.blob.%s/%s/%s", srcCli.cfg.Credential.AzureAccountName, endpoint, srcCli.cfg.Bucket, i.SrcAttr.Key)
-	srcSAS, err := a.getSAS(ctx, srcCli)
-	if err != nil {
-		return fmt.Errorf("storage: azure get sas: %w", err)
-	}
-	srcURL := srcBaseURL + "?" + srcSAS.Encode()
-
-	blobCli := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlockBlobClient(i.DestKey)
-
-	blockInfos := make([]azureBlockInfo, 0, len(parts))
-	var mu sync.Mutex
-	g, subCtx := errgroup.WithContext(ctx)
-	g.SetLimit(_maxCopyPartParallelism)
-
-	for _, p := range parts {
-		g.Go(func() error {
-			// Block ID must be base64 encoded and all block IDs must have the same length
-			blockID := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%08d", p.Index))
-
-			a.logger.Debug("stage block from url",
-				zap.String("dest_key", i.DestKey),
-				zap.String("block_id", blockID),
-				zap.Int("index", p.Index),
-				zap.Int64("offset", p.Offset),
-				zap.Int64("size", p.Size))
-
-			err := retry.Do(subCtx, func() error {
-				_, err := blobCli.StageBlockFromURL(subCtx, blockID, srcURL, &blockblob.StageBlockFromURLOptions{
-					Range: azblob.HTTPRange{Offset: p.Offset, Count: p.Size},
-				})
-				if err != nil {
-					return fmt.Errorf("storage: azure stage block from url: %w", err)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-
-			mu.Lock()
-			blockInfos = append(blockInfos, azureBlockInfo{blockID: blockID, index: p.Index})
-			mu.Unlock()
-
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
-		return fmt.Errorf("storage: azure wait for stage block: %w", err)
-	}
-
-	// Sort block IDs by index to maintain order
-	slices.SortFunc(blockInfos, func(a, b azureBlockInfo) int {
-		return cmp.Compare(a.index, b.index)
-	})
-
-	blockIDs := make([]string, len(blockInfos))
-	for i, info := range blockInfos {
-		blockIDs[i] = info.blockID
-	}
-
-	// Commit all blocks
-	_, err = blobCli.CommitBlockList(ctx, blockIDs, nil)
-	if err != nil {
-		return fmt.Errorf("storage: azure commit block list: %w", err)
-	}
-
-	return nil
-}
 
 func (a *azureClient) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	resp, err := a.cli.ServiceClient().NewContainerClient(a.cfg.Bucket).NewBlobClient(key).
@@ -855,14 +634,9 @@ func azureBlockID(index int) string {
 	return base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%08d", index))
 }
 
-// splitBlocks partitions totalSize into Azure Block Blob blocks (<= 50,000
-// blocks, every block in [1 B, 4000 MiB], total <= 50,000 * 4000 MiB).
-// c.blockSize sets the target block size (defaulting to 64 MiB); when
-// totalSize is below 2*blockSize (for example when a caller lowers
-// MultipartThreshold), blockSize shrinks toward ceil(totalSize/2) down to 1 B
-// so block copy splits into two balanced blocks without leaving a 1-byte tail
-// on odd sizes, while scaling up above the target size when needed to stay
-// within 50,000 blocks.
+// splitBlocks partitions totalSize into 0-based Azure blocks (<= 50,000 blocks,
+// each in [1 B, 4000 MiB], total <= 50,000 * 4000 MiB). Objects below
+// 2*blockSize split into two balanced blocks down to 1 B.
 func (c *azureCopier) splitBlocks(totalSize int64) ([]azureBlock, error) {
 	if totalSize <= 0 {
 		return nil, fmt.Errorf("storage: azure block copy total size %d must be positive", totalSize)

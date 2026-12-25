@@ -13,9 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,9 +33,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/log"
-	"github.com/zilliztech/milvus-backup/internal/retry"
 )
 
 const (
@@ -47,9 +43,6 @@ const (
 )
 
 const (
-	// legacy splitIntoParts floor (10 MiB to avoid too many parts)
-	_minPartSize int64 = 10 * _MiB
-
 	// S3 multipart limits per AWS S3 documentation.
 	_s3MinPartSize               int64 = 5 * _MiB
 	_s3MaxPartSize               int64 = 5 * _GiB
@@ -58,8 +51,6 @@ const (
 	_s3MaxParts                  int64 = 10000
 	_s3DefaultCopyPart           int64 = 64 * _MiB
 	_s3DefaultMultipartThreshold int64 = 500 * _MiB
-
-	_maxCopyPartParallelism = 10
 
 	// aborting an unfinished multipart upload runs on a context detached from the
 	// caller's, so it needs its own bound to avoid hanging the copy path
@@ -76,8 +67,7 @@ const (
 	// DeleteObjects call is one request.
 	_deleteObjectsBatchSize = 1000
 
-	// uploads larger than this are split by the SDK's transfer manager into parts
-	// of this size, matching the part size the minio client used for large writes.
+	// Part size and threshold for transfermanager multipart uploads.
 	_uploadMultipartThreshold int64 = 64 * _MiB
 
 	// aws-sdk-go-v2 defaults to MaxIdleConnsPerHost=10 and MaxIdleConns=100,
@@ -101,9 +91,8 @@ type s3Client struct {
 	tm  *transfermanager.Client
 }
 
-// newS3Client builds the client for the aws/s3/minio providers. Bucket
-// resolution follows the rule the minio client applied: AWS and GCS endpoints
-// resolve by virtual host, every other endpoint by path.
+// newS3Client builds a client for the aws/s3/minio providers, using
+// virtual-host bucket lookup for AWS/GCS endpoints and path style otherwise.
 func newS3Client(ctx context.Context, cfg Config) (*s3Client, error) {
 	var provider aws.CredentialsProvider
 	switch cfg.Credential.Type {
@@ -140,9 +129,7 @@ func newS3ClientWithCreds(ctx context.Context, cfg Config, provider aws.Credenti
 		fn(&opts)
 	}
 
-	// The S3 API needs a signing region up front. The minio client discovered
-	// it with GetBucketLocation for a config that leaves region empty; do the
-	// same probe once, here.
+	// Probe the signing region once when config leaves it empty.
 	if opts.Region == "" {
 		region, err := discoverRegion(ctx, cfg, opts)
 		if err != nil {
@@ -284,9 +271,8 @@ func (contentMD5) HandleBuild(ctx context.Context, in smithymiddleware.BuildInpu
 	return next.HandleBuild(ctx, in)
 }
 
-// isVirtualHostEndpoint mirrors the bucket-lookup rule the minio client
-// applied by default: only AWS and GCS endpoints resolve buckets by virtual
-// host, everything else (MinIO, Ceph, gateways) by path.
+// isVirtualHostEndpoint reports whether endpoint uses virtual-host bucket
+// lookup (AWS and GCS) rather than path-style lookup.
 func isVirtualHostEndpoint(endpoint string) bool {
 	host := endpoint
 	if h, _, err := net.SplitHostPort(endpoint); err == nil {
@@ -295,8 +281,8 @@ func isVirtualHostEndpoint(endpoint string) bool {
 	return strings.Contains(host, ".amazonaws.com") || strings.Contains(host, ".googleapis.com")
 }
 
-// staticS3CredProvider turns a static key pair into the SDK provider. Empty
-// keys mean anonymous access, like the minio client skipping the signature.
+// staticS3CredProvider turns a static key pair into a credentials provider,
+// falling back to anonymous access when both keys are empty.
 func staticS3CredProvider(cred Credential) aws.CredentialsProvider {
 	if cred.AK == "" && cred.SK == "" {
 		return aws.AnonymousCredentials{}
@@ -304,10 +290,8 @@ func staticS3CredProvider(cred Credential) aws.CredentialsProvider {
 	return awscred.NewStaticCredentialsProvider(cred.AK, cred.SK, cred.Token)
 }
 
-// iamCredProvider hands the request to the SDK's default chain: environment,
-// shared config files, then the instance or pod role — the chain the minio
-// client's IAM credentials walked. IAMEndpoint overrides the EC2 metadata
-// service endpoint when set.
+// iamCredProvider loads credentials from the AWS SDK default chain, optionally
+// overriding the EC2 IMDS endpoint.
 func iamCredProvider(cred Credential) (aws.CredentialsProvider, error) {
 	var loadOpts []func(*awsconfig.LoadOptions) error
 	if cred.IAMEndpoint != "" {
@@ -321,11 +305,9 @@ func iamCredProvider(cred Credential) (aws.CredentialsProvider, error) {
 	return acfg.Credentials, nil
 }
 
-// discoverRegion resolves the signing region for a bucket whose config leaves
-// region empty, like the minio client's GetBucketLocation call. A bucket that
-// does not exist yet (NewBackupStorage creates it after the client) or an
-// unauthorized probe cannot name a region, so those resolve to us-east-1,
-// matching the minio client's fallback; other probe failures fail construction.
+// discoverRegion resolves the signing region via GetBucketLocation when config
+// leaves region empty, falling back to us-east-1 if the bucket does not exist
+// yet or the probe is unauthorized.
 func discoverRegion(ctx context.Context, cfg Config, opts s3.Options) (string, error) {
 	opts.Region = "us-east-1"
 	probe := s3.New(opts)
@@ -350,220 +332,7 @@ func discoverRegion(ctx context.Context, cfg Config, opts s3.Options) (string, e
 	return region, nil
 }
 
-// s3Backed is the capability CopyObject probes in the copy source: a client
-// served by the shared S3 adapter, exposing the config a server-side copy
-// needs (source bucket, provider). *s3Client satisfies it directly; the GCP
-// wrapper re-declares it by hand because embedding the Client interface
-// hides every method outside Client's own set.
-type s3Backed interface {
-	Client
-	s3Cfg() Config
-}
-
-func (c *s3Client) s3Cfg() Config { return c.cfg }
-
 func (c *s3Client) Config() Config { return c.cfg }
-
-func (c *s3Client) multipartCopyThreshold() int64 {
-	if c.cfg.MultipartCopyThresholdMiB > 0 {
-		return c.cfg.MultipartCopyThresholdMiB * _MiB
-	}
-	return _s3DefaultMultipartThreshold
-}
-
-func (c *s3Client) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(s3Backed)
-	if !ok {
-		return fmt.Errorf("storage: s3 copy object only supports an s3-compatible source client")
-	}
-	srcCfg := srcCli.s3Cfg()
-
-	// gcp does not support multipart copy
-	threshold := c.multipartCopyThreshold()
-	if i.SrcAttr.Length >= threshold && srcCfg.Provider != cfg.ProviderGCP {
-		c.logger.Debug("copy object by multipart", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-		return c.multiPartCopy(ctx, srcCfg, i)
-	}
-
-	c.logger.Debug("copy object by single part", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-	return c.copyObject(ctx, srcCfg, i)
-}
-
-// copySource renders the x-amz-copy-source value: bucket and key joined by a
-// slash, percent-escaped per path segment but with the separators kept.
-func copySource(bucket, key string) string {
-	u := url.URL{Path: bucket + "/" + key}
-	return u.EscapedPath()
-}
-
-func (c *s3Client) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
-	// The SDK detects the S3 "200 OK with an embedded <Error>" failure mode
-	// itself for every S3 operation and retries it inside the retryer.
-	_, err := c.cli.CopyObject(ctx, &s3.CopyObjectInput{
-		Bucket:     aws.String(c.cfg.Bucket),
-		Key:        aws.String(i.DestKey),
-		CopySource: aws.String(copySource(srcCfg.Bucket, i.SrcAttr.Key)),
-	})
-	if err != nil {
-		return fmt.Errorf("storage: %s copy from %s / %s to %s / %s: %w", c.cfg.Provider, srcCfg.Bucket, i.SrcAttr.Key, c.cfg.Bucket, i.DestKey, err)
-	}
-
-	return nil
-}
-
-type copyPartInput struct {
-	SrcBucket string
-	SrcKey    string
-
-	DestKey  string
-	UploadID string
-
-	Part part
-}
-
-func newCopyPartInput(srcCfg Config, srcKey, destKey, uploadID string, part part) copyPartInput {
-	return copyPartInput{
-		SrcBucket: srcCfg.Bucket,
-		SrcKey:    srcKey,
-
-		DestKey:  destKey,
-		UploadID: uploadID,
-
-		Part: part,
-	}
-}
-
-func (c *s3Client) copyPart(ctx context.Context, i copyPartInput) (types.CompletedPart, error) {
-	var completed types.CompletedPart
-
-	c.logger.Debug("copy part", zap.Any("input", i))
-	err := retry.Do(ctx, func() error {
-		out, err := c.cli.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
-			Bucket:          aws.String(c.cfg.Bucket),
-			Key:             aws.String(i.DestKey),
-			CopySource:      aws.String(copySource(i.SrcBucket, i.SrcKey)),
-			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", i.Part.Offset, i.Part.Offset+i.Part.Size-1)),
-			PartNumber:      aws.Int32(int32(i.Part.Index)),
-			UploadId:        aws.String(i.UploadID),
-		})
-		if err != nil {
-			// The SDK retryer has already spent its transient-error budget;
-			// this loop retries only the shape failure below, so don't let
-			// SDK-classified failures amplify through it.
-			return retry.Unrecoverable(fmt.Errorf("storage: %s copy part: %w", c.cfg.Provider, err))
-		}
-
-		etag := ""
-		if out.CopyPartResult != nil {
-			etag = aws.ToString(out.CopyPartResult.ETag)
-		}
-		if etag == "" {
-			// A 200 answer without an ETag carried the failure in its body in a
-			// form the SDK could not decode; retry rather than complete with a
-			// part that the backend would reject.
-			return fmt.Errorf("storage: %s copy part %d: missing etag", c.cfg.Provider, i.Part.Index)
-		}
-
-		completed = types.CompletedPart{PartNumber: aws.Int32(int32(i.Part.Index)), ETag: aws.String(etag)}
-
-		return nil
-	})
-
-	return completed, err
-}
-
-// abortMultipartUpload cleans up an unfinished multipart upload.
-//
-// The caller reaches here precisely when something went wrong, and the most common
-// reason is that ctx was canceled -- the user canceled the backup, or a sibling copy
-// failed and tore down the shared context. Aborting with that ctx would fail
-// immediately and leave the already uploaded parts behind, billed until a bucket
-// lifecycle rule reaps them. So detach from the caller's cancellation and give the
-// abort its own deadline instead.
-func (c *s3Client) abortMultipartUpload(ctx context.Context, destKey, uploadID string) {
-	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), _abortTimeout)
-	defer cancel()
-
-	// The SDK retryer retries transient failures within abortCtx's deadline.
-	_, err := c.cli.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
-		Bucket:   aws.String(c.cfg.Bucket),
-		Key:      aws.String(destKey),
-		UploadId: aws.String(uploadID),
-	})
-	if err != nil {
-		c.logger.Error("abort multipart upload failed", zap.Error(err),
-			zap.String("dest_key", destKey), zap.String("upload_id", uploadID))
-	}
-}
-
-type sortableCompletedParts []types.CompletedPart
-
-func (a sortableCompletedParts) Len() int      { return len(a) }
-func (a sortableCompletedParts) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
-func (a sortableCompletedParts) Less(i, j int) bool {
-	return aws.ToInt32(a[i].PartNumber) < aws.ToInt32(a[j].PartNumber)
-}
-
-func (c *s3Client) multiPartCopy(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
-	parts, err := splitIntoParts(i.SrcAttr.Length)
-	if err != nil {
-		return fmt.Errorf("storage: %s split into parts: %w", c.cfg.Provider, err)
-	}
-
-	out, err := c.cli.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(c.cfg.Bucket),
-		Key:    aws.String(i.DestKey),
-	})
-	if err != nil {
-		return fmt.Errorf("storage: %s new multipart upload: %w", c.cfg.Provider, err)
-	}
-	uploadID := aws.ToString(out.UploadId)
-
-	// do not use if err := ...; err != nil { return err } because we need to abort the multipart upload when error
-	defer func() {
-		if err != nil {
-			c.logger.Error("multi part copy failed, abort multipart upload", zap.Error(err), zap.String("upload_id", uploadID))
-			c.abortMultipartUpload(ctx, i.DestKey, uploadID)
-		}
-	}()
-
-	completedParts := make([]types.CompletedPart, 0, len(parts))
-	var mu sync.Mutex
-	g, subCtx := errgroup.WithContext(ctx)
-	g.SetLimit(_maxCopyPartParallelism)
-	for _, p := range parts {
-		g.Go(func() error {
-			input := newCopyPartInput(srcCfg, i.SrcAttr.Key, i.DestKey, uploadID, p)
-			completePart, err := c.copyPart(subCtx, input)
-			if err != nil {
-				return fmt.Errorf("storage: %s copy part: %w", c.cfg.Provider, err)
-			}
-			mu.Lock()
-			completedParts = append(completedParts, completePart)
-			mu.Unlock()
-
-			return nil
-		})
-	}
-
-	err = g.Wait()
-	if err != nil {
-		return fmt.Errorf("storage: %s wait for copy part: %w", c.cfg.Provider, err)
-	}
-
-	sort.Sort(sortableCompletedParts(completedParts))
-	_, err = c.cli.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket:          aws.String(c.cfg.Bucket),
-		Key:             aws.String(i.DestKey),
-		UploadId:        aws.String(uploadID),
-		MultipartUpload: &types.CompletedMultipartUpload{Parts: completedParts},
-	})
-	if err != nil {
-		return fmt.Errorf("storage: %s complete multipart upload: %w", c.cfg.Provider, err)
-	}
-
-	return nil
-}
 
 func (c *s3Client) HeadObject(ctx context.Context, key string) (ObjectAttr, error) {
 	out, err := c.cli.HeadObject(ctx, &s3.HeadObjectInput{
@@ -615,8 +384,6 @@ func (c *s3Client) UploadObject(ctx context.Context, i UploadObjectInput) error 
 }
 
 func (c *s3Client) DeleteObject(ctx context.Context, key string) error {
-	// The SDK accepts any 2xx answer and rewrites a 200 OK with an embedded
-	// <Error> body into an error, so no per-backend salvage is needed here.
 	_, err := c.cli.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(c.cfg.Bucket),
 		Key:    aws.String(key),
@@ -714,14 +481,9 @@ func isNoSuchBucket(err error) bool {
 	return ok && ae.ErrorCode() == "NoSuchBucket"
 }
 
-// NewObjectIter lists objects in the bucket under prefix. The listing is
-// driven synchronously by the range: each iteration pulls the next page when
-// the previous one is consumed, so ending the range early — break, return, or
-// panic — simply stops fetching and releases nothing, because no background
-// goroutine ever existed. A non-recursive listing yields directory prefixes
-// after the objects of each page, like the minio client did: some callers
-// (Exist) only need to know that anything lives under a prefix, directories
-// included.
+// NewObjectIter lists objects under prefix synchronously one page at a time.
+// Non-recursive listings also yield directory common prefixes so callers such
+// as Exist treat directories as existing.
 func (c *s3Client) NewObjectIter(ctx context.Context, prefix string, recursive bool) iter.Seq2[ObjectAttr, error] {
 	return func(yield func(ObjectAttr, error) bool) {
 		input := &s3.ListObjectsV2Input{
@@ -791,36 +553,11 @@ func (c *s3Client) CreateBucket(ctx context.Context) error {
 	return nil
 }
 
-type part struct {
-	Index  int
-	Offset int64
-	Size   int64
-}
-
-func splitIntoParts(totalSize int64) ([]part, error) {
-	if totalSize <= _minPartSize {
-		return nil, fmt.Errorf("storage: total size %d is not greater than min part size %d", totalSize, _minPartSize)
-	}
-
-	if totalSize > _s3MaxObjectSize {
-		return nil, fmt.Errorf("storage: total size %d is greater than max copy size %d", totalSize, _s3MaxObjectSize)
-	}
-
-	ceilDiv := func(a, b int64) int64 { return (a + b - 1) / b }
-	partSize := max(_minPartSize, ceilDiv(totalSize, _s3MaxParts))
-
-	var parts []part
-	var offset int64
-	index := 1
-	for offset < totalSize {
-		remaining := totalSize - offset
-		size := min(remaining, partSize)
-		parts = append(parts, part{Index: index, Offset: offset, Size: size})
-		offset += size
-		index++
-	}
-
-	return parts, nil
+// copySource renders the x-amz-copy-source value: bucket and key joined by a
+// slash, percent-escaped per path segment with separators preserved.
+func copySource(bucket, key string) string {
+	u := url.URL{Path: bucket + "/" + key}
+	return u.EscapedPath()
 }
 
 var _ Copier = (*s3Copier)(nil)
@@ -891,8 +628,6 @@ func (c *s3Copier) copySingle(ctx context.Context, attr CopyAttr, copied *atomic
 	c.logger.Debug("copy object by single part", zap.String("src_key", attr.Src.Key), zap.String("dest_key", attr.DestKey))
 
 	err := c.withIO(ctx, func(ctx context.Context) error {
-		// The SDK detects the S3 "200 OK with an embedded <Error>" failure mode
-		// itself for every S3 operation and retries it inside the retryer.
 		_, err := c.dest.cli.CopyObject(ctx, &s3.CopyObjectInput{
 			Bucket:     aws.String(c.dest.cfg.Bucket),
 			Key:        aws.String(attr.DestKey),
@@ -951,7 +686,7 @@ func (c *s3Copier) copyMultipart(ctx context.Context, attr CopyAttr, copied *ato
 				zap.Error(retErr),
 				zap.String("dest_key", attr.DestKey),
 				zap.String("upload_id", uploadID))
-			c.dest.abortMultipartUpload(ctx, attr.DestKey, uploadID)
+			c.abortMultipartUpload(ctx, attr.DestKey, uploadID)
 		}
 	}()
 
@@ -1025,20 +760,32 @@ func (c *s3Copier) copyPart(ctx context.Context, attr CopyAttr, uploadID string,
 	return types.CompletedPart{PartNumber: aws.Int32(p.Number), ETag: out.CopyPartResult.ETag}, nil
 }
 
+// abortMultipartUpload cleans up an unfinished multipart upload using a context
+// detached from caller cancellation so already-copied parts are not leaked.
+func (c *s3Copier) abortMultipartUpload(ctx context.Context, destKey, uploadID string) {
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), _abortTimeout)
+	defer cancel()
+
+	_, err := c.dest.cli.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(c.dest.cfg.Bucket),
+		Key:      aws.String(destKey),
+		UploadId: aws.String(uploadID),
+	})
+	if err != nil {
+		c.logger.Error("abort multipart upload failed", zap.Error(err),
+			zap.String("dest_key", destKey), zap.String("upload_id", uploadID))
+	}
+}
+
 type s3Part struct {
 	Number int32
 	Offset int64
 	Size   int64
 }
 
-// splitParts partitions totalSize into S3-compliant 1-based parts (<= 10,000
-// parts, every non-final part >= 5 MiB, every part <= 5 GiB, total <= 5 TiB).
-// c.partSize sets the target part size (defaulting to 64 MiB); when totalSize
-// is below 2*partSize (for example when a caller lowers MultipartThreshold),
-// partSize shrinks toward ceil(totalSize/2) down to the 5 MiB S3 minimum so
-// multipart copy splits into two balanced parts without leaving a 1-byte tail
-// on odd sizes, while scaling up above the target size when needed to stay
-// within 10,000 parts.
+// splitParts partitions totalSize into 1-based S3 parts (<= 10,000 parts, each
+// in [5 MiB, 5 GiB] except the final part, total <= 5 TiB). Objects below
+// 2*partSize split into two balanced parts down to the 5 MiB floor.
 func (c *s3Copier) splitParts(totalSize int64) ([]s3Part, error) {
 	if totalSize <= 0 {
 		return nil, fmt.Errorf("storage: s3 multipart total size %d must be positive", totalSize)

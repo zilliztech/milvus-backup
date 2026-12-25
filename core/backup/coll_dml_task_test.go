@@ -623,44 +623,4 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
 		assert.Contains(t, dml.ErrorMessage, "copy boom")
 	})
-
-	t.Run("NilCopierWithSegmentsFails", func(t *testing.T) {
-		const (
-			milvusRoot = "milvus"
-			collID     = int64(1)
-			partID     = int64(2)
-			segID      = int64(10)
-		)
-
-		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
-			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
-		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
-			Return([]*milvuspb.PersistentSegmentInfo{
-				{CollectionID: collID, PartitionID: partID, SegmentID: segID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
-			}, nil)
-		cli.EXPECT().HasFeature(milvus.GetSegmentInfo).Return(false)
-
-		insertDir := mpath.MilvusInsertLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
-		deltaDir := mpath.MilvusDeltaLogDir(milvusRoot, mpath.CollectionID(collID), mpath.PartitionID(partID), mpath.SegmentID(segID))
-		milvusSt := storagetest.NewMockClient(t)
-		milvusSt.EXPECT().NewObjectIter(mock.Anything, insertDir, true).
-			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
-				{Key: mpath.Join(insertDir, mpath.FieldID(100), mpath.LogID(1)), Length: 11},
-			})).Once()
-		milvusSt.EXPECT().NewObjectIter(mock.Anything, deltaDir, true).
-			Return(storagetest.NewMockObjectIterator(nil)).Once()
-
-		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
-		args.MilvusStorage = milvusSt
-		args.MilvusRootPath = milvusRoot
-		args.Throttling.SegSem = semaphore.NewWeighted(1)
-
-		err := newCollDMLTask(collRef, args).Execute(context.Background())
-		assert.ErrorContains(t, err, "storage copier is nil")
-
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
-	})
 }

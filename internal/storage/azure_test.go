@@ -31,26 +31,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func TestAzureMultipartCopyThreshold(t *testing.T) {
-	tests := []struct {
-		name         string
-		thresholdMiB int64
-		want         int64
-	}{
-		{"DefaultThreshold", 0, _azureMaxSyncCopySize},
-		{"ConfiguredBelowLimit", 100, 100 * _MiB},
-		{"ConfiguredAtLimit", 256, _azureMaxSyncCopySize},
-		{"ConfiguredAboveLimitCapped", 500, _azureMaxSyncCopySize},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cli := &azureClient{cfg: Config{MultipartCopyThresholdMiB: tt.thresholdMiB}}
-			assert.Equal(t, tt.want, cli.multipartCopyThreshold())
-		})
-	}
-}
-
 func TestAzureIteratePager(t *testing.T) {
 	// A pagination error must surface through the sequence instead of ending
 	// silently and letting copy/delete/verify tasks return nil.
@@ -242,53 +222,6 @@ func TestAzureDeleteObjectsNotImplemented(t *testing.T) {
 	err := cli.DeleteObjects(context.Background(), []string{"a/b/c", "a/b/d"})
 	assert.ErrorIs(t, err, errBatchDeleteUnsupported)
 	assert.EqualValues(t, 1, batchReqCount.Load(), "NotImplemented must not be retried")
-}
-
-// TestAzureSASUsesUTC locks that both SAS signing paths emit UTC timestamps
-// even when given a non-UTC local time: azblob/sas formats times with a
-// literal "Z" layout without calling .UTC(), so a local time would shift
-// st/se/KeyInfo by the host's timezone offset.
-func TestAzureSASUsesUTC(t *testing.T) {
-	// 2026-11-25 16:00:00 +08:00 == 2026-11-25 08:00:00 UTC.
-	nonUTC := time.Date(2026, 11, 25, 16, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
-
-	t.Run("SharedKey", func(t *testing.T) {
-		cli := &azureClient{
-			cfg: Config{
-				Credential: Credential{Type: Static, AK: "account", SK: azureSharedKey(), AzureAccountName: "account"},
-			},
-		}
-
-		qp, err := cli.signAccountSAS(cli, nonUTC)
-		require.NoError(t, err)
-
-		query, err := url.ParseQuery(qp.Encode())
-		require.NoError(t, err)
-		assert.Equal(t, "2026-11-27T08:00:00Z", query.Get("se"))
-	})
-
-	t.Run("UserDelegation", func(t *testing.T) {
-		var sentStart, sentExpiry string
-		svc := newAzureTestServiceClient(t, "account", func(r *http.Request) (*http.Response, error) {
-			return azureUDCHandlerCapture(r, &sentStart, &sentExpiry)
-		})
-
-		cli := &azureClient{
-			cfg:    Config{Bucket: "milvus-bucket", Credential: Credential{Type: IAM, AzureAccountName: "account"}},
-			sasCli: svc,
-		}
-
-		qp, err := cli.signUserDelegationSAS(t.Context(), cli, nonUTC)
-		require.NoError(t, err)
-
-		assert.Equal(t, "2026-11-25T07:59:50Z", sentStart)
-		assert.Equal(t, "2026-11-27T07:59:50Z", sentExpiry)
-
-		query, err := url.ParseQuery(qp.Encode())
-		require.NoError(t, err)
-		assert.Equal(t, "2026-11-25T07:59:50Z", query.Get("st"))
-		assert.Equal(t, "2026-11-27T07:59:50Z", query.Get("se"))
-	})
 }
 
 func TestAzureBucketExist(t *testing.T) {
@@ -528,13 +461,17 @@ func TestAzureClientSourceSAS(t *testing.T) {
 		assert.True(t, expiry3.After(cur.UTC()))
 	})
 
-	t.Run("IAMUserDelegationDeduplicatesConcurrentCallsAndRefreshesBeforeExpiry", func(t *testing.T) {
+	t.Run("IAMUserDelegationUsesUTCDeduplicatesConcurrentCallsAndRefreshesBeforeExpiry", func(t *testing.T) {
 		var udcCalls atomic.Int32
-		cur := time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC)
+		// 2026-11-25 16:00:00 +08:00 == 2026-11-25 08:00:00 UTC.
+		cur := time.Date(2026, 11, 25, 16, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
 		var clockMu sync.Mutex
+		var sentStart, sentExpiry string
 
 		svc := newAzureTestServiceClient(t, "srcacct", func(r *http.Request) (*http.Response, error) {
-			udcCalls.Add(1)
+			if udcCalls.Add(1) == 1 {
+				return azureUDCHandlerCapture(r, &sentStart, &sentExpiry)
+			}
 			return azureUDCHandler(r)
 		})
 		cli := &azureClient{
@@ -566,6 +503,12 @@ func TestAzureClientSourceSAS(t *testing.T) {
 		}
 		require.NoError(t, eg.Wait())
 		assert.EqualValues(t, 1, udcCalls.Load())
+		assert.Equal(t, "2026-11-25T07:59:50Z", sentStart)
+		assert.Equal(t, "2026-11-27T07:59:50Z", sentExpiry)
+		q0, err := url.ParseQuery(tokens[0])
+		require.NoError(t, err)
+		assert.Equal(t, "2026-11-25T07:59:50Z", q0.Get("st"))
+		assert.Equal(t, "2026-11-27T07:59:50Z", q0.Get("se"))
 		for i := 1; i < callers; i++ {
 			assert.Equal(t, tokens[0], tokens[i])
 		}

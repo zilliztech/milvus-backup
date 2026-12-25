@@ -54,36 +54,6 @@ func (m *minioClient) Config() Config {
 	return m.cfg
 }
 
-func (m *minioClient) s3Cfg() Config { return m.cfg }
-
-func (m *minioClient) CopyObject(ctx context.Context, i CopyObjectInput) error {
-	srcCli, ok := i.SrcCli.(s3Backed)
-	if !ok {
-		return fmt.Errorf("storage: minio copy object only supports an s3-compatible source client")
-	}
-	srcCfg := srcCli.s3Cfg()
-
-	// The GCS XML API has no multipart copy, so server-side copies are
-	// single-part regardless of size; S3-compatible providers take that path
-	// through the shared adapter in s3.go.
-	m.logger.Debug("copy object by single part", zap.String("src_key", i.SrcAttr.Key), zap.String("dest_key", i.DestKey))
-	return m.copyObject(ctx, srcCfg, i)
-}
-
-func (m *minioClient) copyObject(ctx context.Context, srcCfg Config, i CopyObjectInput) error {
-	dst := minio.CopyDestOptions{Bucket: m.cfg.Bucket, Object: i.DestKey}
-	src := minio.CopySrcOptions{Bucket: srcCfg.Bucket, Object: i.SrcAttr.Key}
-	return retry.Do(ctx, func() error {
-		// minio-go >= v7.4.0 detects the S3 "200 OK with an embedded <Error>"
-		// failure mode itself (minio-go#2306) and returns it as an error here.
-		if _, err := m.cli.CopyObject(ctx, dst, src); err != nil {
-			return fmt.Errorf("storage: %s copy from %s / %s to %s / %s: %w", m.cfg.Provider, srcCfg.Bucket, i.SrcAttr.Key, m.cfg.Bucket, i.DestKey, err)
-		}
-
-		return nil
-	})
-}
-
 func isMinioNoSuchKey(err error) bool {
 	xmlErr, ok := errors.AsType[minio.ErrorResponse](err)
 	return ok && xmlErr.Code == "NoSuchKey"
@@ -255,8 +225,6 @@ func (m *minioCopier) copyOne(ctx context.Context, copyAttr CopyAttr, copied *at
 	dst := minio.CopyDestOptions{Bucket: m.dest.cfg.Bucket, Object: copyAttr.DestKey}
 	src := minio.CopySrcOptions{Bucket: m.src.cfg.Bucket, Object: copyAttr.Src.Key}
 	err := retry.Do(ctx, func() error {
-		// minio-go >= v7.4.0 detects the S3 "200 OK with an embedded <Error>"
-		// failure mode itself (minio-go#2306) and returns it as an error here.
 		if _, err := m.dest.cli.CopyObject(ctx, dst, src); err != nil {
 			notFound := isMinioNoSuchKey(err)
 			wrapped := wrapObjectErr(

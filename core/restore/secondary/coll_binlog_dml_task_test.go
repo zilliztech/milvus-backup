@@ -646,13 +646,6 @@ func TestStageBatch(t *testing.T) {
 		}
 	})
 
-	t.Run("NilCopier", func(t *testing.T) {
-		task := &collBinlogDMLTask{backupDir: "bk/", logger: zap.NewNop()}
-		_, err := task.stageBatch(t.Context(), batch{partitionDirs: []partitionDir{{insertLogDir: "bk/insert/"}}}, "restore-temp/")
-		require.Error(t, err)
-		assert.ErrorContains(t, err, "storage copier is nil")
-	})
-
 	t.Run("CopyErrorAbortsBeforeDeltaWithoutVerify", func(t *testing.T) {
 		// Mock clients carry no NewObjectIter expectation, so any verify listing fails the test.
 		src := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderMinio, Bucket: "backup"})

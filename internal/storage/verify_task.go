@@ -77,10 +77,10 @@ func (t *VerifyPrefixTask) Execute(ctx context.Context) error {
 }
 
 // ExpectedDestObjects lists srcPrefix on src and returns the destination keys
-// (mapped by replacing srcPrefix with destPrefix, matching CopyPrefixTask) to
+// (mapped by replacing srcPrefix with destPrefix, matching Copier.CopyPrefix) to
 // their sizes. The result feeds VerifyPrefixTask to verify a prefix copy.
 // Directory markers (empty objects whose key ends with "/") are skipped,
-// consistent with what CopyPrefixTask copies.
+// consistent with what Copier.CopyPrefix copies.
 func ExpectedDestObjects(ctx context.Context, src Client, srcPrefix, destPrefix string) (map[string]int64, error) {
 	expected := make(map[string]int64)
 	for attr, err := range src.NewObjectIter(ctx, srcPrefix, true) {
