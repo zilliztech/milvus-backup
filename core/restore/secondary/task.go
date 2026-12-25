@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
 
@@ -37,6 +36,8 @@ import (
 )
 
 const (
+	_mib = 1 << 20
+
 	// How long to let the target apply the DDL before concluding that a
 	// collection the restore created is not there.
 	_restoreVerifyTimeout  = 30 * time.Second
@@ -84,6 +85,8 @@ type Task struct {
 	// only set for the snapshot format.
 	snapSource  snapshotsource.Source
 	snapLayouts map[int64]datapb.SnapshotLayout
+
+	copier storage.Copier
 
 	grpc    milvus.Grpc
 	restful milvus.Restful
@@ -560,16 +563,70 @@ func (t *Task) pchTS() (map[string]uint64, error) {
 	return pchTS, nil
 }
 
+func stagingCopierOpt(params *cfg.Config) (storage.CopierOpt, error) {
+	mode, err := storage.ParseCopyMode(params.Transfer.Mode.Val)
+	if err != nil {
+		return storage.CopierOpt{}, fmt.Errorf("secondary: parse transfer mode: %w", err)
+	}
+
+	var threshold int64
+	if mb := params.Transfer.MultipartCopyThresholdMiB.Val; mb > 0 {
+		threshold = mb * _mib
+	}
+
+	return storage.CopierOpt{
+		Mode:               mode,
+		Concurrency:        params.Transfer.Concurrency.Val,
+		MultipartThreshold: threshold,
+	}, nil
+}
+
+func (t *Task) ensureStagingCopier(opt storage.CopierOpt, stageBinlogs bool) (storage.Copier, error) {
+	if !stageBinlogs && !t.planStagesBinlogs() {
+		return nil, nil
+	}
+	if t.copier != nil {
+		return t.copier, nil
+	}
+	if t.args.BackupStorage == nil || t.args.MilvusStorage == nil {
+		return nil, fmt.Errorf("secondary: stage binlogs requires backup and milvus storage clients")
+	}
+
+	cp, err := storage.NewCopier(t.args.BackupStorage, t.args.MilvusStorage, opt)
+	if err != nil {
+		return nil, fmt.Errorf("secondary: create storage copier: %w", err)
+	}
+	t.copier = cp
+	return cp, nil
+}
+
+func (t *Task) planStagesBinlogs() bool {
+	if t.plan == nil {
+		return false
+	}
+	for _, coll := range t.plan.Collections {
+		if coll != nil && coll.StageBinlogs {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *Task) binlogDMLTaskArgs() (binlogDMLTaskArgs, error) {
 	pchTS, err := t.pchTS()
 	if err != nil {
 		return binlogDMLTaskArgs{}, err
 	}
 
-	streaming := false
-	if t.args.MilvusStorage != nil {
-		streaming = storage.UseStreaming(t.args.Params.Transfer.Mode.Val,
-			t.args.BackupStorage.Config(), t.args.MilvusStorage.Config())
+	opt, err := stagingCopierOpt(t.args.Params)
+	if err != nil {
+		return binlogDMLTaskArgs{}, err
+	}
+
+	stageBinlogs := needStaging(t.args.BackupStorage, t.args.MilvusStorage, opt.Mode)
+	copier, err := t.ensureStagingCopier(opt, stageBinlogs)
+	if err != nil {
+		return binlogDMLTaskArgs{}, err
 	}
 
 	return binlogDMLTaskArgs{
@@ -582,8 +639,8 @@ func (t *Task) binlogDMLTaskArgs() (binlogDMLTaskArgs, error) {
 
 		MilvusStorage:  t.args.MilvusStorage,
 		MilvusRootPath: t.args.Params.Milvus.Storage.RootPath.Val,
-		Streaming:      streaming,
-		CopySem:        semaphore.NewWeighted(int64(t.args.Params.Transfer.Concurrency.Val)),
+		CopyMode:       opt.Mode,
+		Copier:         copier,
 
 		StreamCli:  t.streamCli,
 		RestfulCli: t.restful,
@@ -738,8 +795,8 @@ type collDMLTaskFactory func(collBackup *backuppb.CollectionBackupInfo) (tasklet
 // newCollDMLTaskFactory picks the data half's shape from the backup's format:
 // binlog batches, each replayed as its own import message, or the snapshot
 // bundle replayed as the single import message the target expands itself.
-// What every collection shares — the binlog path's copy semaphore above all —
-// is built here, once, and the factory only reads it.
+// What every collection shares — the binlog path's staging copier above all —
+// is built once on the task, and the factory only reads it.
 func (t *Task) newCollDMLTaskFactory() (collDMLTaskFactory, error) {
 	if t.args.Backup.GetFormat() == meta.FormatSnapshot {
 		pchTS, err := t.pchTS()

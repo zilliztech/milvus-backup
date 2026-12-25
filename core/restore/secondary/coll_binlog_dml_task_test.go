@@ -3,6 +3,9 @@ package secondary
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -24,9 +27,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/restoreplan"
+	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 )
 
@@ -524,4 +531,263 @@ func TestBinlogExecuteRequiresPreparedPlanAndProgress(t *testing.T) {
 	assert.ErrorContains(t, task.Execute(t.Context()), "collection 42")
 	task.saved = &restoreplan.SecondaryCollection{}
 	assert.ErrorContains(t, task.Execute(t.Context()), "collection 42")
+}
+
+type fakeStagingCopier struct {
+	copyPrefixFn func(ctx context.Context, srcPrefix, destPrefix string, opts ...storage.CopyOpt) error
+}
+
+func (f *fakeStagingCopier) CopyPrefix(ctx context.Context, srcPrefix, destPrefix string, opts ...storage.CopyOpt) error {
+	if f.copyPrefixFn != nil {
+		return f.copyPrefixFn(ctx, srcPrefix, destPrefix, opts...)
+	}
+	return nil
+}
+
+func (f *fakeStagingCopier) CopyObjects(context.Context, []storage.CopyAttr, ...storage.CopyOpt) error {
+	return nil
+}
+
+func newMockStorageWithConfig(t *testing.T, conf storage.Config) *storagetest.MockClient {
+	t.Helper()
+	cli := storagetest.NewMockClient(t)
+	cli.EXPECT().Config().Return(conf).Maybe()
+	return cli
+}
+
+func TestNeedStaging(t *testing.T) {
+	same := storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus"}
+	diffBucket := storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "backup"}
+	diffBackend := storage.Config{Provider: cfg.ProviderS3, Endpoint: "s3.amazonaws.com", Bucket: "milvus"}
+
+	mockOrNil := func(t *testing.T, c *storage.Config) storage.Client {
+		if c == nil {
+			return nil
+		}
+		return newMockStorageWithConfig(t, *c)
+	}
+
+	cases := []struct {
+		name   string
+		backup *storage.Config
+		milvus *storage.Config
+		mode   storage.CopyMode
+		want   bool
+	}{
+		{name: "NilMilvusStorage", backup: &same, milvus: nil, mode: storage.CopyModeStreaming, want: false},
+		{name: "NilBackupStorage", backup: nil, milvus: &same, mode: storage.CopyModeStreaming, want: false},
+		{name: "SameBackendAndBucketAuto", backup: &same, milvus: &same, mode: storage.CopyModeAuto, want: false},
+		{name: "SameBackendAndBucketStreaming", backup: &same, milvus: &same, mode: storage.CopyModeStreaming, want: true},
+		{name: "SameBackendDifferentBucket", backup: &diffBucket, milvus: &same, mode: storage.CopyModeAuto, want: true},
+		{name: "DifferentBackendSameBucket", backup: &diffBackend, milvus: &same, mode: storage.CopyModeAuto, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &collBinlogDMLTask{
+				backupStorage: mockOrNil(t, tc.backup),
+				milvusStorage: mockOrNil(t, tc.milvus),
+				copyMode:      tc.mode,
+			}
+			assert.Equal(t, tc.want, task.needStaging())
+		})
+	}
+}
+
+func TestStageBatch(t *testing.T) {
+	t.Run("StagesAndVerifiesInsertAndDeltaDirs", func(t *testing.T) {
+		ctx := t.Context()
+		local, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+		require.NoError(t, err)
+		copier, err := storage.NewCopier(local, local, storage.CopierOpt{Mode: storage.CopyModeStreaming, Concurrency: 2})
+		require.NoError(t, err)
+
+		backupDir, milvusRoot := t.TempDir(), t.TempDir()
+		insert1 := mpath.BackupInsertLogDir(backupDir, mpath.CollectionID(123), mpath.PartitionID(10), mpath.GroupID(1))
+		delta1 := mpath.BackupDeltaLogDir(backupDir, mpath.CollectionID(123), mpath.PartitionID(10), mpath.GroupID(1))
+		delta2 := mpath.BackupDeltaLogDir(backupDir, mpath.CollectionID(123), mpath.PartitionID(10), mpath.SegmentID(99))
+		for file, content := range map[string]string{
+			filepath.Join(insert1, "100", "1001"): "insert-payload",
+			filepath.Join(delta1, "log"):          "delta-payload-1",
+			filepath.Join(delta2, "log"):          "l0-delta-payload",
+		} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+			require.NoError(t, os.WriteFile(file, []byte(content), 0o600))
+		}
+
+		task := &collBinlogDMLTask{
+			backupStorage: local, backupDir: backupDir,
+			milvusStorage: local, milvusRootPath: milvusRoot,
+			copyMode: storage.CopyModeStreaming, copier: copier, logger: zap.NewNop(),
+		}
+		const tempDir = "restore-temp-job-default-test_coll/"
+		got, err := task.stageBatch(ctx, batch{
+			timestamp:      420,
+			storageVersion: 2,
+			partitionDirs: []partitionDir{
+				{insertLogDir: insert1, deltaLogDir: delta1, size: 100},
+				{deltaLogDir: delta2, size: 50},
+			},
+		}, tempDir)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(420), got.timestamp)
+		assert.Equal(t, int64(2), got.storageVersion)
+		require.Len(t, got.partitionDirs, 2)
+		assert.Empty(t, got.partitionDirs[1].insertLogDir)
+
+		for dir, want := range map[string][2]string{
+			got.partitionDirs[0].insertLogDir: {filepath.Join("100", "1001"), "insert-payload"},
+			got.partitionDirs[0].deltaLogDir:  {"log", "delta-payload-1"},
+			got.partitionDirs[1].deltaLogDir:  {"log", "l0-delta-payload"},
+		} {
+			assert.Contains(t, dir, tempDir)
+			data, readErr := os.ReadFile(filepath.Join(milvusRoot, dir, want[0]))
+			require.NoError(t, readErr)
+			assert.Equal(t, want[1], string(data))
+		}
+	})
+
+	t.Run("NilCopier", func(t *testing.T) {
+		task := &collBinlogDMLTask{backupDir: "bk/", logger: zap.NewNop()}
+		_, err := task.stageBatch(t.Context(), batch{partitionDirs: []partitionDir{{insertLogDir: "bk/insert/"}}}, "restore-temp/")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "storage copier is nil")
+	})
+
+	t.Run("CopyErrorAbortsBeforeDeltaWithoutVerify", func(t *testing.T) {
+		// Mock clients carry no NewObjectIter expectation, so any verify listing fails the test.
+		src := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderMinio, Bucket: "backup"})
+		dest := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderMinio, Bucket: "milvus"})
+		var calls int
+		var gotSrc, gotDest string
+		task := &collBinlogDMLTask{
+			backupStorage: src, backupDir: "bk/", milvusStorage: dest, logger: zap.NewNop(),
+			copier: &fakeStagingCopier{copyPrefixFn: func(_ context.Context, srcPrefix, destPrefix string, _ ...storage.CopyOpt) error {
+				calls++
+				gotSrc, gotDest = srcPrefix, destPrefix
+				return errors.New("stream upload failed")
+			}},
+		}
+		_, err := task.stageBatch(t.Context(), batch{
+			partitionDirs: []partitionDir{{insertLogDir: "bk/insert/", deltaLogDir: "bk/delta/"}},
+		}, "restore-temp/")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "secondary: stage insert log dir")
+		assert.ErrorContains(t, err, "stream upload failed")
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, "bk/insert/", gotSrc)
+		assert.Equal(t, "restore-temp/insert/", gotDest)
+	})
+
+	t.Run("VerifyFailure", func(t *testing.T) {
+		ctx := t.Context()
+		local, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+		require.NoError(t, err)
+		backupDir := t.TempDir()
+		srcDir := filepath.Join(backupDir, "binlogs", "insert_log") + "/"
+		require.NoError(t, os.MkdirAll(srcDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(srcDir, "seg1"), []byte("expected"), 0o600))
+
+		task := &collBinlogDMLTask{
+			backupStorage: local, backupDir: backupDir,
+			milvusStorage: local, milvusRootPath: t.TempDir(),
+			copier: &fakeStagingCopier{}, logger: zap.NewNop(),
+		}
+		_, err = task.stageBatch(ctx, batch{partitionDirs: []partitionDir{{insertLogDir: srcDir}}}, "restore-temp/")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "secondary: verify staged binlogs")
+	})
+}
+
+func TestTaskStagingCopier(t *testing.T) {
+	const pch = "src-rootcoord-dml_0"
+	vch := pch + "_123v0"
+
+	flush := message.NewFlushAllMessageBuilderV2().WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+		WithBroadcast([]string{pch + "_vcchan"}).MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].
+		WithTimeTick(100).WithLastConfirmed(milvus.NewFakeMessageID(100, message.WALNameKafka)).
+		IntoImmutableMessage(milvus.NewFakeMessageID(100, message.WALNameKafka)).IntoImmutableMessageProto()
+	rawFlush, err := proto.Marshal(flush)
+	require.NoError(t, err)
+	flushB64 := map[string]string{pch: base64.StdEncoding.EncodeToString(rawFlush)}
+
+	newStagingTask := func(t *testing.T, params *cfg.Config, src, dest storage.Client, colls ...*backuppb.CollectionBackupInfo) *Task {
+		t.Helper()
+		task, err := NewTask(TaskArgs{
+			TaskID:        "job",
+			Params:        params,
+			BackupDir:     "backups/bk/",
+			BackupStorage: src,
+			MilvusStorage: dest,
+			Store:         jobstate.NewStore(),
+			Backup: &backuppb.BackupInfo{
+				Format:               meta.FormatBinlog,
+				Name:                 "bk",
+				PhysicalChannelNames: []string{pch},
+				FlushAllMsgsBase64:   flushB64,
+				CollectionBackups:    colls,
+			},
+		})
+		require.NoError(t, err)
+		return task
+	}
+
+	t.Run("MemoizesSingleCopierAcrossSavePlanAndCollections", func(t *testing.T) {
+		src := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "backup-bucket"})
+		dest := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "milvus-bucket"})
+
+		collA := newTestCollBackup([]string{vch}, nil, nil)
+		collA.CollectionId, collA.CollectionName = 101, "coll_a"
+		collB := newTestCollBackup([]string{vch}, nil, nil)
+		collB.CollectionId, collB.CollectionName = 102, "coll_b"
+
+		task := newStagingTask(t, cfg.New(), src, dest, collA, collB)
+		require.NoError(t, task.savePlan(t.Context()))
+		cp := task.copier
+		require.NotNil(t, cp)
+		assert.True(t, task.plan.Collections[101].StageBinlogs)
+		assert.True(t, task.plan.Collections[102].StageBinlogs)
+
+		factory, err := task.newCollDMLTaskFactory()
+		require.NoError(t, err)
+		assert.Same(t, cp, task.copier)
+
+		dmlA, err := factory(collA)
+		require.NoError(t, err)
+		dmlB, err := factory(collB)
+		require.NoError(t, err)
+		assert.Same(t, cp, dmlA.(*collBinlogDMLTask).copier)
+		assert.Same(t, cp, dmlB.(*collBinlogDMLTask).copier)
+	})
+
+	t.Run("NilCopierWhenStagingNotNeeded", func(t *testing.T) {
+		same := storage.Config{Provider: cfg.ProviderMinio, Endpoint: "minio:9000", Bucket: "shared-bucket"}
+		inPlace := newStagingTask(t, cfg.New(), newMockStorageWithConfig(t, same), newMockStorageWithConfig(t, same))
+		args, err := inPlace.binlogDMLTaskArgs()
+		require.NoError(t, err)
+		assert.Nil(t, args.Copier)
+		assert.Nil(t, inPlace.copier)
+
+		nilMilvus := newStagingTask(t, cfg.New(), newMockStorageWithConfig(t, same), nil)
+		args, err = nilMilvus.binlogDMLTaskArgs()
+		require.NoError(t, err)
+		assert.Nil(t, args.Copier)
+		assert.Nil(t, nilMilvus.copier)
+	})
+
+	t.Run("RejectsInvalidAndIncompatibleModes", func(t *testing.T) {
+		badMode := cfg.New()
+		badMode.Transfer.Mode.Val = "bogus"
+		_, err := newStagingTask(t, badMode, nil, nil).binlogDMLTaskArgs()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "secondary: parse transfer mode")
+
+		local, err := storage.NewClient(t.Context(), storage.Config{Provider: cfg.ProviderLocal})
+		require.NoError(t, err)
+		s3Dest := newMockStorageWithConfig(t, storage.Config{Provider: cfg.ProviderS3, Endpoint: "s3.amazonaws.com", Region: "us-east-1", Bucket: "dest"})
+		direct := cfg.New()
+		direct.Transfer.Mode.Val = cfg.TransferDirect
+		err = newStagingTask(t, direct, local, s3Dest).savePlan(t.Context())
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "secondary: create storage copier")
+	})
 }
