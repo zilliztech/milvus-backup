@@ -2,6 +2,7 @@ package task
 
 import (
 	"errors"
+	"maps"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type NodeSnapshot struct {
 	Error     error
 	StartTime time.Time
 	EndTime   time.Time
+	Labels    Labels
 	Meter     *Meter
 	Children  []NodeSnapshot
 }
@@ -56,16 +58,21 @@ func snapshotNode(node Node, relPath string) (NodeSnapshot, bool) {
 	case *LeafNode:
 		return snapshotLeaf(n, relPath), true
 	case *SerialNode:
-		return snapshotInterior(n.name, relPath, n.children)
+		return snapshotInterior(n.nodeMeta, relPath, n.children)
 	case *ParallelNode:
-		return snapshotInterior(n.name, relPath, n.children)
+		return snapshotInterior(n.nodeMeta, relPath, n.children)
 	default:
 		return NodeSnapshot{}, false
 	}
 }
 
 func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
-	snap := NodeSnapshot{Name: n.name, Path: relPath, State: StatePending}
+	snap := NodeSnapshot{
+		Name:   n.name,
+		Path:   relPath,
+		State:  StatePending,
+		Labels: maps.Clone(n.labels),
+	}
 	if rec := n.record.Load(); rec != nil {
 		snap.State = rec.state
 		snap.Error = rec.err
@@ -91,7 +98,7 @@ func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
 	return snap
 }
 
-func snapshotInterior(name, relPath string, rawChildren []Node) (NodeSnapshot, bool) {
+func snapshotInterior(meta nodeMeta, relPath string, rawChildren []Node) (NodeSnapshot, bool) {
 	children := make([]NodeSnapshot, len(rawChildren))
 
 	var (
@@ -146,7 +153,13 @@ func snapshotInterior(name, relPath string, rawChildren []Node) (NodeSnapshot, b
 	}
 
 	if active == 0 {
-		return NodeSnapshot{Name: name, Path: relPath, State: StateSucceeded, Children: children}, false
+		return NodeSnapshot{
+			Name:     meta.name,
+			Path:     relPath,
+			State:    StateSucceeded,
+			Labels:   maps.Clone(meta.labels),
+			Children: children,
+		}, false
 	}
 
 	state := StateRunning
@@ -164,10 +177,11 @@ func snapshotInterior(name, relPath string, rawChildren []Node) (NodeSnapshot, b
 	}
 
 	snap := NodeSnapshot{
-		Name:      name,
+		Name:      meta.name,
 		Path:      relPath,
 		State:     state,
 		StartTime: startTime,
+		Labels:    maps.Clone(meta.labels),
 		Meter:     reduceMeters(meters),
 		Children:  children,
 	}

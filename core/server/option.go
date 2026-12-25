@@ -23,6 +23,12 @@ type config struct {
 	// startDelete validates and submits a delete task into taskMgr.
 	startDelete startDeleteFunc
 
+	// startL0Compact validates and submits an l0compact task into taskMgr.
+	startL0Compact startL0CompactFunc
+
+	// l0CompactOutputExists reports whether a completed l0compact output already exists.
+	l0CompactOutputExists l0CompactOutputExistsFunc
+
 	// newGetRestore is the get-restore counterpart of newListBackups. It
 	// takes no config: restore state is process-local, so there is no client
 	// to build and construction cannot fail. The error stays so the seam
@@ -65,7 +71,9 @@ func newDefaultConfig() *config {
 		newListBackups: func(ctx context.Context, params *cfg.Config) (listBackupsUC, error) {
 			return app.NewListBackups(ctx, params)
 		},
-		startDelete: app.StartDelete,
+		startDelete:           app.StartDelete,
+		startL0Compact:        app.StartL0Compact,
+		l0CompactOutputExists: app.L0CompactOutputExists,
 		newGetRestore: func() (getRestoreUC, error) {
 			return app.NewGetRestore(jobstate.Default()), nil
 		},

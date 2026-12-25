@@ -445,3 +445,36 @@ func TestSnapshotMeterAndFastSlowRollup(t *testing.T) {
 		require.NotNil(t, snap.Children[1].Meter)
 	})
 }
+
+func TestNodeLabels(t *testing.T) {
+	t.Run("ProjectsLabelsAndIsolatesMutations", func(t *testing.T) {
+		rootLabels := Labels{"source": "src_backup"}
+		leafLabels := Labels{"phase": "copy"}
+
+		tree, err := NewTree(
+			Serial("dst_backup",
+				Parallel("empty").WithLabels(Labels{"kind": "empty"}),
+				noopLeaf("copy").WithLabels(leafLabels),
+			).WithLabels(rootLabels),
+		)
+		require.NoError(t, err)
+
+		// Mutating caller maps after build must not leak into the tree.
+		rootLabels["source"] = "tampered"
+		leafLabels["phase"] = "tampered"
+
+		snap := tree.Snapshot()
+		assert.Equal(t, Labels{"source": "src_backup"}, snap.Labels)
+		require.Len(t, snap.Children, 2)
+		assert.Equal(t, Labels{"kind": "empty"}, snap.Children[0].Labels)
+		assert.Equal(t, Labels{"phase": "copy"}, snap.Children[1].Labels)
+
+		// Mutating snapshot maps must not leak back into subsequent snapshots.
+		snap.Labels["source"] = "mutated"
+		snap.Children[1].Labels["phase"] = "mutated"
+
+		again := tree.Snapshot()
+		assert.Equal(t, Labels{"source": "src_backup"}, again.Labels)
+		assert.Equal(t, Labels{"phase": "copy"}, again.Children[1].Labels)
+	})
+}

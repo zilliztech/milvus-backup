@@ -10,12 +10,12 @@ import (
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/l0compact"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-func TestExecuteFoldsAndDropsL0(t *testing.T) {
+func TestPlanFoldsAndDropsL0(t *testing.T) {
 	ctx := context.Background()
 	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
 	require.NoError(t, err)
@@ -26,12 +26,49 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	info := buildSyntheticV2Backup(ctx, t, cli, srcDir)
 	require.NoError(t, meta.Write(ctx, cli, srcDir, info))
 
-	task := NewTask(cli, srcDir, dstDir)
-	require.NoError(t, task.Execute(ctx))
+	tree, err := task.NewTree(Plan(PlanArgs{
+		BackupName: "src",
+		OutputName: "dst",
+		Cli:        cli,
+		SrcDir:     srcDir,
+		DstDir:     dstDir,
+		Info:       info,
+	}))
+	require.NoError(t, err)
+	require.NoError(t, tree.Run(ctx))
+
+	snap := tree.Snapshot()
+	assert.Equal(t, task.StateSucceeded, snap.State)
+	assert.Equal(t, task.Labels{LabelSource: "src"}, snap.Labels)
+	require.Len(t, snap.Children, 4)
+	assert.Equal(t, "copy-binlogs", snap.Children[0].Name)
+	require.NotNil(t, snap.Children[0].Meter)
+	assert.Equal(t, task.UnitBytes, snap.Children[0].Meter.Unit)
+	assert.Greater(t, snap.Children[0].Meter.Done, int64(0))
+	assert.Equal(t, snap.Children[0].Meter.Total, snap.Children[0].Meter.Done)
+	assert.True(t, snap.Children[0].Meter.TotalExact)
+
+	assert.Equal(t, "fold-l0", snap.Children[1].Name)
+	require.NotNil(t, snap.Children[1].Meter)
+	assert.Equal(t, task.UnitObjects, snap.Children[1].Meter.Unit)
+	assert.Equal(t, int64(1), snap.Children[1].Meter.Done)
+	assert.Equal(t, int64(1), snap.Children[1].Meter.Total)
+	assert.True(t, snap.Children[1].Meter.TotalExact)
+
+	assert.Equal(t, "cleanup-l0-orphans", snap.Children[2].Name)
+	assert.Equal(t, "write-meta", snap.Children[3].Name)
 
 	out, err := meta.Read(ctx, cli, dstDir)
 	require.NoError(t, err)
 	require.Len(t, out.GetCollectionBackups(), 1)
+	assert.Equal(t, "dst", out.GetName())
+	assert.NotEqual(t, "bk-1", out.GetId())
+
+	// Caller's source BackupInfo must remain untouched.
+	assert.Equal(t, "src", info.GetName())
+	assert.Equal(t, "bk-1", info.GetId())
+	assert.True(t, HasL0(info))
+	assert.Empty(t, findSeg(info, 200).GetDeltalogs())
 
 	// L0 gone: no collection-level L0Segments and no IsL0 partition segments.
 	assert.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
@@ -45,33 +82,34 @@ func TestExecuteFoldsAndDropsL0(t *testing.T) {
 	// binlog must physically exist under dstDir at the reconstructed key, so
 	// restore can reconstruct import paths. This guards against forgetting to
 	// copy the source data objects into the destination.
-	dstInsertBlob, err := storage.Read(ctx, cli, insertKey(dstDir, findSeg(info, 200), 0, 1))
+	dstInsertBlob, err := storage.Read(ctx, cli, insertKey(dstDir, findSeg(out, 200), 0, 1))
 	assert.NoError(t, err)
 	assert.NotEmpty(t, dstInsertBlob)
 
 	// The L0 segment's delta objects were copied under dstDir but dropL0 removed
 	// the segment from the meta; those orphaned objects must be cleaned up so no
 	// wasted delta_log objects are left behind for the dropped L0 segment.
-	_, err = storage.Read(ctx, cli, deltaKey(dstDir, findSeg(info, 100), 1))
+	l0Seg := &backuppb.SegmentBackupInfo{SegmentId: 100, CollectionId: 1, PartitionId: 10}
+	_, err = storage.Read(ctx, cli, deltaKey(dstDir, l0Seg, 1))
 	assert.Error(t, err)
 
-	// data segment 200 now has a deltalog; read it back and verify it deletes pk=2.
+	// Data segment 200 now has a deltalog; read it back and verify it deletes pk=2.
 	seg := findSeg(out, 200)
 	require.NotNil(t, seg)
 	require.NotEmpty(t, seg.GetDeltalogs())
 	require.NotEmpty(t, seg.GetDeltalogs()[0].GetBinlogs())
 	blob, err := storage.Read(ctx, cli, seg.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 	require.NoError(t, err)
-	// fold deltalogs are always written in v1 envelope format (Milvus import reads
+	// Fold deltalogs are always written in v1 envelope format (Milvus import reads
 	// deltalogs with the v1 reader regardless of segment storage version).
-	entries, err := l0compact.ReadDeltalog(blob, l0compact.KindV1, l0compact.PKInt64)
+	entries, err := ReadDeltalog(blob, KindV1, PKInt64)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	assert.Equal(t, int64(2), entries[0].PK.Int)
 	assert.Equal(t, uint64(50), entries[0].Ts)
 }
 
-func TestExecuteForceClearsDestination(t *testing.T) {
+func TestPlanClearDstRemovesStaleObjects(t *testing.T) {
 	ctx := context.Background()
 	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
 	require.NoError(t, err)
@@ -84,16 +122,27 @@ func TestExecuteForceClearsDestination(t *testing.T) {
 	// A leftover object from a previous run sits in the destination.
 	require.NoError(t, storage.Write(ctx, cli, filepath.Join(dstDir, "leftover"), []byte("stale")))
 
-	// Without --force, a non-empty destination is rejected.
-	assert.Error(t, NewTask(cli, srcDir, dstDir).Execute(ctx))
+	tree, err := task.NewTree(Plan(PlanArgs{
+		OutputName: "dst",
+		Cli:        cli,
+		SrcDir:     srcDir,
+		DstDir:     dstDir,
+		Info:       info,
+		ClearDst:   true,
+	}))
+	require.NoError(t, err)
+	require.NoError(t, tree.Run(ctx))
 
-	// With --force, the destination is cleared and the run succeeds.
-	require.NoError(t, NewTask(cli, srcDir, dstDir, WithForce(true)).Execute(ctx))
+	snap := tree.Snapshot()
+	assert.Equal(t, task.StateSucceeded, snap.State)
+	require.Len(t, snap.Children, 5)
+	assert.Equal(t, "clear-dst", snap.Children[0].Name)
+
 	out, err := meta.Read(ctx, cli, dstDir)
 	require.NoError(t, err)
 	require.Len(t, out.GetCollectionBackups(), 1)
 	assert.Nil(t, out.GetCollectionBackups()[0].GetL0Segments())
-	// The stale object was removed by the force clear.
+	// The stale object was removed by clear-dst.
 	_, err = storage.Read(ctx, cli, filepath.Join(dstDir, "leftover"))
 	assert.Error(t, err)
 }
@@ -138,16 +187,16 @@ func buildSyntheticV2Backup(ctx context.Context, t *testing.T, cli storage.Clien
 	}
 
 	// Write the blobs at the reconstructed backup keys (where fold/restore look).
-	insertBlob, err := l0compact.WriteParquetPKTs(
-		[]l0compact.PrimaryKey{{Int: 1}, {Int: 2}, {Int: 3}},
-		[]uint64{0, 0, 0}, l0compact.PKInt64)
+	insertBlob, err := WriteParquetPKTs(
+		[]PrimaryKey{{Int: 1}, {Int: 2}, {Int: 3}},
+		[]uint64{0, 0, 0}, PKInt64)
 	require.NoError(t, err)
 	require.NoError(t, storage.Write(ctx, cli, insertKey(srcDir, dataSeg, 0, 1), insertBlob))
 
 	// L0 deltalog blob: deletes pk=2 at ts=50.
-	deltaBlob, err := l0compact.WriteDeltalog(
-		[]l0compact.DeleteEntry{{PK: l0compact.PrimaryKey{Type: l0compact.PKInt64, Int: 2}, Ts: 50}},
-		l0compact.KindV2, l0compact.PKInt64)
+	deltaBlob, err := WriteDeltalog(
+		[]DeleteEntry{{PK: PrimaryKey{Type: PKInt64, Int: 2}, Ts: 50}},
+		KindV2, PKInt64)
 	require.NoError(t, err)
 	require.NoError(t, storage.Write(ctx, cli, deltaKey(srcDir, l0Seg, 1), deltaBlob))
 
