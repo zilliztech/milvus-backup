@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync/atomic"
 )
@@ -45,6 +46,11 @@ type Metered interface {
 	Meter() Meter
 }
 
+// Labels attach read-only domain dimensions (e.g., {"coll": "db.orders"} or
+// {"source": "backup_a"}) to a node so renderers and transport layers can
+// project domain views from tree snapshots without coupling the engine.
+type Labels map[string]string
+
 // Node is the closed sum-type interface implemented by *SerialNode,
 // *ParallelNode, and *LeafNode.
 type Node interface {
@@ -52,10 +58,21 @@ type Node interface {
 }
 
 type nodeMeta struct {
-	name string
+	name   string
+	labels Labels
 }
 
 func (m nodeMeta) nodeName() string { return m.name }
+
+func (m *nodeMeta) setLabels(labels Labels) {
+	if len(labels) == 0 {
+		return
+	}
+	if m.labels == nil {
+		m.labels = make(Labels, len(labels))
+	}
+	maps.Copy(m.labels, labels)
+}
 
 // SerialNode executes its children strictly in order (0..N-1), expressing
 // sequential barriers through child ordering alone.
@@ -73,6 +90,12 @@ func Serial(name string, children ...Node) *SerialNode {
 	}
 }
 
+// WithLabels attaches domain labels to n before NewTree freezes the topology.
+func (n *SerialNode) WithLabels(labels Labels) *SerialNode {
+	n.setLabels(labels)
+	return n
+}
+
 // ParallelNode fans out all children concurrently and waits for all of them to finish.
 type ParallelNode struct {
 	nodeMeta
@@ -86,6 +109,12 @@ func Parallel(name string, children ...Node) *ParallelNode {
 		nodeMeta: nodeMeta{name: name},
 		children: slices.Clone(children),
 	}
+}
+
+// WithLabels attaches domain labels to n before NewTree freezes the topology.
+func (n *ParallelNode) WithLabels(labels Labels) *ParallelNode {
+	n.setLabels(labels)
+	return n
 }
 
 // LeafNode wraps one atomic business operation.
@@ -108,6 +137,12 @@ func Leaf(name string, exec Executor) *LeafNode {
 			n.metered = m
 		}
 	}
+	return n
+}
+
+// WithLabels attaches domain labels to n before NewTree freezes the topology.
+func (n *LeafNode) WithLabels(labels Labels) *LeafNode {
+	n.setLabels(labels)
 	return n
 }
 

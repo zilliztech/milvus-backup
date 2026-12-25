@@ -5,14 +5,14 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
-	"github.com/zilliztech/milvus-backup/cmd/root"
+	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/core/backup"
-	corel0 "github.com/zilliztech/milvus-backup/core/l0compact"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/storage"
-	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/cli/ui"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 type options struct {
@@ -45,23 +45,31 @@ func (o *options) validate() error {
 
 func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	ctx := context.Background()
-	cli, err := storage.NewBackupStorage(ctx, params)
+
+	mgr := task.DefaultManager()
+	taskID := uuid.NewString()
+	if err := app.StartL0Compact(ctx, params, mgr, app.L0CompactRequest{
+		TaskID:     taskID,
+		BackupName: o.name,
+		OutputName: o.output,
+		Force:      o.force,
+	}); err != nil {
+		return fmt.Errorf("cmd: start l0compact: %w", err)
+	}
+
+	snap, err := ui.Wait(ctx, mgr, taskID)
 	if err != nil {
-		return fmt.Errorf("l0compact: create storage: %w", err)
+		return fmt.Errorf("cmd: wait l0compact: %w", err)
 	}
-	srcDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, o.name)
-	dstDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, o.output)
-	// Destination handling (reject-if-exists, or clear when --force) lives in the
-	// task so it is applied uniformly.
-	task := corel0.NewTask(cli, srcDir, dstDir, corel0.WithForce(o.force))
-	if err := task.Execute(ctx); err != nil {
-		return err
+	if snap.State != task.StateSucceeded {
+		return fmt.Errorf("cmd: l0compact: %w", snap.Error)
 	}
+
 	cmd.Printf("l0compact done: %s -> %s\n", o.name, o.output)
 	return nil
 }
 
-func NewCmd(opt *root.Options) *cobra.Command {
+func NewCmd(initCfg func() (*cfg.Config, error)) *cobra.Command {
 	var o options
 	cmd := &cobra.Command{
 		Use:   "l0compact",
@@ -71,7 +79,7 @@ func NewCmd(opt *root.Options) *cobra.Command {
 			"physically copied into the output backup (the source is left untouched). This roughly doubles the\n" +
 			"object-storage space used by the source backup, so ensure the bucket has room before running.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			params, err := opt.InitGlobalVars()
+			params, err := initCfg()
 			if err != nil {
 				return err
 			}

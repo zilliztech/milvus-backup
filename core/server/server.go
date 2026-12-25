@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sync"
 
 	// Registers pprof handlers on http.DefaultServeMux; the mux is mounted
 	// below under /debug/pprof, so nothing else on it is reachable.
@@ -21,11 +20,9 @@ import (
 
 // Server is the Backup Server
 type Server struct {
-	engine      *echo.Echo
-	config      *config
-	params      *cfg.Config
-	compactMu   sync.Mutex
-	compactJobs map[string]*l0CompactJob
+	engine *echo.Echo
+	config *config
+	params *cfg.Config
 }
 
 func New(params *cfg.Config, opts ...Option) (*Server, error) {
