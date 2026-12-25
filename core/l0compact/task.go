@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/core/tasklet"
@@ -168,18 +167,16 @@ func maxLogID(info *backuppb.BackupInfo) int64 {
 }
 
 // copyBinlogs copies every object under the source backup's binlogs/ subtree to
-// the same relative path under dstDir, preserving keys. It relies on the storage
-// layer's server-side copy (dest.CopyObject) so large insert binlogs are not
-// buffered in memory. The source backup is left untouched.
+// the same relative path under dstDir, preserving keys. storage.NewCopier uses
+// backend-native server-side copy automatically when supported and streams
+// otherwise, so large insert binlogs are not buffered in memory. The source
+// backup is left untouched.
 func (t *Task) copyBinlogs(ctx context.Context) error {
-	copyTask := storage.NewCopyPrefixTask(storage.CopyPrefixOpt{
-		Src:        t.cli,
-		Dest:       t.cli,
-		SrcPrefix:  mpath.BackupBinlogDir(t.srcDir),
-		DestPrefix: mpath.BackupBinlogDir(t.dstDir),
-		Sem:        semaphore.NewWeighted(_copyConcurrency),
-	})
-	if err := copyTask.Execute(ctx); err != nil {
+	copier, err := storage.NewCopier(t.cli, t.cli, storage.CopierOpt{Concurrency: _copyConcurrency})
+	if err != nil {
+		return fmt.Errorf("l0compact: create storage copier: %w", err)
+	}
+	if err := copier.CopyPrefix(ctx, mpath.BackupBinlogDir(t.srcDir), mpath.BackupBinlogDir(t.dstDir)); err != nil {
 		return fmt.Errorf("l0compact: copy src binlogs to dst: %w", err)
 	}
 	return nil
