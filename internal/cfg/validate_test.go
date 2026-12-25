@@ -186,6 +186,27 @@ func TestValidate_Milvus(t *testing.T) {
 			yaml:    "milvus:\n  grpc:\n    tlsMode: mutual\n    caCertPath: /ca.pem\n",
 		},
 		{
+			name:    "RestMTLSRequiresKeyWithCert",
+			yaml:    "milvus:\n  rest:\n    endpoint: https://milvus.example.com\n    mtlsCertPath: /c.pem\n",
+			wantErr: "milvus.rest.mtlsCertPath and milvus.rest.mtlsKeyPath must be set together",
+		},
+		{
+			name:    "RestMTLSRequiresCertWithKey",
+			yaml:    "milvus:\n  rest:\n    endpoint: https://milvus.example.com\n    mtlsKeyPath: /k.pem\n",
+			wantErr: "milvus.rest.mtlsCertPath and milvus.rest.mtlsKeyPath must be set together",
+		},
+		{
+			name:    "RestTLSRejectedOnExplicitHTTPEndpoint",
+			yaml:    "milvus:\n  rest:\n    endpoint: http://milvus.example.com\n    caCertPath: /ca.pem\n",
+			wantErr: `milvus.rest.caCertPath is set but the REST endpoint "http://milvus.example.com" is not https`,
+		},
+		{
+			// With gRPC in plaintext the derived REST endpoint is http.
+			name:    "RestTLSRejectedOnDerivedHTTPEndpoint",
+			yaml:    "milvus:\n  rest:\n    serverName: milvus.internal\n",
+			wantErr: `milvus.rest.serverName is set but the REST endpoint "http://localhost:19530" is not https`,
+		},
+		{
 			name:    "ManagementEndpointMustBeURL",
 			yaml:    "milvus:\n  management:\n    endpoint: localhost:9091\n",
 			wantErr: "milvus.management.endpoint: invalid URL",

@@ -72,9 +72,36 @@ func (c *MilvusConfig) validate() error {
 	}
 
 	errs = append(errs, validateEndpoint(&c.Rest.Endpoint), validateEndpoint(&c.Management.Endpoint))
+	errs = append(errs, c.validateRestTLS())
 
 	if len(c.Etcd.Endpoints.Val) == 0 {
 		errs = append(errs, fmt.Errorf("cfg: %s: at least one endpoint is required", cmp.Or(c.Etcd.Endpoints.Keys...)))
+	}
+
+	return errors.Join(errs...)
+}
+
+// validateRestTLS checks the REST TLS settings against the endpoint they apply
+// to. The client key pair has to come as a pair, and TLS settings on a
+// plaintext endpoint are rejected: nothing inherits into one, so a value there
+// was written by hand and would be silently ignored.
+func (c *MilvusConfig) validateRestTLS() error {
+	var errs []error
+
+	if (c.Rest.MTLSCertPath.Val == "") != (c.Rest.MTLSKeyPath.Val == "") {
+		errs = append(errs, fmt.Errorf("cfg: %s and %s must be set together",
+			keyOf(&c.Rest.MTLSCertPath), keyOf(&c.Rest.MTLSKeyPath)))
+	}
+
+	if c.restHasScheme("http://") {
+		for _, f := range []*param.Value[string]{
+			&c.Rest.CACertPath, &c.Rest.ServerName, &c.Rest.MTLSCertPath, &c.Rest.MTLSKeyPath,
+		} {
+			if f.Val != "" {
+				errs = append(errs, fmt.Errorf("cfg: %s is set but the REST endpoint %q is not https",
+					keyOf(f), c.RestEndpoint()))
+			}
+		}
 	}
 
 	return errors.Join(errs...)
