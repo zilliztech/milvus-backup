@@ -798,6 +798,170 @@ class TestRestoreBackup(TestcaseBase):
         assert back_up_name not in all_backup
 
     @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("pk_type", ["INT64", "VARCHAR"])
+    def test_restore_manual_pk_at_backup_time(self, pk_type):
+        """Freeze the expected rows before the backup, then diverge the source."""
+        from pymilvus import utility
+
+        self._connect()
+        c = self.milvus_client
+        source = cf.gen_unique_str(prefix)
+        target = source + suffix
+        backup = cf.gen_unique_str(backup_prefix)
+
+        def key(i):
+            return i - 2048 if pk_type == "INT64" else f"shared_prefix_{i:06d}"
+
+        def row(i, version=1):
+            return dict(
+                pk=key(i),
+                version=version,
+                note=None if i % 3 == 0 else f"{i}_{version}",
+                vec=[float(x) for x in (i, version, i % 5, 1, 2, 3, 4, 5)],
+            )
+
+        def check(name, expected):
+            rows = c.query(
+                name,
+                filter="",
+                limit=8192,
+                output_fields=["pk", "version", "note", "vec"],
+                consistency_level="Strong",
+                timeout=60,
+            )
+            assert len(rows) == len(expected)
+            seen = set()
+            for item in rows:
+                k = item["pk"]
+                assert k not in seen
+                seen.add(k)
+                assert item["version"] == expected[k]["version"]
+                assert item["note"] == expected[k]["note"]
+                assert list(item["vec"]) == expected[k]["vec"]
+            assert seen == expected.keys()
+            assert not c.query(
+                name,
+                filter=f"pk in {json.dumps([key(0), key(1), key(2)])} and version == 1",
+                output_fields=["pk"],
+                consistency_level="Strong",
+                timeout=30,
+            )
+
+        schema = c.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field(
+            "pk",
+            getattr(DataType, pk_type),
+            is_primary=True,
+            **({"max_length": 64} if pk_type == "VARCHAR" else {}),
+        )
+        schema.add_field("version", DataType.INT64)
+        schema.add_field("note", DataType.VARCHAR, max_length=64, nullable=True)
+        schema.add_field("vec", DataType.FLOAT_VECTOR, dim=8)
+        indexes = c.prepare_index_params()
+        indexes.add_index(
+            "vec", index_name="vec_flat", index_type="FLAT", metric_type="L2"
+        )
+        indexes.add_index("pk", index_name="user_pk", index_type="INVERTED")
+        c.create_collection(
+            source,
+            schema=schema,
+            index_params=indexes,
+            num_shards=1,
+            properties={"collection.autocompaction.enabled": "false"},
+        )
+        try:
+            expected = {}
+            for start in (0, 1):
+                data = [row(i) for i in range(start, 4096, 2)]
+                assert c.insert(source, data)["insert_count"] == len(data)
+                c.flush(source)
+                expected.update((r["pk"], r) for r in data)
+            c.upsert(source, [row(0, 2)])
+            c.delete(source, ids=[key(1), key(2)])
+            c.flush(source)
+            c.insert(source, [row(2, 3)])
+            c.flush(source)
+            del expected[key(1)]
+            expected[key(0)] = row(0, 2)
+            expected[key(2)] = row(2, 3)
+            check(source, expected)
+
+            payload = {
+                "async": False,
+                "backup_name": backup,
+                "collection_names": [source],
+            }
+            self.client.create_backup(payload.copy())
+            saved = self.client.get_backup(backup)["data"]
+            assert saved["name"] == backup
+            assert source in [x["collection_name"] for x in saved["collection_backups"]]
+            c.delete(source, ids=[key(3)])
+            c.upsert(source, [row(0, 4)])
+            c.insert(source, [row(4096)])
+            c.flush(source)
+            latest = {**expected, key(0): row(0, 4), key(4096): row(4096)}
+            del latest[key(3)]
+            check(source, latest)
+
+            self.client.restore_backup(
+                dict(payload, collection_suffix=suffix, restoreIndex=True)
+            )
+            assert c.has_collection(target)
+            assert set(c.list_indexes(target)) == {"user_pk", "vec_flat"}
+            for index, field, kind in (
+                ("user_pk", "pk", "INVERTED"),
+                ("vec_flat", "vec", "FLAT"),
+            ):
+                definition = c.describe_index(target, index)
+                assert (definition["field_name"], definition["index_type"]) == (
+                    field,
+                    kind,
+                )
+            c.load_collection(target, timeout=240)
+            check(target, expected)
+            for start in (4097, 5121):
+                data = [row(i) for i in range(start, start + 1024)]
+                c.insert(target, data)
+                c.flush(target)
+                expected.update((r["pk"], r) for r in data)
+            c.delete(target, ids=[key(4)])
+            del expected[key(4)]
+            c.flush(target)
+            check(target, expected)
+            job = c.compact(target, timeout=30)
+            assert job > 0
+            deadline = time.monotonic() + 300
+            while c.get_compaction_state(job, timeout=15) != "Completed":
+                assert time.monotonic() < deadline, f"compaction {job} timed out"
+                time.sleep(2)
+            plans = c.get_compaction_plans(job, timeout=15).plans
+            assert plans and any(len(p.sources) > 1 for p in plans), plans
+            assert all(p.target > 0 and p.target not in p.sources for p in plans), plans
+            sources = {sid for plan in plans for sid in plan.sources}
+            outputs = {plan.target for plan in plans} - sources
+            assert outputs
+            deadline = time.monotonic() + 180
+            while True:
+                serving = {
+                    s.segmentID
+                    for s in utility.get_query_segment_info(target, timeout=15)
+                    if s.nodeIds
+                }
+                if outputs <= serving and serving.isdisjoint(sources):
+                    break
+                assert time.monotonic() < deadline, (plans, serving)
+                time.sleep(1)
+            check(target, expected)
+            c.release_collection(target)
+            c.load_collection(target, timeout=240)
+            check(target, expected)
+        finally:
+            for name in (target, source):
+                if c.has_collection(name):
+                    c.drop_collection(name)
+            self.client.delete_backup(backup)
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_milvus_restore_back_with_delete(self):
         self._connect()
         name_origin = cf.gen_unique_str(prefix)
