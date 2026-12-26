@@ -876,7 +876,7 @@ class TestRestoreBackup(TestcaseBase):
                 timeout=30,
             )
 
-        def check_indexes():
+        def check_indexes(live_rows):
             assert set(c.list_indexes(target)) == {"user_pk", "vec_flat"}
             for index, field, kind in (
                 ("user_pk", "pk", "INVERTED"),
@@ -896,7 +896,9 @@ class TestRestoreBackup(TestcaseBase):
                 # Check Milvus logical coverage, including segments below the
                 # build threshold. Small segments need no physical index file.
                 assert info["pending_index_rows"] == 0, info
-                assert info["indexed_rows"] == info["total_rows"] > 0, info
+                # Physical counts can include deleted versions, but cannot
+                # fall below the independently verified live row count.
+                assert info["indexed_rows"] == info["total_rows"] >= live_rows, info
 
         def serving_ids():
             return {
@@ -989,7 +991,7 @@ class TestRestoreBackup(TestcaseBase):
         status = success(self.client.get_restore(restored["id"]))
         assert status["state_code"] == 2, status
         assert c.has_collection(target)
-        check_indexes()
+        check_indexes(len(expected))
         c.load_collection(target, timeout=240)
         check(target, expected)
         restored_ids = serving_ids()
@@ -1003,7 +1005,7 @@ class TestRestoreBackup(TestcaseBase):
         del expected[key(4)]
         c.flush(target)
         check(target, expected)
-        check_indexes()
+        check_indexes(len(expected))
         deadline = time.monotonic() + 180
         while True:
             before = serving_ids()
@@ -1048,11 +1050,11 @@ class TestRestoreBackup(TestcaseBase):
                 break
             assert time.monotonic() < deadline, (plans, serving)
             time.sleep(1)
-        check_indexes()
+        check_indexes(len(expected))
         check(target, expected)
         c.release_collection(target)
         c.load_collection(target, timeout=240)
-        check_indexes()
+        check_indexes(len(expected))
         check(target, expected)
 
     @pytest.mark.tags(CaseLabel.L1)
