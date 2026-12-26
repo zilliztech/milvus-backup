@@ -799,7 +799,7 @@ class TestRestoreBackup(TestcaseBase):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("pk_type", ["INT64", "VARCHAR"])
-    def test_restore_manual_pk_at_backup_time(self, pk_type):
+    def test_restore_manual_pk_at_backup_time(self, pk_type, request):
         """Freeze the expected rows before the backup, then diverge the source."""
         from pymilvus import utility
 
@@ -820,15 +820,9 @@ class TestRestoreBackup(TestcaseBase):
                 vec=[float(x) for x in (i, version, i % 5, 1, 2, 3, 4, 5)],
             )
 
-        def check(name, expected):
-            rows = c.query(
-                name,
-                filter="",
-                limit=8192,
-                output_fields=["pk", "version", "note", "vec"],
-                consistency_level="Strong",
-                timeout=60,
-            )
+        fields = ["pk", "version", "note", "vec"]
+
+        def compare(rows, expected):
             assert len(rows) == len(expected)
             seen = set()
             for item in rows:
@@ -839,6 +833,41 @@ class TestRestoreBackup(TestcaseBase):
                 assert item["note"] == expected[k]["note"]
                 assert list(item["vec"]) == expected[k]["vec"]
             assert seen == expected.keys()
+
+        def check(name, expected):
+            compare(
+                c.query(
+                    name,
+                    filter="",
+                    limit=8192,
+                    output_fields=fields,
+                    consistency_level="Strong",
+                    timeout=60,
+                ),
+                expected,
+            )
+            # A scan can succeed even when PK lookups miss every row.
+            keys = list(expected)
+            for offset in range(0, len(keys), 512):
+                ids = keys[offset : offset + 512]
+                compare(
+                    c.get(
+                        name,
+                        ids=ids,
+                        output_fields=fields,
+                        consistency_level="Strong",
+                        timeout=30,
+                    ),
+                    {k: expected[k] for k in ids},
+                )
+            absent = [key(i) for i in (1, 3, 4, 4096) if key(i) not in expected]
+            assert not c.get(
+                name,
+                ids=absent,
+                output_fields=fields,
+                consistency_level="Strong",
+                timeout=30,
+            )
             assert not c.query(
                 name,
                 filter=f"pk in {json.dumps([key(0), key(1), key(2)])} and version == 1",
@@ -846,6 +875,50 @@ class TestRestoreBackup(TestcaseBase):
                 consistency_level="Strong",
                 timeout=30,
             )
+
+        def check_indexes():
+            assert set(c.list_indexes(target)) == {"user_pk", "vec_flat"}
+            for index, field, kind in (
+                ("user_pk", "pk", "INVERTED"),
+                ("vec_flat", "vec", "FLAT"),
+            ):
+                if not utility.wait_for_index_building_complete(
+                    target, index, timeout=180
+                ):
+                    # describe_index in the pinned SDK omits the failure reason.
+                    _, reason = c._get_connection().get_index_state(
+                        target, index, timeout=15
+                    )
+                    pytest.fail(f"{target} {index} build failed: {reason}")
+                info = c.describe_index(target, index, timeout=15)
+                assert (info["field_name"], info["index_type"]) == (field, kind), info
+                assert info["state"] == "Finished", info
+                # Check Milvus logical coverage, including segments below the
+                # build threshold. Small segments need no physical index file.
+                assert info["pending_index_rows"] == 0, info
+                assert info["indexed_rows"] == info["total_rows"] > 0, info
+
+        def serving_ids():
+            return {
+                s.segmentID
+                for s in utility.get_query_segment_info(target, timeout=15)
+                if s.nodeIds
+            }
+
+        def success(reply):
+            assert reply.get("code", 0) == 0 and reply.get("msg") == "success", reply
+            return reply.get("data")
+
+        def drop(name):
+            if c.has_collection(name, timeout=15):
+                c.drop_collection(name, timeout=60)
+
+        def remove_backup():
+            # List omits msg on success, including when no backup was created.
+            listing = self.client.list_backup()
+            assert listing.get("code", 0) == 0, listing
+            if any(item["name"] == backup for item in listing.get("data") or []):
+                success(self.client.delete_backup(backup))
 
         schema = c.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field(
@@ -862,6 +935,8 @@ class TestRestoreBackup(TestcaseBase):
             "vec", index_name="vec_flat", index_type="FLAT", metric_type="L2"
         )
         indexes.add_index("pk", index_name="user_pk", index_type="INVERTED")
+        # Independent pytest finalizers also run on partial setup failures.
+        request.addfinalizer(lambda: drop(source))
         c.create_collection(
             source,
             schema=schema,
@@ -869,97 +944,116 @@ class TestRestoreBackup(TestcaseBase):
             num_shards=1,
             properties={"collection.autocompaction.enabled": "false"},
         )
-        try:
-            expected = {}
-            for start in (0, 1):
-                data = [row(i) for i in range(start, 4096, 2)]
-                assert c.insert(source, data)["insert_count"] == len(data)
-                c.flush(source)
-                expected.update((r["pk"], r) for r in data)
-            c.upsert(source, [row(0, 2)])
-            c.delete(source, ids=[key(1), key(2)])
+        expected = {}
+        for start in (0, 1):
+            data = [row(i) for i in range(start, 4096, 2)]
+            assert c.insert(source, data)["insert_count"] == len(data)
             c.flush(source)
-            c.insert(source, [row(2, 3)])
-            c.flush(source)
-            del expected[key(1)]
-            expected[key(0)] = row(0, 2)
-            expected[key(2)] = row(2, 3)
-            check(source, expected)
+            expected.update((r["pk"], r) for r in data)
+        c.upsert(source, [row(0, 2)])
+        c.delete(source, ids=[key(1), key(2)])
+        c.flush(source)
+        c.insert(source, [row(2, 3)])
+        c.flush(source)
+        del expected[key(1)]
+        expected[key(0)] = row(0, 2)
+        expected[key(2)] = row(2, 3)
+        check(source, expected)
 
-            payload = {
-                "async": False,
-                "backup_name": backup,
-                "collection_names": [source],
-            }
-            self.client.create_backup(payload.copy())
-            saved = self.client.get_backup(backup)["data"]
-            assert saved["name"] == backup
-            assert source in [x["collection_name"] for x in saved["collection_backups"]]
-            c.delete(source, ids=[key(3)])
-            c.upsert(source, [row(0, 4)])
-            c.insert(source, [row(4096)])
-            c.flush(source)
-            latest = {**expected, key(0): row(0, 4), key(4096): row(4096)}
-            del latest[key(3)]
-            check(source, latest)
+        payload = {
+            "async": False,
+            "backup_name": backup,
+            "collection_names": [source],
+        }
+        request.addfinalizer(remove_backup)
+        success(self.client.create_backup(payload.copy()))
+        saved = success(self.client.get_backup(backup))
+        assert saved["state_code"] == 2, saved
+        assert saved["name"] == backup
+        assert source in [x["collection_name"] for x in saved["collection_backups"]]
+        c.delete(source, ids=[key(3)])
+        c.upsert(source, [row(0, 4)])
+        c.insert(source, [row(4096)])
+        c.flush(source)
+        latest = {**expected, key(0): row(0, 4), key(4096): row(4096)}
+        del latest[key(3)]
+        check(source, latest)
 
+        request.addfinalizer(lambda: drop(target))
+        restored = success(
             self.client.restore_backup(
                 dict(payload, collection_suffix=suffix, restoreIndex=True)
             )
-            assert c.has_collection(target)
-            assert set(c.list_indexes(target)) == {"user_pk", "vec_flat"}
-            for index, field, kind in (
-                ("user_pk", "pk", "INVERTED"),
-                ("vec_flat", "vec", "FLAT"),
-            ):
-                definition = c.describe_index(target, index)
-                assert (definition["field_name"], definition["index_type"]) == (
-                    field,
-                    kind,
-                )
-            c.load_collection(target, timeout=240)
-            check(target, expected)
-            for start in (4097, 5121):
-                data = [row(i) for i in range(start, start + 1024)]
-                c.insert(target, data)
-                c.flush(target)
-                expected.update((r["pk"], r) for r in data)
-            c.delete(target, ids=[key(4)])
-            del expected[key(4)]
+        )
+        assert restored["id"], restored
+        status = success(self.client.get_restore(restored["id"]))
+        assert status["state_code"] == 2, status
+        assert c.has_collection(target)
+        check_indexes()
+        c.load_collection(target, timeout=240)
+        check(target, expected)
+        restored_ids = serving_ids()
+        assert restored_ids
+        for start in (4097, 5121):
+            data = [row(i) for i in range(start, start + 1024)]
+            c.insert(target, data)
             c.flush(target)
-            check(target, expected)
-            job = c.compact(target, timeout=30)
-            assert job > 0
-            deadline = time.monotonic() + 300
-            while c.get_compaction_state(job, timeout=15) != "Completed":
-                assert time.monotonic() < deadline, f"compaction {job} timed out"
-                time.sleep(2)
-            plans = c.get_compaction_plans(job, timeout=15).plans
-            assert plans and any(len(p.sources) > 1 for p in plans), plans
-            assert all(p.target > 0 and p.target not in p.sources for p in plans), plans
-            sources = {sid for plan in plans for sid in plan.sources}
-            outputs = {plan.target for plan in plans} - sources
-            assert outputs
-            deadline = time.monotonic() + 180
-            while True:
-                serving = {
-                    s.segmentID
-                    for s in utility.get_query_segment_info(target, timeout=15)
-                    if s.nodeIds
-                }
-                if outputs <= serving and serving.isdisjoint(sources):
-                    break
-                assert time.monotonic() < deadline, (plans, serving)
-                time.sleep(1)
-            check(target, expected)
-            c.release_collection(target)
-            c.load_collection(target, timeout=240)
-            check(target, expected)
-        finally:
-            for name in (target, source):
-                if c.has_collection(name):
-                    c.drop_collection(name)
-            self.client.delete_backup(backup)
+            expected.update((r["pk"], r) for r in data)
+        c.delete(target, ids=[key(4)])
+        del expected[key(4)]
+        c.flush(target)
+        check(target, expected)
+        check_indexes()
+        deadline = time.monotonic() + 180
+        while True:
+            before = serving_ids()
+            added_ids = before - restored_ids
+            if restored_ids <= before and added_ids:
+                break
+            assert time.monotonic() < deadline, (restored_ids, before)
+            time.sleep(1)
+        job = c.compact(target, timeout=30)
+        assert job > 0
+        deadline = time.monotonic() + 300
+        while c.get_compaction_state(job, timeout=15) != "Completed":
+            assert time.monotonic() < deadline, f"compaction {job} timed out"
+            time.sleep(2)
+        plans = c.get_compaction_plans(job, timeout=15).plans
+        # Plans may be unordered and include intermediate outputs. Trace
+        # final segments back to the restored and newly flushed inputs.
+        parents = {p.target: set(p.sources) for p in plans}
+        assert plans and len(parents) == len(plans), plans
+        assert all(
+            sid > 0 and inputs and sid not in inputs for sid, inputs in parents.items()
+        ), plans
+        sources = set().union(*parents.values())
+        outputs = parents.keys() - sources
+
+        def lineage(sid, path):
+            assert sid not in path, plans
+            if sid not in parents:
+                return {sid}
+            return set().union(*(lineage(src, path | {sid}) for src in parents[sid]))
+
+        roots = [lineage(sid, set()) for sid in outputs]
+        assert any(ids & restored_ids and ids & added_ids for ids in roots), (
+            restored_ids,
+            added_ids,
+            plans,
+        )
+        deadline = time.monotonic() + 180
+        while True:
+            serving = serving_ids()
+            if outputs <= serving and serving.isdisjoint(sources):
+                break
+            assert time.monotonic() < deadline, (plans, serving)
+            time.sleep(1)
+        check_indexes()
+        check(target, expected)
+        c.release_collection(target)
+        c.load_collection(target, timeout=240)
+        check_indexes()
+        check(target, expected)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_milvus_restore_back_with_delete(self):
