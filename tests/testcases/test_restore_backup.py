@@ -878,6 +878,7 @@ class TestRestoreBackup(TestcaseBase):
 
         def check_indexes(live_rows):
             assert set(c.list_indexes(target)) == {"user_pk", "vec_flat"}
+            totals = {}
             for index, field, kind in (
                 ("user_pk", "pk", "INVERTED"),
                 ("vec_flat", "vec", "FLAT"),
@@ -899,6 +900,9 @@ class TestRestoreBackup(TestcaseBase):
                 # Physical counts can include deleted versions, but cannot
                 # fall below the independently verified live row count.
                 assert info["indexed_rows"] == info["total_rows"] >= live_rows, info
+                totals[index] = info["total_rows"]
+            assert totals["user_pk"] == totals["vec_flat"], totals
+            return totals["user_pk"]
 
         def serving_segments():
             return {
@@ -991,17 +995,17 @@ class TestRestoreBackup(TestcaseBase):
         status = success(self.client.get_restore(restored["id"]))
         assert status["state_code"] == 2, status
         assert c.has_collection(target)
-        check_indexes(len(expected))
+        restored_rows = check_indexes(len(expected))
         c.load_collection(target, timeout=240)
         check(target, expected)
-        # A strong read may succeed before all sealed segments are visible.
-        # Pin the restored set before either new batch can enter the view.
+        # Deleted versions can make a partial view cover the live row count.
+        # Wait for the target's physical total before classifying new segments.
         deadline = time.monotonic() + 180
         while True:
             restored_segments = serving_segments()
-            if sum(restored_segments.values()) >= len(expected):
+            if sum(restored_segments.values()) == restored_rows:
                 break
-            assert time.monotonic() < deadline, restored_segments
+            assert time.monotonic() < deadline, (restored_rows, restored_segments)
             time.sleep(1)
         restored_ids = set(restored_segments)
         added_rows = 0
