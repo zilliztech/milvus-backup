@@ -900,9 +900,9 @@ class TestRestoreBackup(TestcaseBase):
                 # fall below the independently verified live row count.
                 assert info["indexed_rows"] == info["total_rows"] >= live_rows, info
 
-        def serving_ids():
+        def serving_segments():
             return {
-                s.segmentID
+                s.segmentID: s.num_rows
                 for s in utility.get_query_segment_info(target, timeout=15)
                 if s.nodeIds
             }
@@ -994,12 +994,22 @@ class TestRestoreBackup(TestcaseBase):
         check_indexes(len(expected))
         c.load_collection(target, timeout=240)
         check(target, expected)
-        restored_ids = serving_ids()
-        assert restored_ids
+        # A strong read may succeed before all sealed segments are visible.
+        # Pin the restored set before either new batch can enter the view.
+        deadline = time.monotonic() + 180
+        while True:
+            restored_segments = serving_segments()
+            if sum(restored_segments.values()) >= len(expected):
+                break
+            assert time.monotonic() < deadline, restored_segments
+            time.sleep(1)
+        restored_ids = set(restored_segments)
+        added_rows = 0
         for start in (4097, 5121):
             data = [row(i) for i in range(start, start + 1024)]
-            c.insert(target, data)
+            assert c.insert(target, data)["insert_count"] == len(data)
             c.flush(target)
+            added_rows += len(data)
             expected.update((r["pk"], r) for r in data)
         c.delete(target, ids=[key(4)])
         del expected[key(4)]
@@ -1008,9 +1018,12 @@ class TestRestoreBackup(TestcaseBase):
         check_indexes(len(expected))
         deadline = time.monotonic() + 180
         while True:
-            before = serving_ids()
-            added_ids = before - restored_ids
-            if restored_ids <= before and added_ids:
+            before = serving_segments()
+            added_ids = before.keys() - restored_ids
+            if (
+                restored_ids <= before.keys()
+                and sum(before[s] for s in added_ids) == added_rows
+            ):
                 break
             assert time.monotonic() < deadline, (restored_ids, before)
             time.sleep(1)
@@ -1043,19 +1056,22 @@ class TestRestoreBackup(TestcaseBase):
             added_ids,
             plans,
         )
-        deadline = time.monotonic() + 180
-        while True:
-            serving = serving_ids()
-            if outputs <= serving and serving.isdisjoint(sources):
-                break
-            assert time.monotonic() < deadline, (plans, serving)
-            time.sleep(1)
-        check_indexes(len(expected))
-        check(target, expected)
+
+        def check_compacted():
+            deadline = time.monotonic() + 180
+            while True:
+                serving = set(serving_segments())
+                if outputs <= serving and serving.isdisjoint(sources):
+                    break
+                assert time.monotonic() < deadline, (plans, serving)
+                time.sleep(1)
+            check_indexes(len(expected))
+            check(target, expected)
+
+        check_compacted()
         c.release_collection(target)
         c.load_collection(target, timeout=240)
-        check_indexes(len(expected))
-        check(target, expected)
+        check_compacted()
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_milvus_restore_back_with_delete(self):
