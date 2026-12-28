@@ -226,6 +226,39 @@ func TestProjectFrameAndFormatting(t *testing.T) {
 		assert.True(t, frame.rows[""].showBar)
 		assert.Equal(t, "1 / 2 tasks", frame.rows[""].stats)
 	})
+
+	t.Run("SlowUnmeteredLeafShowsImmediatelyWithoutCollapsingIntoEmptyRootMeter", func(t *testing.T) {
+		emptyBytes := task.Meter{Unit: task.UnitBytes}
+		frame := projectFrame(task.NodeSnapshot{
+			Name:      "backup1",
+			State:     task.StateRunning,
+			Slow:      true,
+			StartTime: t0.Add(-3 * time.Second),
+			Meter:     &emptyBytes,
+			Children: []task.NodeSnapshot{
+				{
+					Name:      "flush-all",
+					Path:      "collections/data/flush-all",
+					State:     task.StateRunning,
+					Slow:      true,
+					StartTime: t0.Add(-100 * time.Millisecond), // below 200ms debounce
+				},
+				{
+					Name:  "coll-a-dml",
+					Path:  "collections/data/dmls/coll-a",
+					State: task.StatePending,
+					Slow:  true,
+					Meter: &emptyBytes,
+				},
+			},
+		}, t0, debounce)
+
+		assert.Equal(t, []string{"", "collections/data/flush-all"}, frame.order)
+		assert.Equal(t, "3s", frame.rows[""].stats)
+		assert.False(t, frame.rows[""].showBar)
+		assert.Equal(t, "100ms", frame.rows["collections/data/flush-all"].stats)
+		assert.False(t, frame.rows["collections/data/flush-all"].showBar)
+	})
 }
 
 func TestRenderTreeLifecycle(t *testing.T) {

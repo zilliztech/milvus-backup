@@ -37,6 +37,7 @@ type NodeSnapshot struct {
 	Kind      Kind
 	Role      Role
 	Desc      string
+	Slow      bool
 	State     State
 	Error     error
 	StartTime time.Time
@@ -75,6 +76,7 @@ func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
 		Path:   relPath,
 		Kind:   KindLeaf,
 		Desc:   n.desc,
+		Slow:   n.slow || n.metered != nil,
 		State:  StatePending,
 		Labels: maps.Clone(n.labels),
 	}
@@ -123,12 +125,12 @@ func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []No
 	children := make([]NodeSnapshot, len(rawChildren))
 
 	var (
-		active, nPending, nSucceeded     int
-		anyFailed, anyRunning, anyCancel bool
-		startTime, endTime               time.Time
-		failedErrs                       []error
-		canceledErr                      error
-		meters                           []*Meter
+		active, nPending, nSucceeded              int
+		anyFailed, anyRunning, anyCancel, anySlow bool
+		startTime, endTime                        time.Time
+		failedErrs                                []error
+		canceledErr                               error
+		meters                                    []*Meter
 	)
 
 	for i, child := range rawChildren {
@@ -171,6 +173,9 @@ func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []No
 		if csnap.Meter != nil {
 			meters = append(meters, csnap.Meter)
 		}
+		if csnap.Slow {
+			anySlow = true
+		}
 	}
 
 	if active == 0 {
@@ -204,6 +209,7 @@ func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []No
 		Path:      relPath,
 		Kind:      kind,
 		Desc:      meta.desc,
+		Slow:      anySlow,
 		State:     state,
 		StartTime: startTime,
 		Labels:    maps.Clone(meta.labels),

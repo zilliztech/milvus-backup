@@ -104,8 +104,10 @@ func projectFrame(root task.NodeSnapshot, now time.Time, debounce time.Duration)
 	// Child rows only earn their space when several leaves run side by side.
 	// With a root meter and at most one active leaf (a serial chain), the child
 	// row would repeat the root's progress, so render one root row carrying the
-	// active leaf's phase instead.
-	if root.Meter != nil && len(active) <= 1 {
+	// active leaf's phase instead — unless that active leaf is an unmetered slow
+	// stage (such as flush-all), whose elapsed time the root meter cannot convey.
+	unmeteredSlow := len(active) == 1 && active[0].Slow && active[0].Meter == nil
+	if root.Meter != nil && len(active) <= 1 && !unmeteredSlow {
 		r := leafRow(root.Name+"  ", root, now)
 		if len(active) == 1 && active[0].Meter != nil && active[0].Meter.Phase != "" {
 			r.phase = active[0].Meter.Phase + "  "
@@ -126,7 +128,7 @@ func projectFrame(root task.NodeSnapshot, now time.Time, debounce time.Duration)
 }
 
 func shouldShowLeaf(leaf task.NodeSnapshot, now time.Time, debounce time.Duration) bool {
-	if leaf.Meter != nil {
+	if leaf.Slow || leaf.Meter != nil {
 		return true
 	}
 	return !leaf.StartTime.IsZero() && now.Sub(leaf.StartTime) >= debounce
@@ -161,6 +163,8 @@ func aggregateRow(root task.NodeSnapshot, doneLeaves, totalLeaves, hidden int, n
 		r.showBar, r.current, r.total, s = meterBarFields(*root.Meter, root.StartTime, now)
 		if s != "" {
 			parts = append(parts, s)
+		} else if elapsed := elapsedString(root.StartTime, now); elapsed != "" {
+			parts = append(parts, elapsed)
 		}
 	} else {
 		r.showBar, r.current, r.total = true, int64(doneLeaves), int64(totalLeaves)

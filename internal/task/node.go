@@ -172,6 +172,7 @@ func (n *SerialNode) WithDesc(desc string) *SerialNode {
 type ParallelNode struct {
 	nodeMeta
 	children []Node
+	sem      *Sem
 }
 
 // Parallel constructs a ParallelNode with the given local segment name and children.
@@ -181,6 +182,13 @@ func Parallel(name string, children ...Node) *ParallelNode {
 		nodeMeta: nodeMeta{name: name},
 		children: slices.Clone(children),
 	}
+}
+
+// WithSem attaches a concurrency semaphore limiting how many children of n run
+// simultaneously and returns n for fluent chaining. Passing nil leaves n unbounded.
+func (n *ParallelNode) WithSem(sem *Sem) *ParallelNode {
+	n.sem = sem
+	return n
 }
 
 // WithLabels attaches domain labels to n before NewTree freezes the topology.
@@ -201,6 +209,8 @@ type LeafNode struct {
 	nodeMeta
 	exec    Executor
 	metered Metered
+	sem     *Sem
+	slow    bool
 	record  atomic.Pointer[leafRecord]
 }
 
@@ -225,6 +235,22 @@ func Leaf(name string, exec Executor) *LeafNode {
 // WithLabels attaches domain labels to n before NewTree freezes the topology.
 func (n *LeafNode) WithLabels(labels Labels) *LeafNode {
 	n.setLabels(labels)
+	return n
+}
+
+// WithSem attaches a concurrency semaphore that n acquires before transitioning
+// from Pending to Running and returns n for fluent chaining. Passing nil leaves
+// n unbounded.
+func (n *LeafNode) WithSem(sem *Sem) *LeafNode {
+	n.sem = sem
+	return n
+}
+
+// WithSlow marks n as a slow unmetered leaf (such as flush-all or flush-coll)
+// whose wall-clock time is spent waiting on remote state without a quantifiable
+// meter. Leaves implementing Metered are implicitly slow.
+func (n *LeafNode) WithSlow() *LeafNode {
+	n.slow = true
 	return n
 }
 

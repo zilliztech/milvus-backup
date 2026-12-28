@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func NewTree(root Node) (*Tree, error) {
 	}
 
 	visited := make(map[Node]string)
-	if err := validateNode(root, name, visited); err != nil {
+	if err := validateNode(root, name, visited, nil); err != nil {
 		return nil, err
 	}
 
@@ -59,7 +60,7 @@ func (t *Tree) Run(ctx context.Context) error {
 	}
 }
 
-func validateNode(node Node, path string, visited map[Node]string) error {
+func validateNode(node Node, path string, visited map[Node]string, ancestors []*Sem) error {
 	if prevPath, dup := visited[node]; dup {
 		return fmt.Errorf("task: node %q already attached at %q", path, prevPath)
 	}
@@ -67,12 +68,19 @@ func validateNode(node Node, path string, visited map[Node]string) error {
 
 	switch n := node.(type) {
 	case *SerialNode:
-		return validateSerial(path, n, visited)
+		return validateSerial(path, n, visited, ancestors)
 	case *ParallelNode:
-		return validateChildren(path, n.children, visited)
+		childAncestors, err := validateSem(n.sem, path, ancestors)
+		if err != nil {
+			return err
+		}
+		return validateChildren(path, n.children, visited, childAncestors)
 	case *LeafNode:
 		if isNilExecutor(n.exec) {
 			return fmt.Errorf("task: nil task at %q", path)
+		}
+		if _, err := validateSem(n.sem, path, ancestors); err != nil {
+			return err
 		}
 		if n.metered != nil {
 			if unit := n.metered.Meter().Unit; !unit.valid() {
@@ -83,37 +91,60 @@ func validateNode(node Node, path string, visited map[Node]string) error {
 	return nil
 }
 
-func validateSerial(parentPath string, n *SerialNode, visited map[Node]string) error {
+func validateSem(sem *Sem, path string, ancestors []*Sem) ([]*Sem, error) {
+	if sem == nil {
+		return ancestors, nil
+	}
+	if sem.name == "" {
+		return nil, fmt.Errorf("task: empty semaphore name at %q", path)
+	}
+	if sem.limit <= 0 || sem.w == nil {
+		return nil, fmt.Errorf("task: invalid semaphore %q limit %d at %q", sem.name, sem.limit, path)
+	}
+	if slices.Contains(ancestors, sem) {
+		return nil, fmt.Errorf("task: semaphore %q re-entered at %q", sem.name, path)
+	}
+	if len(ancestors) > 0 {
+		parent := ancestors[len(ancestors)-1]
+		if sem.rank <= parent.rank {
+			return nil, fmt.Errorf("task: semaphore %q (rank %d) at %q must outrank ancestor %q (rank %d)",
+				sem.name, sem.rank, path, parent.name, parent.rank)
+		}
+	}
+	return append(slices.Clip(ancestors), sem), nil
+}
+
+func validateSerial(parentPath string, n *SerialNode, visited map[Node]string, ancestors []*Sem) error {
 	seen := make(map[string]struct{}, len(n.setup)+len(n.children)+len(n.teardown))
 	for i, s := range n.setup {
-		if err := validateChild(parentPath, "setup leaf", i, s, seen, visited); err != nil {
+		if err := validateChild(parentPath, "setup leaf", i, s, seen, visited, ancestors); err != nil {
 			return err
 		}
 	}
 	for i, child := range n.children {
-		if err := validateChild(parentPath, "child", i, child, seen, visited); err != nil {
+		if err := validateChild(parentPath, "child", i, child, seen, visited, ancestors); err != nil {
 			return err
 		}
 	}
 	for i, td := range n.teardown {
-		if err := validateChild(parentPath, "teardown leaf", i, td, seen, visited); err != nil {
+		if err := validateChild(parentPath, "teardown leaf", i, td, seen, visited, ancestors); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateChildren(parentPath string, children []Node, visited map[Node]string) error {
+func validateChildren(parentPath string, children []Node, visited map[Node]string, ancestors []*Sem) error {
 	seen := make(map[string]struct{}, len(children))
 	for i, child := range children {
-		if err := validateChild(parentPath, "child", i, child, seen, visited); err != nil {
+		if err := validateChild(parentPath, "child", i, child, seen, visited, ancestors); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateChild(parentPath, kindLabel string, i int, child Node, seen map[string]struct{}, visited map[Node]string) error {
+func validateChild(parentPath, kindLabel string, i int, child Node, seen map[string]struct{}, visited map[Node]string, ancestors []*Sem) error {
 	if isNilNode(child) {
 		return fmt.Errorf("task: nil %s at index %d under %q", kindLabel, i, parentPath)
 	}
@@ -126,7 +157,7 @@ func validateChild(parentPath, kindLabel string, i int, child Node, seen map[str
 	}
 	seen[cname] = struct{}{}
 
-	return validateNode(child, parentPath+"/"+cname, visited)
+	return validateNode(child, parentPath+"/"+cname, visited, ancestors)
 }
 
 func validateName(name, parentPath string) error {
@@ -168,68 +199,111 @@ func runNode(ctx context.Context, node Node) bool {
 		return runSerial(ctx, n)
 
 	case *ParallelNode:
-		if len(n.children) == 0 {
-			return false
-		}
-		subCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		var failed atomic.Bool
-		var wg sync.WaitGroup
-		for _, child := range n.children {
-			wg.Go(func() {
-				if runNode(subCtx, child) {
-					failed.Store(true)
-					cancel()
-				}
-			})
-		}
-		wg.Wait()
-		return failed.Load()
+		return runParallel(ctx, n)
 
 	case *LeafNode:
+		return runLeaf(ctx, n)
+	}
+
+	return false
+}
+
+func runParallel(ctx context.Context, n *ParallelNode) bool {
+	if len(n.children) == 0 {
+		return false
+	}
+	if err := ctx.Err(); err != nil {
+		cancelSubtree(n, err)
+		return false
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for i, child := range n.children {
+		if n.sem != nil {
+			if err := n.sem.acquire(subCtx); err != nil {
+				for _, rest := range n.children[i:] {
+					cancelSubtree(rest, err)
+				}
+				break
+			}
+			if err := subCtx.Err(); err != nil {
+				n.sem.release()
+				for _, rest := range n.children[i:] {
+					cancelSubtree(rest, err)
+				}
+				break
+			}
+		}
+		wg.Go(func() {
+			if n.sem != nil {
+				defer n.sem.release()
+			}
+			if runNode(subCtx, child) {
+				failed.Store(true)
+				cancel()
+			}
+		})
+	}
+	wg.Wait()
+	return failed.Load()
+}
+
+func runLeaf(ctx context.Context, n *LeafNode) bool {
+	if err := ctx.Err(); err != nil {
+		cancelLeaf(n, err)
+		return false
+	}
+
+	if n.sem != nil {
+		if err := n.sem.acquire(ctx); err != nil {
+			cancelLeaf(n, err)
+			return false
+		}
+		defer n.sem.release()
 		if err := ctx.Err(); err != nil {
 			cancelLeaf(n, err)
 			return false
 		}
+	}
 
-		start := time.Now()
+	start := time.Now()
+	n.record.Store(&leafRecord{
+		state:     StateRunning,
+		startTime: start,
+	})
+
+	err := n.exec.Execute(ctx)
+	end := time.Now()
+	if err == nil {
 		n.record.Store(&leafRecord{
-			state:     StateRunning,
-			startTime: start,
-		})
-
-		err := n.exec.Execute(ctx)
-		end := time.Now()
-		if err == nil {
-			n.record.Store(&leafRecord{
-				state:     StateSucceeded,
-				startTime: start,
-				endTime:   end,
-			})
-			return false
-		}
-
-		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-			n.record.Store(&leafRecord{
-				state:     StateCanceled,
-				err:       ctxErr,
-				startTime: start,
-				endTime:   end,
-			})
-			return false
-		}
-
-		n.record.Store(&leafRecord{
-			state:     StateFailed,
-			err:       err,
+			state:     StateSucceeded,
 			startTime: start,
 			endTime:   end,
 		})
-		return true
+		return false
 	}
 
-	return false
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		n.record.Store(&leafRecord{
+			state:     StateCanceled,
+			err:       ctxErr,
+			startTime: start,
+			endTime:   end,
+		})
+		return false
+	}
+
+	n.record.Store(&leafRecord{
+		state:     StateFailed,
+		err:       err,
+		startTime: start,
+		endTime:   end,
+	})
+	return true
 }
 
 func runSerial(ctx context.Context, n *SerialNode) (failed bool) {
