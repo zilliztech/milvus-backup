@@ -70,6 +70,18 @@ const (
 	KindParallel             // parallel
 )
 
+// Role identifies whether a child node performs main work or manages transient
+// setup/teardown lifecycle for its enclosing SerialNode.
+//
+//go:generate stringer -type=Role -linecomment
+type Role uint8
+
+const (
+	RoleWork     Role = iota // work
+	RoleSetup                // setup
+	RoleTeardown             // teardown
+)
+
 // Node is the closed sum-type interface implemented by *SerialNode,
 // *ParallelNode, and *LeafNode.
 type Node interface {
@@ -94,11 +106,14 @@ func (m *nodeMeta) setLabels(labels Labels) {
 	maps.Copy(m.labels, labels)
 }
 
-// SerialNode executes its children strictly in order (0..N-1), expressing
-// sequential barriers through child ordering alone.
+// SerialNode executes its setup leaves, children, and teardown leaves in order,
+// expressing sequential barriers through child ordering and RAII resource
+// lifecycles through setup/teardown hooks.
 type SerialNode struct {
 	nodeMeta
+	setup    []*LeafNode
 	children []Node
+	teardown []*LeafNode
 }
 
 // Serial constructs a SerialNode with the given local segment name and children.
@@ -108,6 +123,36 @@ func Serial(name string, children ...Node) *SerialNode {
 		nodeMeta: nodeMeta{name: name},
 		children: slices.Clone(children),
 	}
+}
+
+// WithSetup appends transient setup leaves that run in declaration order before
+// children and returns n for fluent chaining.
+func (n *SerialNode) WithSetup(leaves ...*LeafNode) *SerialNode {
+	n.setup = append(n.setup, leaves...)
+	return n
+}
+
+// WithTeardown appends transient teardown leaves that always run in declaration
+// order under a non-canceled context once execution enters n (unless ctx was
+// already canceled before entry) and returns n for fluent chaining.
+func (n *SerialNode) WithTeardown(leaves ...*LeafNode) *SerialNode {
+	n.teardown = append(n.teardown, leaves...)
+	return n
+}
+
+func (n *SerialNode) allChildren() []Node {
+	if len(n.setup) == 0 && len(n.teardown) == 0 {
+		return n.children
+	}
+	all := make([]Node, 0, len(n.setup)+len(n.children)+len(n.teardown))
+	for _, s := range n.setup {
+		all = append(all, s)
+	}
+	all = append(all, n.children...)
+	for _, td := range n.teardown {
+		all = append(all, td)
+	}
+	return all
 }
 
 // WithLabels attaches domain labels to n before NewTree freezes the topology.

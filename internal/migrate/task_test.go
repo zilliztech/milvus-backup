@@ -154,8 +154,11 @@ func TestMigratePlanExecution(t *testing.T) {
 		pre := tree.Snapshot()
 		require.Len(t, pre.Children, 3)
 		assert.Equal(t, "apply-volume", pre.Children[0].Name)
+		assert.Equal(t, task.RoleSetup, pre.Children[0].Role)
 		assert.Equal(t, "upload", pre.Children[1].Name)
+		assert.Equal(t, task.RoleWork, pre.Children[1].Role)
 		assert.Equal(t, "start-migrate", pre.Children[2].Name)
+		assert.Equal(t, task.RoleWork, pre.Children[2].Role)
 		_, err = cloudJobID.Reader().Get()
 		require.ErrorIs(t, err, task.ErrSlotUnset)
 
@@ -317,8 +320,11 @@ func TestMigratePlanExecution(t *testing.T) {
 		assert.Equal(t, task.KindSerial, snap.Kind)
 		assert.Equal(t, "backup=backup1", snap.Desc)
 		require.Len(t, snap.Children, 3)
+		assert.Equal(t, task.RoleSetup, snap.Children[0].Role)
 		assert.Equal(t, "cluster=in01-abc", snap.Children[0].Desc)
+		assert.Equal(t, task.RoleWork, snap.Children[1].Role)
 		assert.Equal(t, "src=s3://my-bucket/root/backup1/, mode=streaming, concurrency=4", snap.Children[1].Desc)
+		assert.Equal(t, task.RoleWork, snap.Children[2].Role)
 		assert.Equal(t, "cluster=in01-abc", snap.Children[2].Desc)
 
 		defaultTree, err := task.NewTree(Plan(PlanArgs{

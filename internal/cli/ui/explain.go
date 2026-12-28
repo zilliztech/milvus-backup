@@ -70,6 +70,11 @@ var planAcronyms = map[string]string{
 }
 
 func writePlanLabel(b *strings.Builder, snap task.NodeSnapshot) {
+	if snap.Role == task.RoleSetup || snap.Role == task.RoleTeardown {
+		b.WriteByte('[')
+		b.WriteString(snap.Role.String())
+		b.WriteString("] ")
+	}
 	b.WriteString(formatPlanTitle(snap.Name))
 	if snap.Kind == task.KindSerial || snap.Kind == task.KindParallel {
 		b.WriteString(" [")

@@ -139,6 +139,14 @@ func TestNewTree(t *testing.T) {
 			{name: "NilLeafFunc", root: LeafFunc("root", nil), wantErr: `nil task at "root"`},
 			{name: "SharedNodeInSameTree", root: Parallel("root", Serial("b1", shared), Serial("b2", shared)), wantErr: `already attached at "root/b1/step"`},
 			{name: "InvalidZeroMeterUnit", root: Serial("root", Leaf("m", badUnitTask)), wantErr: `invalid meter unit 0 at "root/m"`},
+			{name: "NilSetupLeaf", root: Serial("root", noopLeaf("work")).WithSetup(nil), wantErr: `nil setup leaf at index 0 under "root"`},
+			{name: "NilTeardownLeaf", root: Serial("root", noopLeaf("work")).WithTeardown(nil), wantErr: `nil teardown leaf at index 0 under "root"`},
+			{name: "DuplicateSetupAndChildName", root: Serial("root", noopLeaf("a")).WithSetup(noopLeaf("a")), wantErr: `duplicate child name "a" under "root"`},
+			{name: "DuplicateChildAndTeardownName", root: Serial("root", noopLeaf("a")).WithTeardown(noopLeaf("a")), wantErr: `duplicate child name "a" under "root"`},
+			{name: "DuplicateSetupAndTeardownName", root: Serial("root").WithSetup(noopLeaf("a")).WithTeardown(noopLeaf("a")), wantErr: `duplicate child name "a" under "root"`},
+			{name: "SharedLeafInSetupAndTeardown", root: Serial("root").WithSetup(shared).WithTeardown(shared), wantErr: `duplicate child name "step" under "root"`},
+			{name: "NilSetupExecutor", root: Serial("root", noopLeaf("work")).WithSetup(Leaf("init", nil)), wantErr: `nil task at "root/init"`},
+			{name: "NilTeardownExecutor", root: Serial("root", noopLeaf("work")).WithTeardown(Leaf("close", nil)), wantErr: `nil task at "root/close"`},
 		}
 
 		for _, tc := range cases {
@@ -489,10 +497,271 @@ func TestSnapshotKindAndDescribe(t *testing.T) {
 		assert.Empty(t, stage.Children[1].Desc)
 	})
 
-	t.Run("KindStrings", func(t *testing.T) {
+	t.Run("KindAndRoleStrings", func(t *testing.T) {
 		assert.Equal(t, "leaf", KindLeaf.String())
 		assert.Equal(t, "serial", KindSerial.String())
 		assert.Equal(t, "parallel", KindParallel.String())
+		assert.Equal(t, "work", RoleWork.String())
+		assert.Equal(t, "setup", RoleSetup.String())
+		assert.Equal(t, "teardown", RoleTeardown.String())
+	})
+}
+
+func TestSerialSetupTeardown(t *testing.T) {
+	t.Run("RunsInOrderAndTagsRoles", func(t *testing.T) {
+		var order []string
+		rec := func(name string) *LeafNode {
+			return LeafFunc(name, func(context.Context) error {
+				order = append(order, name)
+				return nil
+			})
+		}
+
+		setups := []*LeafNode{rec("init-clients"), rec("pause-gc")}
+		teardowns := []*LeafNode{rec("resume-gc"), rec("close-clients")}
+		node := Serial("backup", rec("copy"), rec("write-meta")).
+			WithSetup(setups...).
+			WithTeardown(teardowns...)
+		// Caller slice mutation after WithSetup/WithTeardown must not affect the tree.
+		setups[0] = noopLeaf("tampered-setup")
+		teardowns[0] = noopLeaf("tampered-teardown")
+
+		tree, err := NewTree(node)
+		require.NoError(t, err)
+
+		require.NoError(t, tree.Run(context.Background()))
+		assert.Equal(t, []string{"init-clients", "pause-gc", "copy", "write-meta", "resume-gc", "close-clients"}, order)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateSucceeded, snap.State)
+		require.Len(t, snap.Children, 6)
+		assert.Equal(t, RoleSetup, snap.Children[0].Role)
+		assert.Equal(t, RoleSetup, snap.Children[1].Role)
+		assert.Equal(t, RoleWork, snap.Children[2].Role)
+		assert.Equal(t, RoleWork, snap.Children[3].Role)
+		assert.Equal(t, RoleTeardown, snap.Children[4].Role)
+		assert.Equal(t, RoleTeardown, snap.Children[5].Role)
+	})
+
+	t.Run("BodyFailureRunsAllTeardownsAndJoinsErrorsInDeclarationOrder", func(t *testing.T) {
+		bodyErr := errors.New("copy failed")
+		tdErr := errors.New("resume gc failed")
+		var order []string
+
+		tree, err := NewTree(Serial("backup",
+			LeafFunc("copy", func(context.Context) error {
+				order = append(order, "copy")
+				return bodyErr
+			}),
+			LeafFunc("write-meta", func(context.Context) error {
+				order = append(order, "write-meta")
+				return nil
+			}),
+		).WithSetup(
+			LeafFunc("init", func(context.Context) error {
+				order = append(order, "init")
+				return nil
+			}),
+		).WithTeardown(
+			LeafFunc("resume-gc", func(context.Context) error {
+				order = append(order, "resume-gc")
+				return tdErr
+			}),
+			LeafFunc("close-clients", func(context.Context) error {
+				order = append(order, "close-clients")
+				return nil
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, bodyErr)
+		require.ErrorIs(t, err, tdErr)
+		assert.Equal(t, "copy failed\nresume gc failed", err.Error())
+		assert.Equal(t, []string{"init", "copy", "resume-gc", "close-clients"}, order)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateFailed, snap.State)
+		require.Len(t, snap.Children, 5)
+		assert.Equal(t, StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, StateFailed, snap.Children[1].State)
+		assert.Equal(t, StatePending, snap.Children[2].State)
+		assert.Equal(t, StateFailed, snap.Children[3].State)
+		assert.Equal(t, StateSucceeded, snap.Children[4].State)
+	})
+
+	t.Run("SetupFailureSkipsChildrenAndStillRunsTeardown", func(t *testing.T) {
+		setupErr := errors.New("pause gc failed")
+		var order []string
+
+		tree, err := NewTree(Serial("backup",
+			LeafFunc("work", func(context.Context) error {
+				order = append(order, "work")
+				return nil
+			}),
+		).WithSetup(
+			LeafFunc("init", func(context.Context) error {
+				order = append(order, "init")
+				return nil
+			}),
+			LeafFunc("pause-gc", func(context.Context) error {
+				order = append(order, "pause-gc")
+				return setupErr
+			}),
+		).WithTeardown(
+			LeafFunc("close", func(context.Context) error {
+				order = append(order, "close")
+				return nil
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, setupErr)
+		assert.Equal(t, []string{"init", "pause-gc", "close"}, order)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateFailed, snap.State)
+		require.Len(t, snap.Children, 4)
+		assert.Equal(t, StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, StateFailed, snap.Children[1].State)
+		assert.Equal(t, StatePending, snap.Children[2].State)
+		assert.Equal(t, StateSucceeded, snap.Children[3].State)
+	})
+
+	t.Run("TeardownFailureFailsSerialAndCancelsParallelSibling", func(t *testing.T) {
+		tdErr := errors.New("teardown boom")
+		siblingEntered := make(chan struct{})
+
+		tree, err := NewTree(Parallel("root",
+			Serial("guarded",
+				LeafFunc("work", func(context.Context) error {
+					<-siblingEntered
+					return nil
+				}),
+			).WithTeardown(
+				LeafFunc("cleanup", func(context.Context) error { return tdErr }),
+			),
+			LeafFunc("sibling", func(ctx context.Context) error {
+				close(siblingEntered)
+				<-ctx.Done()
+				return ctx.Err()
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, tdErr)
+		assert.NotErrorIs(t, err, context.Canceled)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateFailed, snap.State)
+		assert.Equal(t, StateFailed, snap.Children[0].State)
+		assert.Equal(t, StateCanceled, snap.Children[1].State)
+	})
+
+	t.Run("TeardownRunsWithNonCanceledContextOnMidRunCancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var teardownCtxErr error
+		var teardownRan atomic.Bool
+
+		tree, err := NewTree(Serial("job",
+			LeafFunc("work-1", func(context.Context) error {
+				cancel()
+				return ctx.Err()
+			}),
+			noopLeaf("work-2"),
+		).WithSetup(
+			noopLeaf("init"),
+		).WithTeardown(
+			LeafFunc("cleanup", func(cleanupCtx context.Context) error {
+				teardownRan.Store(true)
+				teardownCtxErr = cleanupCtx.Err()
+				return nil
+			}),
+		))
+		require.NoError(t, err)
+
+		err = tree.Run(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, teardownRan.Load())
+		assert.NoError(t, teardownCtxErr)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateCanceled, snap.State)
+		require.Len(t, snap.Children, 4)
+		assert.Equal(t, StateSucceeded, snap.Children[0].State)
+		assert.Equal(t, StateCanceled, snap.Children[1].State)
+		assert.Equal(t, StateCanceled, snap.Children[2].State)
+		assert.Equal(t, StateSucceeded, snap.Children[3].State)
+	})
+
+	t.Run("PreCanceledContextSkipsSetupAndTeardown", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var called atomic.Bool
+		tree, err := NewTree(Serial("job",
+			LeafFunc("work", func(context.Context) error {
+				called.Store(true)
+				return nil
+			}),
+		).WithSetup(
+			LeafFunc("init", func(context.Context) error {
+				called.Store(true)
+				return nil
+			}),
+		).WithTeardown(
+			LeafFunc("cleanup", func(context.Context) error {
+				called.Store(true)
+				return nil
+			}),
+		))
+		require.NoError(t, err)
+
+		assert.ErrorIs(t, tree.Run(ctx), context.Canceled)
+		assert.False(t, called.Load())
+
+		snap := tree.Snapshot()
+		assert.Equal(t, StateCanceled, snap.State)
+		for _, child := range snap.Children {
+			assert.Equal(t, StateCanceled, child.State)
+		}
+	})
+
+	t.Run("RunningTeardownTakesPrecedenceOverFailedBodyInSnapshot", func(t *testing.T) {
+		bodyErr := errors.New("body boom")
+		teardownEntered := make(chan struct{})
+		teardownGate := make(chan struct{})
+
+		tree, err := NewTree(Serial("job",
+			LeafFunc("work", func(context.Context) error { return bodyErr }),
+		).WithTeardown(
+			LeafFunc("cleanup", func(context.Context) error {
+				close(teardownEntered)
+				<-teardownGate
+				return nil
+			}),
+		))
+		require.NoError(t, err)
+
+		done := make(chan error, 1)
+		go func() { done <- tree.Run(context.Background()) }()
+
+		<-teardownEntered
+		mid := tree.Snapshot()
+		assert.Equal(t, StateRunning, mid.State)
+		assert.True(t, mid.EndTime.IsZero())
+		assert.Equal(t, StateFailed, mid.Children[0].State)
+		assert.Equal(t, StateRunning, mid.Children[1].State)
+
+		close(teardownGate)
+		require.ErrorIs(t, <-done, bodyErr)
+
+		after := tree.Snapshot()
+		assert.Equal(t, StateFailed, after.State)
+		assert.False(t, after.EndTime.IsZero())
+		assert.ErrorIs(t, after.Error, bodyErr)
 	})
 }
 

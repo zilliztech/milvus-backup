@@ -143,8 +143,11 @@ func TestPlanMigrate(t *testing.T) {
 		assert.Equal(t, "backup=backup1", snap.Desc)
 		assert.Equal(t, task.StatePending, snap.State)
 		require.Len(t, snap.Children, 3)
+		assert.Equal(t, task.RoleSetup, snap.Children[0].Role)
 		assert.Equal(t, "cluster=in01-abc", snap.Children[0].Desc)
+		assert.Equal(t, task.RoleWork, snap.Children[1].Role)
 		assert.Equal(t, "src=s3://backup-bucket/root/backup1/, mode=streaming, concurrency=4", snap.Children[1].Desc)
+		assert.Equal(t, task.RoleWork, snap.Children[2].Role)
 		assert.Equal(t, "cluster=in01-abc", snap.Children[2].Desc)
 	})
 
