@@ -8,59 +8,72 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
+	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
+	"github.com/zilliztech/milvus-backup/internal/meta"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-func TestTask_backupRPCChannelPOS(t *testing.T) {
+func TestPlan_RPCChannelPOS(t *testing.T) {
+	runPlan := func(t *testing.T, hasReplicate bool, cli *milvus.MockGrpc) *backuppb.BackupInfo {
+		t.Helper()
+		backupCli := newLocalTestClient(t)
+		backupDir := t.TempDir() + "/"
+		params := cfg.New()
+		params.Milvus.Replicate.RPCChannelName.Val = "by-dev-replicate-msg"
+
+		root, err := Plan(PlanArgs{
+			TaskID: "task1",
+			Option: Option{BackupName: "backup1"},
+			Discovery: Discovery{
+				Format:              meta.FormatBinlog,
+				Strategy:            StrategyMetaOnly,
+				HasReplicateMessage: hasReplicate,
+			},
+			BackupStorage: backupCli,
+			BackupDir:     backupDir,
+			Params:        params,
+			newClients: func(context.Context) (*runtimeClients, error) {
+				return &runtimeClients{grpc: cli, gcCtrl: &emptyGCCtrl{}}, nil
+			},
+		})
+		require.NoError(t, err)
+		tree, err := task.NewTree(root)
+		require.NoError(t, err)
+		require.NoError(t, tree.Run(context.Background()))
+
+		info, err := meta.Read(context.Background(), backupCli, backupDir)
+		require.NoError(t, err)
+		return info
+	}
+
 	t.Run("SkipWhenFeatureNotSupported", func(t *testing.T) {
-		// no ReplicateMessage expectation, the mock fails the test if it is called
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasFeature(milvus.ReplicateMessage).Return(false)
+		cli.EXPECT().Close().Return(nil).Once()
 
-		task := &Task{
-			logger: zap.NewNop(),
-			grpc:   cli,
-		}
-		task.backupRPCChannelPOS(context.Background())
+		info := runPlan(t, false, cli)
+		assert.Nil(t, info.GetRpcChannelInfo())
 	})
 
-	t.Run("ExecuteWhenFeatureSupported", func(t *testing.T) {
+	t.Run("RecordsPositionWhenSupported", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasFeature(milvus.ReplicateMessage).Return(true)
-		cli.EXPECT().ReplicateMessage(mock.Anything, "by-dev-replicate-msg").Return("pos123", nil)
+		cli.EXPECT().ReplicateMessage(mock.Anything, "by-dev-replicate-msg").Return("pos123", nil).Once()
+		cli.EXPECT().Close().Return(nil).Once()
 
-		task := &Task{
-			taskID:         "task1",
-			rpcChannelName: "by-dev-replicate-msg",
-			logger:         zap.NewNop(),
-			grpc:           cli,
-			metaBuilder:    newMetaBuilder("task1", "backup1"),
-		}
-		task.backupRPCChannelPOS(context.Background())
-
-		rpcInfo := task.metaBuilder.data.RpcChannelInfo
-		require.NotNil(t, rpcInfo)
-		assert.Equal(t, "by-dev-replicate-msg", rpcInfo.Name)
-		assert.Equal(t, "pos123", rpcInfo.Position)
+		info := runPlan(t, true, cli)
+		require.NotNil(t, info.GetRpcChannelInfo())
+		assert.Equal(t, "by-dev-replicate-msg", info.GetRpcChannelInfo().GetName())
+		assert.Equal(t, "pos123", info.GetRpcChannelInfo().GetPosition())
 	})
 
-	t.Run("WarnOnError", func(t *testing.T) {
+	t.Run("SoftFailsWithWarningOnError", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasFeature(milvus.ReplicateMessage).Return(true)
-		cli.EXPECT().ReplicateMessage(mock.Anything, "by-dev-replicate-msg").Return("", errors.New("connection refused"))
+		cli.EXPECT().ReplicateMessage(mock.Anything, "by-dev-replicate-msg").Return("", errors.New("connection refused")).Once()
+		cli.EXPECT().Close().Return(nil).Once()
 
-		task := &Task{
-			taskID:         "task1",
-			rpcChannelName: "by-dev-replicate-msg",
-			logger:         zap.NewNop(),
-			grpc:           cli,
-			metaBuilder:    newMetaBuilder("task1", "backup1"),
-		}
-		task.backupRPCChannelPOS(context.Background())
-
-		// Should not set rpc channel info on error
-		assert.Nil(t, task.metaBuilder.data.RpcChannelInfo)
+		info := runPlan(t, true, cli)
+		assert.Nil(t, info.GetRpcChannelInfo())
 	})
 }

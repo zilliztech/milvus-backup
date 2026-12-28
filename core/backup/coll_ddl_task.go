@@ -13,20 +13,21 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/pbconv"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
+
+var _ task.Executor = (*collDDLTask)(nil)
 
 type collDDLTask struct {
 	taskID string
 
 	collRef collref.Name
 
-	grpc milvus.Grpc
-
-	tracker     *jobstate.BackupCollDDLTracker
+	clients     task.SlotReader[*runtimeClients]
+	grpc        milvus.Grpc
 	metaBuilder *metaBuilder
 
 	logger *zap.Logger
@@ -36,8 +37,7 @@ func newCollDDLTask(collRef collref.Name, args collTaskArgs) *collDDLTask {
 	return &collDDLTask{
 		taskID:      args.TaskID,
 		collRef:     collRef,
-		grpc:        args.Grpc,
-		tracker:     args.tracker.NewCollDDLTracker(collRef),
+		clients:     args.Clients,
 		metaBuilder: args.MetaBuilder,
 		logger:      log.L().With(zap.String("task_id", args.TaskID), zap.String("coll", collRef.String())),
 	}
@@ -264,16 +264,16 @@ func (ddlt *collDDLTask) backupPartitionDDL(ctx context.Context, collID int64, c
 // Execute collects the collection DDL info, including schema, index and partition info.
 // The segment info is not collected here, will be collect later in DML task.
 func (ddlt *collDDLTask) Execute(ctx context.Context) error {
-	ddlt.logger.Info("start to backup ddl of collection")
-	ddlt.tracker.SetExecuting()
+	c, err := ddlt.clients.Get()
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	ddlt.grpc = c.grpc
 
+	ddlt.logger.Info("start to backup ddl of collection")
 	if err := ddlt.execute(ctx); err != nil {
-		ddlt.tracker.SetFail(err)
 		return err
 	}
-
-	ddlt.tracker.SetSuccess()
-
 	ddlt.logger.Info("backup ddl of collection done")
 
 	return nil

@@ -21,10 +21,10 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 type fakeCopier struct {
@@ -420,23 +420,17 @@ func TestSplitByPrefix(t *testing.T) {
 func TestCollDMLTask_Execute(t *testing.T) {
 	collRef := collref.New("db1", "coll1")
 
-	newArgs := func(t *testing.T, cli milvus.Grpc, backupStorage storage.Client) (collTaskArgs, *jobstate.BackupTracker) {
-		mgr := jobstate.NewStore()
-		tracker, err := mgr.AddBackupTask("task-1", "mybackup")
-		require.NoError(t, err)
-
+	newArgs := func(cli milvus.Grpc, backupStorage storage.Client) collTaskArgs {
 		return collTaskArgs{
 			TaskID:        "task-1",
-			tracker:       tracker,
+			Clients:       testClientsSlot(&runtimeClients{grpc: cli, gcCtrl: &emptyGCCtrl{}}),
 			MetaBuilder:   newMetaBuilder("task-1", "mybackup"),
-			Grpc:          cli,
 			BackupStorage: backupStorage,
 			BackupDir:     "bak",
-			gcCtrl:        &emptyGCCtrl{},
-		}, tracker
+		}
 	}
 
-	t.Run("SettlesSuccess", func(t *testing.T) {
+	t.Run("EmptyCollectionCompletesWithZeroBytes", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
 			Return(&milvuspb.DescribeCollectionResponse{CollectionID: 1}, nil)
@@ -444,28 +438,22 @@ func TestCollDMLTask_Execute(t *testing.T) {
 
 		// No segments means nothing to copy, and the verify step short-circuits
 		// on an empty expectation set without listing.
-		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
-		require.NoError(t, newCollDMLTask(collRef, args).Execute(context.Background()))
+		dmlt := newCollDMLTask(collRef, newArgs(cli, storagetest.NewMockClient(t)))
+		require.NoError(t, dmlt.Execute(context.Background()))
 
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, dml.State)
-		assert.Zero(t, dml.TotalSize)
-		assert.False(t, dml.EndTime.IsZero())
+		m := dmlt.Meter()
+		assert.Equal(t, task.UnitBytes, m.Unit)
+		assert.True(t, m.TotalExact)
+		assert.Zero(t, m.Total)
+		assert.Zero(t, m.Done)
 	})
 
-	t.Run("SettlesFail", func(t *testing.T) {
+	t.Run("PropagatesDescribeFailure", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").Return(nil, errors.New("boom"))
 
-		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
-		err := newCollDMLTask(collRef, args).Execute(context.Background())
+		err := newCollDMLTask(collRef, newArgs(cli, storagetest.NewMockClient(t))).Execute(context.Background())
 		assert.ErrorContains(t, err, "boom")
-
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
-		assert.Contains(t, dml.ErrorMessage, "boom")
 	})
 
 	t.Run("CopiesSegmentsViaCopierAndTracksBytes", func(t *testing.T) {
@@ -558,13 +546,14 @@ func TestCollDMLTask_Execute(t *testing.T) {
 			},
 		}
 
-		args, tracker := newArgs(t, cli, backupSt)
+		args := newArgs(cli, backupSt)
 		args.MilvusStorage = milvusSt
 		args.MilvusRootPath = milvusRoot
 		args.Copier = cp
 		args.Throttling.SegSem = semaphore.NewWeighted(2)
 
-		require.NoError(t, newCollDMLTask(collRef, args).Execute(context.Background()))
+		dmlt := newCollDMLTask(collRef, args)
+		require.NoError(t, dmlt.Execute(context.Background()))
 
 		assert.ElementsMatch(t, []storage.CopyAttr{
 			{Src: seg1Insert1, DestKey: destInsert1},
@@ -573,14 +562,14 @@ func TestCollDMLTask_Execute(t *testing.T) {
 			{Src: seg2Delta, DestKey: destDelta2},
 		}, gotAttrs)
 
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, dml.State)
-		assert.Equal(t, int64(50), dml.TotalSize)
-		assert.Equal(t, int64(50), dml.CopiedSize)
+		m := dmlt.Meter()
+		assert.Equal(t, task.UnitBytes, m.Unit)
+		assert.True(t, m.TotalExact)
+		assert.Equal(t, int64(50), m.Total)
+		assert.Equal(t, int64(50), m.Done)
 	})
 
-	t.Run("CopyFailureSkipsVerifyAndSettlesFail", func(t *testing.T) {
+	t.Run("CopyFailureSkipsVerify", func(t *testing.T) {
 		const (
 			milvusRoot = "milvus"
 			collID     = int64(1)
@@ -607,7 +596,7 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		milvusSt.EXPECT().NewObjectIter(mock.Anything, deltaDir, true).
 			Return(storagetest.NewMockObjectIterator(nil)).Once()
 
-		args, tracker := newArgs(t, cli, storagetest.NewMockClient(t))
+		args := newArgs(cli, storagetest.NewMockClient(t))
 		args.MilvusStorage = milvusSt
 		args.MilvusRootPath = milvusRoot
 		args.Throttling.SegSem = semaphore.NewWeighted(1)
@@ -619,10 +608,5 @@ func TestCollDMLTask_Execute(t *testing.T) {
 
 		err := newCollDMLTask(collRef, args).Execute(context.Background())
 		assert.ErrorContains(t, err, "copy boom")
-
-		dml := tracker.Snapshot().Colls[collRef].DML
-		require.NotNil(t, dml)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
-		assert.Contains(t, dml.ErrorMessage, "copy boom")
 	})
 }

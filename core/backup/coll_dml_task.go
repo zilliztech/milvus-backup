@@ -17,11 +17,37 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
+
+var (
+	_ task.Executor = (*collDMLTask)(nil)
+	_ task.Metered  = (*collDMLTask)(nil)
+)
+
+type dmlStage uint32
+
+const (
+	dmlStageListing dmlStage = iota
+	dmlStageCopying
+	dmlStageVerifying
+)
+
+func (s dmlStage) phase() string {
+	switch s {
+	case dmlStageListing:
+		return "listing segments"
+	case dmlStageCopying:
+		return "copying"
+	case dmlStageVerifying:
+		return "verifying"
+	default:
+		return ""
+	}
+}
 
 const _allPartitionID = -1
 
@@ -48,17 +74,17 @@ type collDMLTask struct {
 	backupStorage storage.Client
 	backupDir     string
 
-	copier storage.Copier
-	copied atomic.Int64
+	copier     storage.Copier
+	copied     atomic.Int64
+	totalBytes atomic.Int64
+	stage      atomic.Uint32
 
 	throttling concurrencyThrottling
 
-	grpc    milvus.Grpc
-	restful milvus.Restful
-
-	gcCtrl gcCtrl
-
-	tracker     *jobstate.BackupCollDMLTracker
+	clients     task.SlotReader[*runtimeClients]
+	grpc        milvus.Grpc
+	restful     milvus.Restful
+	gcCtrl      gcCtrl
 	metaBuilder *metaBuilder
 
 	logger *zap.Logger
@@ -81,15 +107,21 @@ func newCollDMLTask(collRef collref.Name, args collTaskArgs) *collDMLTask {
 
 		throttling: args.Throttling,
 
-		grpc:    args.Grpc,
-		restful: args.Restful,
-
-		tracker:     args.tracker.NewCollDMLTracker(collRef),
+		clients:     args.Clients,
 		metaBuilder: args.MetaBuilder,
 
-		gcCtrl: args.gcCtrl,
-
 		logger: logger,
+	}
+}
+
+func (dmlt *collDMLTask) Meter() task.Meter {
+	stage := dmlStage(dmlt.stage.Load())
+	return task.Meter{
+		Unit:       task.UnitBytes,
+		Done:       dmlt.copied.Load(),
+		Total:      dmlt.totalBytes.Load(),
+		TotalExact: stage >= dmlStageCopying,
+		Phase:      stage.phase(),
 	}
 }
 
@@ -358,18 +390,24 @@ func (dmlt *collDMLTask) getSegmentInfoByAPI(ctx context.Context, seg *milvuspb.
 }
 
 // Execute backs up the collection's data: segment listing into the meta, then
-// the binlog copy and its verification. The state half settles here — the
-// task that did the work records its own outcome.
+// the binlog copy and its verification.
 func (dmlt *collDMLTask) Execute(ctx context.Context) error {
-	dmlt.logger.Info("start to backup dml of collection")
-	dmlt.tracker.SetPrepare()
+	dmlt.copied.Store(0)
+	dmlt.totalBytes.Store(0)
+	dmlt.stage.Store(uint32(dmlStageListing))
 
+	c, err := dmlt.clients.Get()
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	dmlt.grpc = c.grpc
+	dmlt.restful = c.restful
+	dmlt.gcCtrl = c.gcCtrl
+
+	dmlt.logger.Info("start to backup dml of collection")
 	if err := dmlt.execute(ctx); err != nil {
-		dmlt.tracker.SetFail(err)
 		return err
 	}
-
-	dmlt.tracker.SetSuccess()
 	dmlt.logger.Info("backup dml of collection done")
 
 	return nil
@@ -381,7 +419,7 @@ func (dmlt *collDMLTask) execute(ctx context.Context) error {
 		return fmt.Errorf("backup: describe collection %w", err)
 	}
 	dmlt.gcCtrl.PauseCollectionGC(ctx, describe.CollectionID)
-	defer dmlt.gcCtrl.ResumeCollectionGC(ctx, describe.CollectionID)
+	defer dmlt.gcCtrl.ResumeCollectionGC(context.WithoutCancel(ctx), describe.CollectionID)
 
 	segments, err := dmlt.getSegments(ctx)
 	if err != nil {
@@ -391,12 +429,14 @@ func (dmlt *collDMLTask) execute(ctx context.Context) error {
 	dmlt.metaBuilder.addSegments(segments)
 
 	size := lo.SumBy(segments, func(seg *backuppb.SegmentBackupInfo) int64 { return seg.GetSize() })
-	dmlt.tracker.SetExecuting(size)
+	dmlt.totalBytes.Store(size)
+	dmlt.stage.Store(uint32(dmlStageCopying))
 
 	if err := dmlt.backupSegmentsData(ctx, segments); err != nil {
 		return fmt.Errorf("backup: backup segments %w", err)
 	}
 
+	dmlt.stage.Store(uint32(dmlStageVerifying))
 	if err := dmlt.verifySegmentsData(ctx, describe.CollectionID, segments); err != nil {
 		return fmt.Errorf("backup: verify segments %w", err)
 	}
@@ -528,10 +568,6 @@ func splitByPrefix(dir string, expected map[string]int64) map[string]map[string]
 func (dmlt *collDMLTask) backupSegmentsData(ctx context.Context, segments []*backuppb.SegmentBackupInfo) error {
 	dmlt.logger.Info("start to backup segments", zap.Int("segment_num", len(segments)))
 
-	dmlt.copied.Store(0)
-	if dmlt.tracker != nil {
-		dmlt.tracker.SetCopiedSource(dmlt.copied.Load)
-	}
 	if len(segments) == 0 {
 		dmlt.logger.Info("backup segments done")
 		return nil
