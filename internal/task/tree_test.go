@@ -813,3 +813,293 @@ func TestSnapshotPathAndPhaseInvariants(t *testing.T) {
 	post := tree.Snapshot()
 	assert.Equal(t, "", post.Children[0].Children[0].Meter.Phase)
 }
+
+type concurrencyTracker struct {
+	active  atomic.Int64
+	peak    atomic.Int64
+	started atomic.Int64
+}
+
+func (c *concurrencyTracker) enter() func() {
+	c.started.Add(1)
+	cur := c.active.Add(1)
+	for {
+		prev := c.peak.Load()
+		if cur <= prev || c.peak.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return func() { c.active.Add(-1) }
+}
+
+func assertRunningAndPending(t *testing.T, children []NodeSnapshot, wantRunning, wantPending int) {
+	t.Helper()
+	var running, pending int
+	for _, child := range children {
+		switch child.State {
+		case StateRunning:
+			running++
+		case StatePending:
+			pending++
+			assert.True(t, child.StartTime.IsZero())
+		}
+	}
+	assert.Equal(t, wantRunning, running)
+	assert.Equal(t, wantPending, pending)
+}
+
+func TestSemaphoreValidation(t *testing.T) {
+	t.Run("AllowsValidHierarchyAndSiblingReuse", func(t *testing.T) {
+		ddlSem := NewSem("ddl", 4, 1)
+		dmlSem := NewSem("dml", 4, 1)
+		importSem := NewSem("import", 8, 2)
+
+		tree, err := NewTree(Parallel("root",
+			Parallel("ddls", noopLeaf("a"), noopLeaf("b")).WithSem(ddlSem),
+			Parallel("dmls",
+				Serial("coll-1",
+					noopLeaf("batch-1").WithSem(importSem),
+					noopLeaf("batch-2").WithSem(importSem),
+				),
+				Serial("coll-2",
+					noopLeaf("batch-1").WithSem(importSem),
+				),
+			).WithSem(dmlSem),
+			Parallel("unbounded", noopLeaf("x")).WithSem(nil),
+			noopLeaf("unbounded-leaf").WithSem(nil),
+		))
+		require.NoError(t, err)
+		require.NoError(t, tree.Run(context.Background()))
+	})
+
+	t.Run("RejectsInvalidAndDeadlockProneTopologies", func(t *testing.T) {
+		semRank1A := NewSem("rank1-a", 2, 1)
+		semRank1B := NewSem("rank1-b", 2, 1)
+		semRank2 := NewSem("rank2", 2, 2)
+		zeroSem := &Sem{name: "raw", limit: 2, rank: 1}
+
+		cases := []struct {
+			name    string
+			root    Node
+			wantErr string
+		}{
+			{
+				name:    "EmptyName",
+				root:    Parallel("root", noopLeaf("a")).WithSem(NewSem("", 2, 1)),
+				wantErr: `empty semaphore name at "root"`,
+			},
+			{
+				name:    "NonPositiveLimit",
+				root:    noopLeaf("a").WithSem(NewSem("dml", 0, 1)),
+				wantErr: `invalid semaphore "dml" limit 0 at "a"`,
+			},
+			{
+				name:    "UninitializedStruct",
+				root:    Parallel("root", noopLeaf("a")).WithSem(zeroSem),
+				wantErr: `invalid semaphore "raw" limit 2 at "root"`,
+			},
+			{
+				name: "SelfReentryInSerialTeardown",
+				root: Parallel("outer",
+					Serial("s", noopLeaf("work")).WithTeardown(noopLeaf("td").WithSem(semRank1A)),
+				).WithSem(semRank1A),
+				wantErr: `semaphore "rank1-a" re-entered at "outer/s/td"`,
+			},
+			{
+				name: "EqualRankNested",
+				root: Parallel("outer",
+					Parallel("inner", noopLeaf("a")).WithSem(semRank1B),
+				).WithSem(semRank1A),
+				wantErr: `semaphore "rank1-b" (rank 1) at "outer/inner" must outrank ancestor "rank1-a" (rank 1)`,
+			},
+			{
+				name: "InvertedRankOnLeaf",
+				root: Parallel("outer",
+					noopLeaf("a").WithSem(semRank1A),
+				).WithSem(semRank2),
+				wantErr: `semaphore "rank1-a" (rank 1) at "outer/a" must outrank ancestor "rank2" (rank 2)`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tree, err := NewTree(tc.root)
+				assert.Nil(t, tree)
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestSemaphoreExecution(t *testing.T) {
+	t.Run("ParallelWithSemBoundsConcurrencyAndKeepsQueuedPending", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sem := NewSem("coll", 2, 1)
+			var ct concurrencyTracker
+			gate := make(chan struct{})
+
+			children := make([]Node, 5)
+			for i := range children {
+				children[i] = LeafFunc(string(rune('a'+i)), func(context.Context) error {
+					defer ct.enter()()
+					<-gate
+					return nil
+				})
+			}
+
+			tree, err := NewTree(Parallel("all", children...).WithSem(sem))
+			require.NoError(t, err)
+
+			done := make(chan error, 1)
+			go func() { done <- tree.Run(context.Background()) }()
+
+			synctest.Wait()
+			assert.EqualValues(t, 2, ct.active.Load())
+			mid := tree.Snapshot()
+			assert.Equal(t, StateRunning, mid.State)
+			assertRunningAndPending(t, mid.Children, 2, 3)
+
+			close(gate)
+			require.NoError(t, <-done)
+			assert.EqualValues(t, 2, ct.peak.Load())
+			assert.EqualValues(t, 5, ct.started.Load())
+			assert.Equal(t, StateSucceeded, tree.Snapshot().State)
+		})
+	})
+
+	t.Run("ParallelWithSemCancelsBlockedAcquireOnSiblingFailure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sem := NewSem("coll", 1, 1)
+			boom := errors.New("coll-0 failed")
+			failNow := make(chan struct{})
+			var laterRan atomic.Bool
+
+			tree, err := NewTree(Parallel("all",
+				LeafFunc("c0", func(context.Context) error {
+					<-failNow
+					return boom
+				}),
+				LeafFunc("c1", func(context.Context) error {
+					laterRan.Store(true)
+					return nil
+				}),
+				LeafFunc("c2", func(context.Context) error {
+					laterRan.Store(true)
+					return nil
+				}),
+			).WithSem(sem))
+			require.NoError(t, err)
+
+			done := make(chan error, 1)
+			go func() { done <- tree.Run(context.Background()) }()
+
+			// Wait until c0 holds the sole permit and the loop is blocked acquiring for c1.
+			synctest.Wait()
+			assertRunningAndPending(t, tree.Snapshot().Children, 1, 2)
+
+			close(failNow)
+			err = <-done
+			require.ErrorIs(t, err, boom)
+			assert.NotErrorIs(t, err, context.Canceled)
+			assert.False(t, laterRan.Load())
+
+			snap := tree.Snapshot()
+			assert.Equal(t, StateFailed, snap.State)
+			assert.Equal(t, StateFailed, snap.Children[0].State)
+			assert.Equal(t, StateCanceled, snap.Children[1].State)
+			assert.Equal(t, StateCanceled, snap.Children[2].State)
+		})
+	})
+
+	t.Run("LeafWithSemBoundsConcurrencyAndCancelsQueuedLeaf", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sem := NewSem("import", 1, 2)
+			var ct concurrencyTracker
+
+			blockUntilCanceled := func(ctx context.Context) error {
+				defer ct.enter()()
+				<-ctx.Done()
+				return ctx.Err()
+			}
+
+			tree, err := NewTree(Parallel("batches",
+				LeafFunc("b0", blockUntilCanceled).WithSem(sem),
+				LeafFunc("b1", blockUntilCanceled).WithSem(sem),
+			))
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- tree.Run(ctx) }()
+
+			synctest.Wait()
+			assert.EqualValues(t, 1, ct.active.Load())
+			assertRunningAndPending(t, tree.Snapshot().Children, 1, 1)
+
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+			assert.EqualValues(t, 1, ct.peak.Load())
+			assert.EqualValues(t, 1, ct.started.Load())
+
+			snap := tree.Snapshot()
+			assert.Equal(t, StateCanceled, snap.State)
+			assert.Equal(t, StateCanceled, snap.Children[0].State)
+			assert.Equal(t, StateCanceled, snap.Children[1].State)
+		})
+	})
+
+	t.Run("LeafWithSemRunsAllQueuedLeavesToCompletion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sem := NewSem("import", 2, 2)
+			var ct concurrencyTracker
+
+			leaves := make([]Node, 6)
+			for i := range leaves {
+				leaves[i] = LeafFunc(string(rune('a'+i)), func(context.Context) error {
+					defer ct.enter()()
+					time.Sleep(10 * time.Millisecond)
+					return nil
+				}).WithSem(sem)
+			}
+
+			tree, err := NewTree(Parallel("batches", leaves...))
+			require.NoError(t, err)
+			require.NoError(t, tree.Run(context.Background()))
+			assert.EqualValues(t, 6, ct.started.Load())
+			assert.EqualValues(t, 2, ct.peak.Load())
+		})
+	})
+}
+
+func TestWithSlowSnapshot(t *testing.T) {
+	mt := &fakeMeteredTask{unit: UnitBytes}
+	tree, err := NewTree(Serial("backup",
+		noopLeaf("db-meta"),
+		Parallel("collections",
+			Parallel("ddls", noopLeaf("coll-a-ddl")),
+			Serial("data",
+				noopLeaf("flush-all").WithSlow(),
+				Parallel("dmls", Leaf("coll-a-dml", mt)),
+			),
+		),
+	))
+	require.NoError(t, err)
+
+	snap := tree.Snapshot()
+	assert.True(t, snap.Slow)
+	assert.False(t, snap.Children[0].Slow) // db-meta (fast leaf)
+
+	colls := snap.Children[1]
+	assert.True(t, colls.Slow)
+	assert.False(t, colls.Children[0].Slow)             // ddls (fast-only subtree)
+	assert.False(t, colls.Children[0].Children[0].Slow) // coll-a-ddl
+
+	data := colls.Children[1]
+	assert.True(t, data.Slow)
+	assert.True(t, data.Children[0].Slow)             // flush-all (WithSlow)
+	assert.Nil(t, data.Children[0].Meter)             // unmetered slow leaf
+	assert.True(t, data.Children[1].Slow)             // dmls
+	assert.True(t, data.Children[1].Children[0].Slow) // coll-a-dml (Metered implies Slow)
+	assert.NotNil(t, data.Children[1].Children[0].Meter)
+}
