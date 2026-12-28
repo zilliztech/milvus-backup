@@ -16,9 +16,10 @@ import (
 )
 
 type options struct {
-	name   string
-	output string
-	force  bool
+	name    string
+	output  string
+	force   bool
+	explain bool
 }
 
 func (o *options) validate() error {
@@ -45,6 +46,18 @@ func (o *options) validate() error {
 
 func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	ctx := context.Background()
+
+	if o.explain {
+		tree, err := app.PlanL0Compact(ctx, params, app.L0CompactRequest{
+			BackupName: o.name,
+			OutputName: o.output,
+			Force:      o.force,
+		})
+		if err != nil {
+			return fmt.Errorf("cmd: plan l0compact: %w", err)
+		}
+		return ui.WritePlan(cmd.OutOrStdout(), tree.Snapshot())
+	}
 
 	mgr := task.DefaultManager()
 	taskID := uuid.NewString()
@@ -92,5 +105,6 @@ func NewCmd(initCfg func() (*cfg.Config, error)) *cobra.Command {
 	cmd.Flags().StringVarP(&o.name, "name", "n", "", "name of the backup to l0compact")
 	cmd.Flags().StringVarP(&o.output, "output", "o", "", "output backup name (default: <name>_l0compacted)")
 	cmd.Flags().BoolVar(&o.force, "force", false, "overwrite the destination backup if it already exists")
+	cmd.Flags().BoolVar(&o.explain, "explain", false, "print the execution plan without compacting the backup")
 	return cmd
 }

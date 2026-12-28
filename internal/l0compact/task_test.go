@@ -12,6 +12,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/storage"
+	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
@@ -198,6 +199,77 @@ func TestPlanClearDstRemovesStaleObjects(t *testing.T) {
 	// The stale object was removed by clear-dst.
 	_, err = storage.Read(ctx, cli, filepath.Join(dstDir, "leftover"))
 	assert.Error(t, err)
+}
+
+func TestPlanDescribesNodes(t *testing.T) {
+	info := &backuppb.BackupInfo{
+		Name: "src",
+		CollectionBackups: []*backuppb.CollectionBackupInfo{{
+			CollectionId: 1,
+			L0Segments:   []*backuppb.SegmentBackupInfo{{SegmentId: 100, VChannel: "vch0"}},
+			PartitionBackups: []*backuppb.PartitionBackupInfo{{
+				PartitionId: 10,
+				SegmentBackups: []*backuppb.SegmentBackupInfo{
+					{SegmentId: 200, VChannel: "vch0"},
+					{SegmentId: 201, VChannel: "vch0"},
+					{SegmentId: 101, VChannel: "vch0", IsL0: true},
+				},
+			}},
+		}},
+	}
+
+	s3Cli := storagetest.NewMockClient(t)
+	s3Cli.EXPECT().Config().Return(storage.Config{
+		Provider: cfg.ProviderS3,
+		Bucket:   "my-bucket",
+	}).Maybe()
+
+	t.Run("IncludesClearDstWhenRequested", func(t *testing.T) {
+		tree, err := task.NewTree(Plan(PlanArgs{
+			BackupName: "src",
+			OutputName: "dst",
+			Cli:        s3Cli,
+			SrcDir:     "root/src/",
+			DstDir:     "root/dst/",
+			Info:       info,
+			ClearDst:   true,
+		}))
+		require.NoError(t, err)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, "l0-compact", snap.Name)
+		assert.Equal(t, task.KindSerial, snap.Kind)
+		assert.Equal(t, "backup=src, output=dst", snap.Desc)
+		require.Len(t, snap.Children, 5)
+		assert.Equal(t, "clear-dst", snap.Children[0].Name)
+		assert.Equal(t, "prefix=s3://my-bucket/root/dst/", snap.Children[0].Desc)
+		assert.Equal(t, "copy-binlogs", snap.Children[1].Name)
+		assert.Equal(t, "src=s3://my-bucket/root/src/binlogs/, dst=s3://my-bucket/root/dst/binlogs/, concurrency=10", snap.Children[1].Desc)
+		assert.Equal(t, "fold-l0", snap.Children[2].Name)
+		assert.Equal(t, "l0_segments=2, target_segments=2", snap.Children[2].Desc)
+		assert.Equal(t, "cleanup-l0-orphans", snap.Children[3].Name)
+		assert.Equal(t, "l0_segments=2", snap.Children[3].Desc)
+		assert.Equal(t, "write-meta", snap.Children[4].Name)
+		assert.Equal(t, "dst=s3://my-bucket/root/dst/meta/", snap.Children[4].Desc)
+	})
+
+	t.Run("OmitsClearDstAndBackupNameWhenEmpty", func(t *testing.T) {
+		tree, err := task.NewTree(Plan(PlanArgs{
+			OutputName: "dst",
+			SrcDir:     "root/src/",
+			DstDir:     "root/dst/",
+		}))
+		require.NoError(t, err)
+
+		snap := tree.Snapshot()
+		assert.Equal(t, "l0-compact", snap.Name)
+		assert.Equal(t, "output=dst", snap.Desc)
+		require.Len(t, snap.Children, 4)
+		assert.Equal(t, "src=root/src/binlogs/, dst=root/dst/binlogs/, concurrency=10", snap.Children[0].Desc)
+		assert.Equal(t, "l0_segments=0, target_segments=0", snap.Children[1].Desc)
+		assert.Equal(t, "l0_segments=0", snap.Children[2].Desc)
+		assert.Equal(t, "dst=root/dst/meta/", snap.Children[3].Desc)
+	})
 }
 
 // buildSyntheticV2Backup writes insert + delta blobs to storage using only the
