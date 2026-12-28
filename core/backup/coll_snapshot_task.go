@@ -16,12 +16,42 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/snapshotbundle"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
+
+var (
+	_ task.Executor  = (*collSnapshotTask)(nil)
+	_ task.Metered   = (*collSnapshotTask)(nil)
+	_ task.Describer = (*collSnapshotTask)(nil)
+)
+
+type snapshotStage uint32
+
+const (
+	snapshotStageCreating snapshotStage = iota
+	snapshotStageEnumerating
+	snapshotStageCopying
+	snapshotStageWritingBundle
+)
+
+func (s snapshotStage) phase() string {
+	switch s {
+	case snapshotStageCreating:
+		return "creating snapshot"
+	case snapshotStageEnumerating:
+		return "enumerating files"
+	case snapshotStageCopying:
+		return "copying"
+	case snapshotStageWritingBundle:
+		return "writing bundle"
+	default:
+		return ""
+	}
+}
 
 type collSnapshotTask struct {
 	taskID string
@@ -43,14 +73,15 @@ type collSnapshotTask struct {
 	exportDir       string
 	exportRootURI   string
 
-	copier  storage.Copier
-	headSem *semaphore.Weighted
-	copied  atomic.Int64
+	copier     storage.Copier
+	headSem    *semaphore.Weighted
+	copied     atomic.Int64
+	totalBytes atomic.Int64
+	stage      atomic.Uint32
 
-	tracker     *jobstate.BackupCollDMLTracker
+	clients     task.SlotReader[*runtimeClients]
+	grpc        milvus.Grpc
 	metaBuilder *metaBuilder
-
-	grpc milvus.Grpc
 
 	logger *zap.Logger
 }
@@ -74,9 +105,8 @@ func newCollSnapshotTaskWithNamespace(collRef collref.Name, snapshotName string,
 		exportRootURI:        target.rootURI + "/" + snapshotbundle.ExportNamespaceSubPath + "/" + namespace,
 		copier:               args.Copier,
 		headSem:              args.Throttling.HeadSem,
-		tracker:              args.tracker.NewCollDMLTracker(collRef),
+		clients:              args.Clients,
 		metaBuilder:          args.MetaBuilder,
-		grpc:                 args.Grpc,
 		logger: log.L().With(
 			zap.String("task_id", args.TaskID),
 			zap.String("coll", collRef.String()),
@@ -84,21 +114,37 @@ func newCollSnapshotTaskWithNamespace(collRef collref.Name, snapshotName string,
 	}
 }
 
+func (st *collSnapshotTask) Describe() string {
+	return fmt.Sprintf("snapshot=%s", st.snapshotName)
+}
+
+func (st *collSnapshotTask) Meter() task.Meter {
+	stage := snapshotStage(st.stage.Load())
+	return task.Meter{
+		Unit:       task.UnitBytes,
+		Done:       st.copied.Load(),
+		Total:      st.totalBytes.Load(),
+		TotalExact: stage >= snapshotStageCopying,
+		Phase:      stage.phase(),
+	}
+}
+
 // Execute freezes the collection into a snapshot, copies its files into the
 // backup directory through backup's own storage clients, and records where the
-// bundle landed. It is the job's data-half task for the snapshot format, so
-// the data-half state settles here.
+// bundle landed.
 func (st *collSnapshotTask) Execute(ctx context.Context) error {
-	st.logger.Info("start to backup collection with snapshot")
-	st.tracker.SetPrepare()
+	st.copied.Store(0)
+	st.totalBytes.Store(0)
+	st.stage.Store(uint32(snapshotStageCreating))
 
-	if err := st.execute(ctx); err != nil {
-		st.tracker.SetFail(err)
-		return err
+	c, err := st.clients.Get()
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
 	}
+	st.grpc = c.grpc
 
-	st.tracker.SetSuccess()
-	return nil
+	st.logger.Info("start to backup collection with snapshot")
+	return st.execute(ctx)
 }
 
 func (st *collSnapshotTask) execute(ctx context.Context) error {
@@ -127,6 +173,8 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	// its lifetime are logged.
 	st.logger.Info("snapshot created")
 
+	st.stage.Store(uint32(snapshotStageEnumerating))
+
 	// The snapshot's own boundary, read before the copy so a failed copy still
 	// leaves nothing behind to interpret. S3Location points at the snapshot's
 	// metadata JSON in the milvus bucket, which names every file the snapshot
@@ -154,9 +202,8 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 		return fmt.Errorf("backup: enumerate snapshot files: %w", err)
 	}
 
-	st.copied.Store(0)
-	st.tracker.SetCopiedSource(st.copied.Load)
-	st.tracker.SetExecuting(files.totalBytes)
+	st.totalBytes.Store(files.totalBytes)
+	st.stage.Store(uint32(snapshotStageCopying))
 
 	// The copy itself logs nothing at info level — per-file output lives at
 	// debug in the copier — so both ends of the batch are logged here.
@@ -168,6 +215,7 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	}
 	st.logger.Info("copy snapshot files done")
 
+	st.stage.Store(uint32(snapshotStageWritingBundle))
 	_, metadataPath, err := st.writeBundle(ctx, snapshot, files)
 	if err != nil {
 		return err

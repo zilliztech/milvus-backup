@@ -11,75 +11,48 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
-	"github.com/zilliztech/milvus-backup/core/tasklet"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// fakeDataTask stands in for a plan's data task. The real data task flips its
-// half past flushing when it starts and settles it by its own outcome; settle
-// mirrors that. A task with settle off leaves the half in flushing, the state
-// a task that never launched leaves behind.
-type fakeDataTask struct {
-	tracker *jobstate.BackupCollDMLTracker
-
-	settle bool
-	err    error
-
+type stubDataExecutor struct {
+	fn  func(context.Context) error
 	ran atomic.Bool
 }
 
-func (t *fakeDataTask) Execute(context.Context) error {
-	t.ran.Store(true)
-	if !t.settle {
-		return t.err
+func (s *stubDataExecutor) Execute(ctx context.Context) error {
+	s.ran.Store(true)
+	if s.fn != nil {
+		return s.fn(ctx)
 	}
-
-	t.tracker.SetPrepare()
-	if t.err != nil {
-		t.tracker.SetFail(t.err)
-		return t.err
-	}
-
-	t.tracker.SetSuccess()
 	return nil
 }
 
-func TestBulkFlushPlan_Execute(t *testing.T) {
-	newTracker := func(t *testing.T) *jobstate.BackupTracker {
-		t.Helper()
+func (s *stubDataExecutor) Meter() task.Meter {
+	return task.Meter{Unit: task.UnitBytes}
+}
 
-		tracker, err := jobstate.NewStore().AddBackupTask("task-1", "mybackup")
-		require.NoError(t, err)
-
-		return tracker
-	}
-
-	newArgs := func(tracker *jobstate.BackupTracker, cli milvus.Grpc) collTaskArgs {
+func TestBuildCollectionNode(t *testing.T) {
+	newArgs := func(cli milvus.Grpc) collTaskArgs {
 		return collTaskArgs{
 			TaskID:      "task-1",
-			tracker:     tracker,
+			Clients:     testClientsSlot(&runtimeClients{grpc: cli, gcCtrl: &emptyGCCtrl{}}),
 			MetaBuilder: newMetaBuilder("task-1", "mybackup"),
-			Grpc:        cli,
 			Throttling: concurrencyThrottling{
-				DDLSem: semaphore.NewWeighted(4),
-				DMLSem: semaphore.NewWeighted(4),
+				CollConcurrency: 4,
+				DDLSem:          task.NewSem("ddl", 4, 1),
+				DMLSem:          task.NewSem("dml", 4, 1),
 			},
 		}
 	}
 
-	// The DDL branch races the data branch under test, and a failed data
-	// branch can cancel the context before every DDL task has launched, so
-	// each DDL call is allowed but not required. The assertions below read
-	// only DML halves.
 	succeedDDL := func(cli *milvus.MockGrpc, refs []collref.Name) {
-		for _, ref := range refs {
+		for i, ref := range refs {
 			cli.EXPECT().DescribeCollection(mock.Anything, ref.DBName(), ref.CollName()).
 				Return(&milvuspb.DescribeCollectionResponse{
-					CollectionID:   1,
+					CollectionID:   int64(i + 1),
 					DbName:         ref.DBName(),
 					CollectionName: ref.CollName(),
 					Schema:         &schemapb.CollectionSchema{Name: ref.CollName()},
@@ -92,86 +65,123 @@ func TestBulkFlushPlan_Execute(t *testing.T) {
 		}
 	}
 
-	t.Run("FlushAllFailureFailsAllFlushingHalves", func(t *testing.T) {
-		refs := []collref.Name{collref.New("db1", "coll_a"), collref.New("db1", "coll_b")}
-		errFlush := errors.New("flush all boom")
+	refs := []collref.Name{collref.New("db1", "coll_a"), collref.New("db1", "coll_b")}
 
+	t.Run("BulkFlushFailureLeavesDMLPendingWithoutSideEffects", func(t *testing.T) {
+		errFlush := errors.New("flush all boom")
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().FlushAll(mock.Anything).Return(nil, errFlush)
+		cli.EXPECT().FlushAll(mock.Anything).Return(nil, errFlush).Once()
 		succeedDDL(cli, refs)
 
-		tracker := newTracker(t)
-		dataTasks := make(map[collref.Name]*fakeDataTask, len(refs))
-		for _, ref := range refs {
-			dataTasks[ref] = &fakeDataTask{} // must never run: the flush failed
+		dataTasks := map[collref.Name]*stubDataExecutor{
+			refs[0]: {},
+			refs[1]: {},
 		}
-		newData := func(ref collref.Name, _ collTaskArgs) tasklet.Tasklet { return dataTasks[ref] }
-		plan := newBulkFlushPlan(refs, newArgs(tracker, cli), newData)
+		node, err := buildCollectionNode(StrategyBulkFlush, "copy", refs, newArgs(cli),
+			func(ref collref.Name, _ collTaskArgs) task.Executor { return dataTasks[ref] })
+		require.NoError(t, err)
 
-		require.Error(t, plan.Execute(context.Background()))
+		tree, err := task.NewTree(node)
+		require.NoError(t, err)
 
-		snap := tracker.Snapshot()
+		err = tree.Run(context.Background())
+		require.ErrorIs(t, err, errFlush)
+
 		for _, ref := range refs {
 			assert.False(t, dataTasks[ref].ran.Load())
-
-			dml := snap.Colls[ref].DML
-			require.NotNil(t, dml)
-			assert.Equal(t, jobstate.BackupCollDMLStateFail, dml.State)
-			assert.Contains(t, dml.ErrorMessage, errFlush.Error())
-			assert.False(t, dml.EndTime.IsZero())
 		}
+
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateFailed, snap.State)
+		// dml branch: [flush-all (Failed, Slow), copy (Pending)]
+		dmlBranch := snap.Children[1]
+		assert.Equal(t, "dml", dmlBranch.Name)
+		assert.Equal(t, task.StateFailed, dmlBranch.Children[0].State)
+		assert.True(t, dmlBranch.Children[0].Slow)
+		assert.Nil(t, dmlBranch.Children[0].Meter)
+		assert.Equal(t, task.StatePending, dmlBranch.Children[1].State)
 	})
 
-	t.Run("DataBranchFailureFailsOnlyStuckFlushingHalves", func(t *testing.T) {
-		refs := []collref.Name{collref.New("db1", "coll_a"), collref.New("db1", "coll_b"), collref.New("db1", "coll_c")}
-		errData := errors.New("data boom")
+	t.Run("SerialFlushLetsIndependentCollectionStartDataBeforeSlowSiblingFlush", func(t *testing.T) {
+		releaseBFlush := make(chan struct{})
 
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().FlushAll(mock.Anything).Return(&milvuspb.FlushAllResponse{}, nil)
+		succeedDDL(cli, refs)
+		cli.EXPECT().Flush(mock.Anything, "db1", "coll_a").Return(&milvuspb.FlushResponse{}, nil).Once()
+		cli.EXPECT().Flush(mock.Anything, "db1", "coll_b").RunAndReturn(func(context.Context, string, string) (*milvuspb.FlushResponse, error) {
+			<-releaseBFlush
+			return &milvuspb.FlushResponse{}, nil
+		}).Once()
+
+		dataTasks := map[collref.Name]*stubDataExecutor{
+			refs[0]: {fn: func(context.Context) error {
+				close(releaseBFlush)
+				return nil
+			}},
+			refs[1]: {},
+		}
+
+		node, err := buildCollectionNode(StrategySerialFlush, "copy", refs, newArgs(cli),
+			func(ref collref.Name, _ collTaskArgs) task.Executor { return dataTasks[ref] })
+		require.NoError(t, err)
+
+		tree, err := task.NewTree(node)
+		require.NoError(t, err)
+
+		require.NoError(t, tree.Run(context.Background()))
+		assert.True(t, dataTasks[refs[0]].ran.Load())
+		assert.True(t, dataTasks[refs[1]].ran.Load())
+
+		snap := tree.Snapshot()
+		dmlBranch := snap.Children[1]
+		assert.Equal(t, "dml", dmlBranch.Name)
+		assert.True(t, dmlBranch.Children[0].Children[0].Slow) // coll_a flush
+		assert.Nil(t, dmlBranch.Children[0].Children[0].Meter)
+	})
+
+	t.Run("SkipFlushAndMetaOnlyTopologies", func(t *testing.T) {
+		cli := milvus.NewMockGrpc(t)
 		succeedDDL(cli, refs)
 
-		tracker := newTracker(t)
-		tasks := make(map[collref.Name]*fakeDataTask, len(refs))
-		for i, ref := range refs {
-			task := &fakeDataTask{tracker: tracker.NewCollDMLTracker(ref)}
-			switch i {
-			case 0:
-				// leaves the half in flushing, the state a never-launched task leaves
-			case 1:
-				// settles itself as success
-				task.settle = true
-			default:
-				// settles itself as failed; runs last so its failure cannot
-				// preempt a task that has yet to settle
-				task.settle, task.err = true, errData
-			}
-			tasks[ref] = task
+		var skipCount atomic.Int32
+		skipNode, err := buildCollectionNode(StrategySkipFlush, "copy", refs, newArgs(cli),
+			func(collref.Name, collTaskArgs) task.Executor {
+				return &stubDataExecutor{fn: func(context.Context) error {
+					skipCount.Add(1)
+					return nil
+				}}
+			})
+		require.NoError(t, err)
+		skipTree, err := task.NewTree(skipNode)
+		require.NoError(t, err)
+		require.NoError(t, skipTree.Run(context.Background()))
+		assert.EqualValues(t, 2, skipCount.Load())
+		assert.Len(t, skipTree.Snapshot().Children, 2) // ddl + dml (no flush)
+
+		metaNode, err := buildCollectionNode(StrategyMetaOnly, "copy", refs, newArgs(cli), nil)
+		require.NoError(t, err)
+		metaTree, err := task.NewTree(metaNode)
+		require.NoError(t, err)
+		require.NoError(t, metaTree.Run(context.Background()))
+		assert.False(t, metaTree.Snapshot().Slow)
+		assert.Len(t, metaTree.Snapshot().Children, 1) // ddl only
+	})
+
+	t.Run("EmptyCollectionsOnlyMountsFlushAllForBulkFlush", func(t *testing.T) {
+		cli := milvus.NewMockGrpc(t)
+		cli.EXPECT().FlushAll(mock.Anything).Return(&milvuspb.FlushAllResponse{}, nil).Once()
+
+		bulkNode, err := buildCollectionNode(StrategyBulkFlush, "copy", nil, newArgs(cli), nil)
+		require.NoError(t, err)
+		require.NotNil(t, bulkNode)
+		tree, err := task.NewTree(bulkNode)
+		require.NoError(t, err)
+		require.NoError(t, tree.Run(context.Background()))
+
+		for _, s := range []Strategy{StrategyMetaOnly, StrategySkipFlush, StrategySerialFlush} {
+			node, err := buildCollectionNode(s, "copy", nil, newArgs(cli), nil)
+			require.NoError(t, err)
+			assert.Nil(t, node)
 		}
-		newData := func(ref collref.Name, _ collTaskArgs) tasklet.Tasklet { return tasks[ref] }
-		args := newArgs(tracker, cli)
-		args.Throttling.DMLSem = semaphore.NewWeighted(1) // run the three tasks in refs order
-		plan := newBulkFlushPlan(refs, args, newData)
-
-		require.Error(t, plan.Execute(context.Background()))
-
-		assert.True(t, tasks[refs[1]].ran.Load())
-		assert.True(t, tasks[refs[2]].ran.Load())
-
-		snap := tracker.Snapshot()
-
-		stuck := snap.Colls[refs[0]].DML
-		require.NotNil(t, stuck)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, stuck.State)
-		assert.Equal(t, errData.Error(), stuck.ErrorMessage)
-		assert.False(t, stuck.EndTime.IsZero())
-
-		succeeded := snap.Colls[refs[1]].DML
-		require.NotNil(t, succeeded)
-		assert.Equal(t, jobstate.BackupCollDMLStateSuccess, succeeded.State)
-
-		failed := snap.Colls[refs[2]].DML
-		require.NotNil(t, failed)
-		assert.Equal(t, jobstate.BackupCollDMLStateFail, failed.State)
-		assert.Equal(t, errData.Error(), failed.ErrorMessage)
 	})
 }

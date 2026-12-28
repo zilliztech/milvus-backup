@@ -14,7 +14,6 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 )
 
 func newTestCollDDLTask() *collDDLTask { return &collDDLTask{logger: zap.NewNop()} }
@@ -22,17 +21,16 @@ func newTestCollDDLTask() *collDDLTask { return &collDDLTask{logger: zap.NewNop(
 func TestCollDDLTask_Execute(t *testing.T) {
 	collRef := collref.New("db1", "coll1")
 
-	newArgs := func(t *testing.T, cli milvus.Grpc) (collTaskArgs, *jobstate.BackupTracker, *metaBuilder) {
-		mgr := jobstate.NewStore()
-		tracker, err := mgr.AddBackupTask("task-1", "mybackup")
-		require.NoError(t, err)
-
+	newArgs := func(cli milvus.Grpc) (collTaskArgs, *metaBuilder) {
 		builder := newMetaBuilder("task-1", "mybackup")
-
-		return collTaskArgs{TaskID: "task-1", tracker: tracker, MetaBuilder: builder, Grpc: cli}, tracker, builder
+		return collTaskArgs{
+			TaskID:      "task-1",
+			Clients:     testClientsSlot(&runtimeClients{grpc: cli}),
+			MetaBuilder: builder,
+		}, builder
 	}
 
-	t.Run("SettlesSuccess", func(t *testing.T) {
+	t.Run("RecordsCollectionMetadata", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
 			Return(&milvuspb.DescribeCollectionResponse{
@@ -47,27 +45,17 @@ func TestCollDDLTask_Execute(t *testing.T) {
 		cli.EXPECT().ShowPartitions(mock.Anything, "db1", "coll1").
 			Return(&milvuspb.ShowPartitionsResponse{PartitionNames: []string{"_default"}, PartitionIDs: []int64{10}}, nil)
 
-		args, tracker, builder := newArgs(t, cli)
+		args, builder := newArgs(cli)
 		require.NoError(t, newCollDDLTask(collRef, args).Execute(context.Background()))
-
 		require.Len(t, builder.data.GetCollectionBackups(), 1)
-		ddl := tracker.Snapshot().Colls[collRef].DDL
-		require.NotNil(t, ddl)
-		assert.Equal(t, jobstate.BackupCollDDLStateSuccess, ddl.State)
-		assert.False(t, ddl.EndTime.IsZero())
 	})
 
-	t.Run("SettlesFail", func(t *testing.T) {
+	t.Run("PropagatesDescribeFailure", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").Return(nil, errors.New("boom"))
 
-		args, tracker, _ := newArgs(t, cli)
+		args, _ := newArgs(cli)
 		err := newCollDDLTask(collRef, args).Execute(context.Background())
 		assert.ErrorContains(t, err, "boom")
-
-		ddl := tracker.Snapshot().Colls[collRef].DDL
-		require.NotNil(t, ddl)
-		assert.Equal(t, jobstate.BackupCollDDLStateFail, ddl.State)
-		assert.Contains(t, ddl.ErrorMessage, "boom")
 	})
 }
