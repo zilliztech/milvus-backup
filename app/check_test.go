@@ -53,13 +53,18 @@ func newCheckUnderTest(grpc milvus.Grpc, milvusCli, backupCli storage.Client, co
 
 // expectStoragesReadable teaches the mocks for the two connectivity checks
 // that run before the write-and-copy step: listing the Milvus root
-// recursively and listing the backup root non-recursively.
+// recursively, ensuring the backup bucket exists, and listing the backup root
+// non-recursively.
 func expectStoragesReadable(t *testing.T, milvusCli, backupCli *storagetest.MockClient, milvusFiles []storage.ObjectAttr) {
 	t.Helper()
 
 	milvusCli.EXPECT().
 		NewObjectIter(mock.Anything, milvusRoot+"/", true).
 		Return(storagetest.NewMockObjectIterator(milvusFiles))
+	backupCli.EXPECT().
+		BucketExist(mock.Anything, backupRoot+"/").
+		Return(true, nil).
+		Once()
 	backupCli.EXPECT().
 		NewObjectIter(mock.Anything, backupRoot+"/", false).
 		Return(storagetest.NewMockObjectIterator(nil))
@@ -208,6 +213,10 @@ func TestCheckExecute(t *testing.T) {
 			NewObjectIter(mock.Anything, milvusRoot+"/", true).
 			Return(storagetest.NewMockObjectIterator(nil))
 		backupCli := storagetest.NewMockClient(t)
+		backupCli.EXPECT().
+			BucketExist(mock.Anything, backupRoot+"/").
+			Return(true, nil).
+			Once()
 		backupCli.EXPECT().
 			NewObjectIter(mock.Anything, backupRoot+"/", false).
 			Return(errorSeq(errors.New("bucket denied"))).

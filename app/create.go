@@ -106,9 +106,10 @@ type CreateBackupRequest struct {
 }
 
 // NewBackupJob creates both storage clients from the config and registers the
-// job: source list preflight, artifact dir preflight, then the job state
-// store. The clients are created per call; sharing them across calls is a
-// lifecycle decision this layer deliberately does not make.
+// job: source list preflight, ensuring the backup bucket exists, artifact dir
+// preflight, then the job state store. The clients are created per call;
+// sharing them across calls is a lifecycle decision this layer deliberately
+// does not make.
 func NewBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store, req CreateBackupRequest) (*BackupJob, error) {
 	backupStorage, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
@@ -128,6 +129,11 @@ func NewBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store
 func newBackupJob(ctx context.Context, params *cfg.Config, store *jobstate.Store, milvusStorage, backupStorage storage.Client, req CreateBackupRequest) (*BackupJob, error) {
 	if err := preflightSourceStorage(ctx, params, milvusStorage, req.Option.Strategy); err != nil {
 		return nil, err
+	}
+
+	backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+	if err := storage.CreateBucketIfNotExist(ctx, backupStorage, backupRoot); err != nil {
+		return nil, fmt.Errorf("app: ensure backup bucket: %w", err)
 	}
 
 	// A per-call root path is the transport forking the config, not a field of

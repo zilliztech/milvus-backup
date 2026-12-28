@@ -91,7 +91,7 @@ func startL0Compact(ctx context.Context, mgr *task.Manager, cli storage.Client, 
 // HasL0 reports whether the named backup contains any collection-level or
 // partition-level L0 segments.
 func HasL0(ctx context.Context, params *cfg.Config, backupName string) (bool, error) {
-	cli, err := storage.NewClient(ctx, storage.BackupStorageConfig(params))
+	cli, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
 		return false, fmt.Errorf("app: %w", err)
 	}
@@ -107,7 +107,7 @@ func HasL0(ctx context.Context, params *cfg.Config, backupName string) (bool, er
 // L0CompactOutputExists reports whether a completed backup named outputName
 // already has readable metadata under params' backup storage.
 func L0CompactOutputExists(ctx context.Context, params *cfg.Config, outputName string) (bool, error) {
-	cli, err := storage.NewClient(ctx, storage.BackupStorageConfig(params))
+	cli, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
 		return false, fmt.Errorf("app: %w", err)
 	}

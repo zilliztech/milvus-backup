@@ -131,3 +131,22 @@ func TestSize(t *testing.T) {
 		assert.Equal(t, int64(0), size)
 	})
 }
+
+func TestCreateBucketIfNotExist(t *testing.T) {
+	t.Run("BucketAlreadyExists", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().BucketExist(mock.Anything, "backup/").Return(true, nil).Once()
+
+		err := storage.CreateBucketIfNotExist(context.Background(), cli, "backup/")
+		assert.NoError(t, err)
+	})
+
+	t.Run("CreatesMissingBucket", func(t *testing.T) {
+		cli := storagetest.NewMockClient(t)
+		cli.EXPECT().BucketExist(mock.Anything, "backup/").Return(false, nil).Once()
+		cli.EXPECT().CreateBucket(mock.Anything).Return(nil).Once()
+
+		err := storage.CreateBucketIfNotExist(context.Background(), cli, "backup/")
+		assert.NoError(t, err)
+	})
+}

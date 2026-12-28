@@ -78,10 +78,8 @@ type RestoreRequest struct {
 // the job: validation against the backup storage first — the backup must
 // exist and its meta must be readable, because a not-found backup is the
 // caller's mistake and has to be answered before the job is registered —
-// then the job state store. NewBackupStorage also creates the backup bucket when
-// it is missing: a restore may target a bucket nothing has written yet. The
-// clients are created per call; sharing them across calls is a lifecycle
-// decision this layer deliberately does not make.
+// then the job state store. The clients are created per call; sharing them
+// across calls is a lifecycle decision this layer deliberately does not make.
 func NewRestoreJob(ctx context.Context, params *cfg.Config, store *jobstate.Store, req RestoreRequest) (*RestoreJob, error) {
 	backupStorage, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {

@@ -22,23 +22,26 @@ import (
 
 // expectClientConfigs teaches both mock clients everything a clean admission
 // runs: the config probe NewCopier does to build the storage copier, the source
-// list preflight, and the artifact dir preflight finding the dir free.
-func expectClientConfigs(t *testing.T, milvusStorage, backupStorage *storagetest.MockClient, backupDir string) {
+// list preflight, the backup bucket check, and the artifact dir preflight
+// finding the dir free.
+func expectClientConfigs(t *testing.T, milvusStorage, backupStorage *storagetest.MockClient, backupRoot, backupDir string) {
 	t.Helper()
 
 	milvusStorage.EXPECT().Config().Return(storage.Config{})
 	milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 	backupStorage.EXPECT().Config().Return(storage.Config{})
+	backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(true, nil).Once()
 	backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
 }
 
 func TestNewBackupJob(t *testing.T) {
 	t.Run("RegistersJobInTheTaskManager", func(t *testing.T) {
 		params := cfg.New()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
 		milvusStorage := storagetest.NewMockClient(t)
 		backupStorage := storagetest.NewMockClient(t)
-		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
 		store := jobstate.NewStore()
 
 		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
@@ -52,13 +55,35 @@ func TestNewBackupJob(t *testing.T) {
 		assert.Equal(t, jobstate.BackupStateInitial, status.State)
 	})
 
+	t.Run("FailsWithoutRegisteringJobWhenEnsureBucketFails", func(t *testing.T) {
+		params := cfg.New()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
+		createErr := errors.New("create bucket denied")
+		backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(false, nil).Once()
+		backupStorage.EXPECT().CreateBucket(mock.Anything).Return(createErr).Once()
+		store := jobstate.NewStore()
+
+		job, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+
+		assert.Nil(t, job)
+		assert.ErrorIs(t, err, createErr)
+		assert.NotErrorIs(t, err, ErrStorageNotReady)
+		_, err = store.GetBackupTask("task-1")
+		assert.ErrorIs(t, err, jobstate.ErrTaskNotFound)
+	})
+
 	t.Run("RefusesSecondLiveJobWithSameName", func(t *testing.T) {
 		params := cfg.New()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
 		milvusStorage := storagetest.NewMockClient(t)
 		backupStorage := storagetest.NewMockClient(t)
-		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
-		expectClientConfigs(t, milvusStorage, backupStorage, backupDir)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
 		store := jobstate.NewStore()
 
 		_, err := newBackupJob(context.Background(), params, store, milvusStorage, backupStorage,
@@ -74,10 +99,12 @@ func TestNewBackupJob(t *testing.T) {
 
 	t.Run("RefusesExistingBackupDir", func(t *testing.T) {
 		params := cfg.New()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
 		milvusStorage := storagetest.NewMockClient(t)
 		backupStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
+		backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(true, nil).Once()
 		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).
 			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: backupDir + "meta"}})).Once()
 
@@ -98,11 +125,13 @@ func TestNewBackupJob(t *testing.T) {
 
 	t.Run("BackupDirListFailureIsStorageNotReady", func(t *testing.T) {
 		params := cfg.New()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
 		milvusStorage := storagetest.NewMockClient(t)
 		backupStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 		denied := errors.New("list denied")
+		backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(true, nil).Once()
 		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(errorSeq(denied)).Once()
 		backupStorage.EXPECT().Config().Return(storage.Config{Bucket: "dest-bucket"})
 
@@ -123,12 +152,14 @@ func TestNewBackupJob(t *testing.T) {
 	t.Run("RefusesIncompatibleDirectCopyWithoutRegisteringJob", func(t *testing.T) {
 		params := cfg.New()
 		params.Transfer.Mode.Val = cfg.TransferDirect
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
 		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
 		milvusStorage := storagetest.NewMockClient(t)
 		backupStorage := storagetest.NewMockClient(t)
 		milvusStorage.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderAWS})
 		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(storagetest.NewMockObjectIterator(nil)).Once()
 		backupStorage.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderAzure})
+		backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(true, nil).Once()
 		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
 
 		store := jobstate.NewStore()
@@ -171,6 +202,7 @@ func TestNewBackupJobPreflight(t *testing.T) {
 		// Reuse the same client and request after access becomes available.
 		source.EXPECT().NewObjectIter(mock.Anything, "instance/insert_log/", true).
 			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{{Key: "first"}})).Once()
+		dest.EXPECT().BucketExist(mock.Anything, mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)).Return(true, nil).Once()
 		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(params.Backup.Storage.RootPath.Val, "retry_backup"), false).
 			Return(storagetest.NewMockObjectIterator(nil)).Once()
 		dest.EXPECT().Config().Return(storage.Config{})
@@ -185,10 +217,11 @@ func TestNewBackupJobPreflight(t *testing.T) {
 	t.Run("MetaOnlyDoesNotListSourceOrBuildCopier", func(t *testing.T) {
 		source := storagetest.NewMockClient(t)
 		dest := storagetest.NewMockClient(t)
-		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(cfg.New().Backup.Storage.RootPath.Val, "meta_backup"), false).
-			Return(storagetest.NewMockObjectIterator(nil)).Once()
 		params := cfg.New()
 		params.Transfer.Mode.Val = cfg.TransferDirect
+		dest.EXPECT().BucketExist(mock.Anything, mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)).Return(true, nil).Once()
+		dest.EXPECT().NewObjectIter(mock.Anything, mpath.BackupDir(params.Backup.Storage.RootPath.Val, "meta_backup"), false).
+			Return(storagetest.NewMockObjectIterator(nil)).Once()
 		job, err := newBackupJob(context.Background(), params, jobstate.NewStore(), source, dest,
 			CreateBackupRequest{TaskID: "meta", Option: backup.Option{BackupName: "meta_backup", Strategy: backup.StrategyMetaOnly}})
 		assert.NoError(t, err)

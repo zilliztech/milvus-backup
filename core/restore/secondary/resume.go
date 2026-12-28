@@ -127,7 +127,7 @@ func Resume(ctx context.Context, id string, tracker *jobstate.RestoreTracker, p 
 	}
 	var err error
 	if s.Backup.GetFormat() == meta.FormatBinlog {
-		t.args.BackupStorage, err = storage.NewClient(ctx, storage.BackupStorageConfig(config))
+		t.args.BackupStorage, err = storage.NewBackupStorage(ctx, config)
 		if err == nil {
 			t.args.MilvusStorage, err = storage.NewMilvusStorage(ctx, config)
 		}

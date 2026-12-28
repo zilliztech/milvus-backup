@@ -147,7 +147,7 @@ func (t *Task) rebuild(ctx context.Context, p *restoreplan.Plan) error {
 		if err != nil {
 			return fmt.Errorf("restore: parse transfer mode: %w", err)
 		}
-		t.args.BackupStorage, err = storage.NewClient(ctx, storage.BackupStorageConfig(t.args.Params))
+		t.args.BackupStorage, err = storage.NewBackupStorage(ctx, t.args.Params)
 		if err != nil {
 			return err
 		}
