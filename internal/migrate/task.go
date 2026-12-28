@@ -242,7 +242,7 @@ type PlanArgs struct {
 	newVolumeStorage volumeStorageFactory
 }
 
-// Plan builds the 3-leaf serial task node (apply-volume -> upload -> start-migrate)
+// Plan builds the serial task node (setup apply-volume -> upload -> start-migrate)
 // rooted at "migrate" without performing any remote side effects.
 func Plan(args PlanArgs) task.Node {
 	logger := log.With(zap.String("task_id", args.TaskID))
@@ -255,11 +255,6 @@ func Plan(args PlanArgs) task.Node {
 	staging := task.NewSlot[stagingTarget]("staging-volume")
 
 	return task.Serial("migrate",
-		task.Leaf("apply-volume", &applyVolumeTask{
-			vol:        vol,
-			newStorage: newStorage,
-			out:        staging.Writer(),
-		}),
 		task.Leaf("upload", &uploadTask{
 			logger:      logger,
 			src:         args.BackupStorage,
@@ -274,6 +269,12 @@ func Plan(args PlanArgs) task.Node {
 			dataPath:  args.TaskID,
 			staging:   staging.Reader(),
 			jobIDOut:  args.JobIDOut,
+		}),
+	).WithSetup(
+		task.Leaf("apply-volume", &applyVolumeTask{
+			vol:        vol,
+			newStorage: newStorage,
+			out:        staging.Writer(),
 		}),
 	).WithDesc(fmt.Sprintf("backup=%s", args.BackupName))
 }

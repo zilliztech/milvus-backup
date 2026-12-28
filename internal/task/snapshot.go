@@ -35,6 +35,7 @@ type NodeSnapshot struct {
 	Name      string
 	Path      string
 	Kind      Kind
+	Role      Role
 	Desc      string
 	State     State
 	Error     error
@@ -60,7 +61,7 @@ func snapshotNode(node Node, relPath string) (NodeSnapshot, bool) {
 	case *LeafNode:
 		return snapshotLeaf(n, relPath), true
 	case *SerialNode:
-		return snapshotInterior(n.nodeMeta, relPath, KindSerial, n.children)
+		return snapshotSerial(n, relPath)
 	case *ParallelNode:
 		return snapshotInterior(n.nodeMeta, relPath, KindParallel, n.children)
 	default:
@@ -100,6 +101,22 @@ func snapshotLeaf(n *LeafNode, relPath string) NodeSnapshot {
 		snap.Meter = &m
 	}
 	return snap
+}
+
+func snapshotSerial(n *SerialNode, relPath string) (NodeSnapshot, bool) {
+	if len(n.setup) == 0 && len(n.teardown) == 0 {
+		return snapshotInterior(n.nodeMeta, relPath, KindSerial, n.children)
+	}
+
+	snap, hasLeaves := snapshotInterior(n.nodeMeta, relPath, KindSerial, n.allChildren())
+	for i := range n.setup {
+		snap.Children[i].Role = RoleSetup
+	}
+	tdStart := len(n.setup) + len(n.children)
+	for i := range n.teardown {
+		snap.Children[tdStart+i].Role = RoleTeardown
+	}
+	return snap, hasLeaves
 }
 
 func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []Node) (NodeSnapshot, bool) {
@@ -170,10 +187,10 @@ func snapshotInterior(meta nodeMeta, relPath string, kind Kind, rawChildren []No
 
 	state := StateRunning
 	switch {
-	case anyFailed:
-		state = StateFailed
 	case anyRunning:
 		state = StateRunning
+	case anyFailed:
+		state = StateFailed
 	case nSucceeded == active:
 		state = StateSucceeded
 	case anyCancel:

@@ -48,6 +48,25 @@ func TestFormatPlan(t *testing.T) {
 			want: "Delete (prefix=s3://my-bucket/root/my_backup/)\n",
 		},
 		{
+			name: "SerialPlanWithSetupAndTeardown",
+			snap: task.NodeSnapshot{
+				Name: "migrate",
+				Kind: task.KindSerial,
+				Desc: "backup=my_backup",
+				Children: []task.NodeSnapshot{
+					{Name: "apply-volume", Kind: task.KindLeaf, Role: task.RoleSetup, Desc: "cluster=in01-abc"},
+					{Name: "upload", Kind: task.KindLeaf, Desc: "src=s3://my-bucket/root/my_backup/, mode=streaming, concurrency=4"},
+					{Name: "start-migrate", Kind: task.KindLeaf, Desc: "cluster=in01-abc"},
+					{Name: "close-clients", Kind: task.KindLeaf, Role: task.RoleTeardown},
+				},
+			},
+			want: "Migrate [serial] (backup=my_backup)\n" +
+				"├── [setup] Apply Volume (cluster=in01-abc)\n" +
+				"├── Upload (src=s3://my-bucket/root/my_backup/, mode=streaming, concurrency=4)\n" +
+				"├── Start Migrate (cluster=in01-abc)\n" +
+				"└── [teardown] Close Clients\n",
+		},
+		{
 			name: "SerialPlan",
 			snap: task.NodeSnapshot{
 				Name: "migrate",

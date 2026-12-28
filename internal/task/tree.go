@@ -67,7 +67,7 @@ func validateNode(node Node, path string, visited map[Node]string) error {
 
 	switch n := node.(type) {
 	case *SerialNode:
-		return validateChildren(path, n.children, visited)
+		return validateSerial(path, n, visited)
 	case *ParallelNode:
 		return validateChildren(path, n.children, visited)
 	case *LeafNode:
@@ -83,26 +83,50 @@ func validateNode(node Node, path string, visited map[Node]string) error {
 	return nil
 }
 
-func validateChildren(parentPath string, children []Node, visited map[Node]string) error {
-	seen := make(map[string]struct{}, len(children))
-	for i, child := range children {
-		if isNilNode(child) {
-			return fmt.Errorf("task: nil child at index %d under %q", i, parentPath)
-		}
-		cname := child.nodeName()
-		if err := validateName(cname, parentPath); err != nil {
+func validateSerial(parentPath string, n *SerialNode, visited map[Node]string) error {
+	seen := make(map[string]struct{}, len(n.setup)+len(n.children)+len(n.teardown))
+	for i, s := range n.setup {
+		if err := validateChild(parentPath, "setup leaf", i, s, seen, visited); err != nil {
 			return err
 		}
-		if _, dup := seen[cname]; dup {
-			return fmt.Errorf("task: duplicate child name %q under %q", cname, parentPath)
+	}
+	for i, child := range n.children {
+		if err := validateChild(parentPath, "child", i, child, seen, visited); err != nil {
+			return err
 		}
-		seen[cname] = struct{}{}
-
-		if err := validateNode(child, parentPath+"/"+cname, visited); err != nil {
+	}
+	for i, td := range n.teardown {
+		if err := validateChild(parentPath, "teardown leaf", i, td, seen, visited); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateChildren(parentPath string, children []Node, visited map[Node]string) error {
+	seen := make(map[string]struct{}, len(children))
+	for i, child := range children {
+		if err := validateChild(parentPath, "child", i, child, seen, visited); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateChild(parentPath, kindLabel string, i int, child Node, seen map[string]struct{}, visited map[Node]string) error {
+	if isNilNode(child) {
+		return fmt.Errorf("task: nil %s at index %d under %q", kindLabel, i, parentPath)
+	}
+	cname := child.nodeName()
+	if err := validateName(cname, parentPath); err != nil {
+		return err
+	}
+	if _, dup := seen[cname]; dup {
+		return fmt.Errorf("task: duplicate child name %q under %q", cname, parentPath)
+	}
+	seen[cname] = struct{}{}
+
+	return validateNode(child, parentPath+"/"+cname, visited)
 }
 
 func validateName(name, parentPath string) error {
@@ -141,18 +165,7 @@ func isNilExecutor(exec Executor) bool {
 func runNode(ctx context.Context, node Node) bool {
 	switch n := node.(type) {
 	case *SerialNode:
-		for i, child := range n.children {
-			if err := ctx.Err(); err != nil {
-				for _, rest := range n.children[i:] {
-					cancelSubtree(rest, err)
-				}
-				return false
-			}
-			if runNode(ctx, child) {
-				return true
-			}
-		}
-		return false
+		return runSerial(ctx, n)
 
 	case *ParallelNode:
 		if len(n.children) == 0 {
@@ -219,13 +232,66 @@ func runNode(ctx context.Context, node Node) bool {
 	return false
 }
 
+func runSerial(ctx context.Context, n *SerialNode) (failed bool) {
+	if err := ctx.Err(); err != nil {
+		cancelSubtree(n, err)
+		return false
+	}
+
+	if len(n.teardown) > 0 {
+		defer func() {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for _, td := range n.teardown {
+				if runNode(cleanupCtx, td) {
+					failed = true
+				}
+			}
+		}()
+	}
+
+	for i, s := range n.setup {
+		if err := ctx.Err(); err != nil {
+			for _, rest := range n.setup[i:] {
+				cancelLeaf(rest, err)
+			}
+			for _, child := range n.children {
+				cancelSubtree(child, err)
+			}
+			return false
+		}
+		if runNode(ctx, s) {
+			return true
+		}
+	}
+
+	for i, child := range n.children {
+		if err := ctx.Err(); err != nil {
+			for _, rest := range n.children[i:] {
+				cancelSubtree(rest, err)
+			}
+			return false
+		}
+		if runNode(ctx, child) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func cancelSubtree(node Node, err error) {
 	switch n := node.(type) {
 	case *LeafNode:
 		cancelLeaf(n, err)
 	case *SerialNode:
+		for _, s := range n.setup {
+			cancelLeaf(s, err)
+		}
 		for _, child := range n.children {
 			cancelSubtree(child, err)
+		}
+		for _, td := range n.teardown {
+			cancelLeaf(td, err)
 		}
 	case *ParallelNode:
 		for _, child := range n.children {
