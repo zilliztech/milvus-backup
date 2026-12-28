@@ -83,14 +83,11 @@ func (s uploadStage) phase() string {
 	}
 }
 
-type copierFactory func(src, dest storage.Client, opt storage.CopierOpt) (storage.Copier, error)
-
 type uploadTask struct {
 	logger      *zap.Logger
 	src         storage.Client
 	srcPrefix   string
 	concurrency int
-	newCopier   copierFactory
 	staging     task.SlotReader[stagingTarget]
 
 	copied     atomic.Int64
@@ -135,14 +132,10 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 		return fmt.Errorf("migrate: upload %w", err)
 	}
 
-	newCopier := t.newCopier
-	if newCopier == nil {
-		newCopier = storage.NewCopier
-	}
 	// The cloud staging volume uses Zilliz-owned temporary credentials that
 	// cannot read the source bucket, so migration always streams through this
 	// process.
-	cp, err := newCopier(t.src, target.cli, storage.CopierOpt{
+	cp, err := storage.NewCopier(t.src, target.cli, storage.CopierOpt{
 		Mode:        storage.CopyModeStreaming,
 		Concurrency: t.concurrency,
 	})
@@ -247,7 +240,6 @@ type PlanArgs struct {
 	JobIDOut      task.SlotWriter[string]
 
 	newVolumeStorage volumeStorageFactory
-	newCopier        copierFactory
 }
 
 // Plan builds the 3-leaf serial task node (apply-volume -> upload -> start-migrate)
@@ -273,7 +265,6 @@ func Plan(args PlanArgs) task.Node {
 			src:         args.BackupStorage,
 			srcPrefix:   args.BackupDir,
 			concurrency: args.Concurrency,
-			newCopier:   args.newCopier,
 			staging:     staging.Reader(),
 		}),
 		task.Leaf("start-migrate", &startMigrateTask{

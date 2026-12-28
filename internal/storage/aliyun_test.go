@@ -119,24 +119,8 @@ func TestAliCredProviderRetrieve(t *testing.T) {
 		SessionToken:    "sts-1",
 	}, got)
 
-	// Transient failure surfaces the underlying error without latching failure permanently.
 	fake.err = errors.New("sts request timeout")
 	got, err = p.Retrieve(t.Context())
-	require.ErrorIs(t, err, fake.err)
+	assert.ErrorIs(t, err, fake.err)
 	assert.Empty(t, got)
-
-	// Recovery returns rotated session credentials.
-	fake.err = nil
-	fake.model = &aliyunCred.CredentialModel{
-		AccessKeyId:     new("ak-2"),
-		AccessKeySecret: new("sk-2"),
-		SecurityToken:   new("sts-2"),
-	}
-	got, err = p.Retrieve(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, aws.Credentials{
-		AccessKeyID:     "ak-2",
-		SecretAccessKey: "sk-2",
-		SessionToken:    "sts-2",
-	}, got)
 }

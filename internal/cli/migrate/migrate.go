@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -76,15 +75,12 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 		return fmt.Errorf("cmd: read migrate job id: %w", err)
 	}
 
-	writeMigrateCompletion(cmd.OutOrStdout(), o.backupName, o.clusterID, jobID)
-
-	return nil
-}
-
-func writeMigrateCompletion(w io.Writer, backupName, clusterID, jobID string) {
-	fmt.Fprintf(w, "Successfully triggered migration with backup name: %s target cluster: %s \n", backupName, clusterID)
+	w := cmd.OutOrStdout()
+	fmt.Fprintf(w, "Successfully triggered migration with backup name: %s target cluster: %s \n", o.backupName, o.clusterID)
 	fmt.Fprintf(w, "migration job id: %s. \n", jobID)
 	fmt.Fprint(w, "You can check the progress of the migration job in Zilliz Cloud console.\n")
+
+	return nil
 }
 
 func NewCmd(initCfg func() (*cfg.Config, error)) *cobra.Command {

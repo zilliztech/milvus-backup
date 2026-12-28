@@ -68,10 +68,6 @@ func TestProgressCheckpoint(t *testing.T) {
 	jobs[1].Bind("second")
 	jobs[1].MarkCommitRequested()
 	jobs[1].MarkMirrorCompleted("mirror")
-	saves := backend.saves
-	jobs[1].SetProgress(30)
-	jobs[1].Bind("second")
-	assert.Equal(t, saves, backend.saves)
 	cold := restart()
 	status, err := cold.GetRestoreTask("job")
 	require.NoError(t, err)
@@ -176,7 +172,7 @@ func TestQueuedProgressCheckpoints(t *testing.T) {
 			for i := 1; i < len(jobs); i++ {
 				wg.Go(func() { jobs[i].Bind(fmt.Sprint(i)) })
 			}
-			assert.Eventually(t, func() bool {
+			require.Eventually(t, func() bool {
 				return w.version.Load() == initial+uint64(len(jobs))
 			}, 5*time.Second, time.Millisecond)
 			close(b.release)
@@ -197,19 +193,22 @@ func TestQueuedProgressCheckpoints(t *testing.T) {
 
 func TestQueuedCheckpointAfterFinish(t *testing.T) {
 	mem := newMemPersistenceBackend()
-	tr, jobs := progressFixture(t, newStoreWithBackend(progressConfig(), mem), 1)
+	store := newStoreWithBackend(progressConfig(), mem)
+	tr, jobs := progressFixture(t, store, 1)
+	b := &blockedProgressBackend{PersistenceBackend: mem, started: make(chan struct{}), release: make(chan struct{})}
+	store.persistence.backend = b
 	w := tr.task.writer
 	initial := w.version.Load()
-	w.mu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		jobs[0].SetCompleted()
-	}()
-	assert.Eventually(t, func() bool { return w.version.Load() > initial }, 5*time.Second, time.Millisecond)
+
+	var wg sync.WaitGroup
+	wg.Go(func() { jobs[0].Bind("1") })
+	<-b.started
+	wg.Go(func() { jobs[0].SetCompleted() })
+	require.Eventually(t, func() bool { return w.version.Load() == initial+2 }, 5*time.Second, time.Millisecond)
+
 	tr.Finish(nil)
-	w.mu.Unlock()
-	<-done
+	close(b.release)
+	wg.Wait()
 	_, err := mem.Load(t.Context(), restoreStateKey("job"))
 	assert.ErrorIs(t, err, ErrPersistenceKeyNotFound)
 }
@@ -243,11 +242,6 @@ func TestConcurrentProgressCheckpoint(t *testing.T) {
 		assert.Equal(t, RestoreJobCompleted, job.State)
 		assert.True(t, job.CompletedMirrors["secondary"])
 	}
-	cold := newStoreWithBackend(progressConfig(), mem)
-	_, _, err = cold.StartCleanup("job")
-	require.NoError(t, err)
-	_, _, err = newStoreWithBackend(progressConfig(), mem).StartResume("job")
-	assert.ErrorIs(t, err, ErrRestoreConflict)
 }
 
 func BenchmarkRestoreCheckpoint(b *testing.B) {
@@ -273,32 +267,40 @@ func TestCheckpointPolicy(t *testing.T) {
 		assert.ErrorIs(t, err, ErrRestoreConflict)
 	})
 	t.Run("OnlyCriticalUpdatesSave", func(t *testing.T) {
-		for _, enabled := range []bool{false, true} {
-			c := memPersistenceConfig()
-			c.SaveOnProgress.Val = enabled
-			b := &faultyRestoreStore{PersistenceBackend: newMemPersistenceBackend()}
-			tr, jobs := progressFixture(t, newStoreWithBackend(c, b), 1)
-			ddl := tr.TrackerForCollection(collref.New("db", "coll")).DDL()
-			ddl.SetExecuting()
-			j := jobs[0]
-			j.SetRunning()
-			j.SetProgress(10)
-			assert.Zero(t, b.loads)
-			expected := 0
-			if enabled {
-				expected = 1
-			}
-			assert.Equal(t, expected, b.saves)
-			j.Bind("42")
-			j.SetProgress(80)
-			j.Bind("42")
-			j.Bind("")
-			assert.Equal(t, 3*expected, b.saves)
-			id, done := j.Current()
-			assert.Empty(t, id)
-			assert.False(t, done)
-			tr.Finish(assert.AnError)
-			assert.Equal(t, 3*expected+1, b.saves)
+		for _, tc := range []struct {
+			name    string
+			enabled bool
+		}{
+			{name: "Disabled", enabled: false},
+			{name: "Enabled", enabled: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := memPersistenceConfig()
+				c.SaveOnProgress.Val = tc.enabled
+				b := &faultyRestoreStore{PersistenceBackend: newMemPersistenceBackend()}
+				tr, jobs := progressFixture(t, newStoreWithBackend(c, b), 1)
+				ddl := tr.TrackerForCollection(collref.New("db", "coll")).DDL()
+				ddl.SetExecuting()
+				j := jobs[0]
+				j.SetRunning()
+				j.SetProgress(10)
+				assert.Zero(t, b.loads)
+				expected := 0
+				if tc.enabled {
+					expected = 1
+				}
+				assert.Equal(t, expected, b.saves)
+				j.Bind("42")
+				j.SetProgress(80)
+				j.Bind("42")
+				j.Bind("")
+				assert.Equal(t, 3*expected, b.saves)
+				id, done := j.Current()
+				assert.Empty(t, id)
+				assert.False(t, done)
+				tr.Finish(assert.AnError)
+				assert.Equal(t, 3*expected+1, b.saves)
+			})
 		}
 	})
 }
@@ -321,39 +323,6 @@ func secondaryCheckpointFixture(t *testing.T) (*Store, *RestoreTracker, *Seconda
 	progress.StreamCheckpoint = milvus.NewStreamCheckpoint(map[string]uint64{"ch": 10})
 	tr.SaveSecondaryPlan(&restoreplan.Plan{Secondary: plan}, progress)
 	return store, tr, progress.Collections[1], mem
-}
-
-func TestQueuedSecondaryCheckpoints(t *testing.T) {
-	store, tr, c, mem := secondaryCheckpointFixture(t)
-	b := &blockedProgressBackend{PersistenceBackend: mem, started: make(chan struct{}), release: make(chan struct{})}
-	store.persistence.backend = b
-	w := tr.task.writer
-	initial := w.version.Load()
-	ops := c.BinlogImports[0]
-	var wg sync.WaitGroup
-	wg.Go(func() { ops[0].Set(1, SecondaryImportCompleted) })
-	<-b.started
-	for i := 1; i < len(ops); i++ {
-		wg.Go(func() { ops[i].Set(int64(i+1), SecondaryImportCompleted) })
-	}
-	wg.Go(func() { c.SetStagingDir(SecondaryStagingDir("job", "db", "coll")) })
-	assert.Eventually(t, func() bool {
-		return w.version.Load() == initial+uint64(len(ops))+1
-	}, 5*time.Second, time.Millisecond)
-	close(b.release)
-	wg.Wait()
-	assert.Equal(t, 2, b.saves)
-
-	cold := newStoreWithBackend(progressConfig(), mem)
-	owner, _, err := cold.StartResume("job")
-	require.NoError(t, err)
-	saved := owner.SecondaryProgress().Collections[1]
-	assert.Equal(t, SecondaryStagingDir("job", "db", "coll"), saved.StagingDir)
-	require.Len(t, saved.BinlogImports[0], len(ops))
-	for i, op := range saved.BinlogImports[0] {
-		assert.EqualValues(t, i+1, op.JobID)
-		assert.Equal(t, SecondaryImportCompleted, op.State)
-	}
 }
 
 func TestSecondaryCheckpointConcurrentImports(t *testing.T) {

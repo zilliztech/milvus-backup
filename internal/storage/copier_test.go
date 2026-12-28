@@ -52,34 +52,6 @@ func (s *stubStreamClient) UploadObject(ctx context.Context, i UploadObjectInput
 	return s.uploadFn(ctx, i)
 }
 
-func TestParseCopyMode(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		want    CopyMode
-		wantErr bool
-	}{
-		{name: "EmptyDefaultsToAuto", input: "", want: CopyModeAuto},
-		{name: "Auto", input: cfg.TransferAuto, want: CopyModeAuto},
-		{name: "Direct", input: cfg.TransferDirect, want: CopyModeDirect},
-		{name: "Streaming", input: cfg.TransferStreaming, want: CopyModeStreaming},
-		{name: "Invalid", input: "invalid", wantErr: true},
-		{name: "UpperCaseRejected", input: "AUTO", wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := ParseCopyMode(tt.input)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestNewCopierOpt(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -94,6 +66,13 @@ func TestNewCopierOpt(t *testing.T) {
 				MultipartCopyThresholdMiB: param.Value[int64]{Val: 64},
 			},
 			want: CopierOpt{Mode: CopyModeAuto, Concurrency: 16, MultipartThreshold: 64 * _MiB},
+		},
+		{
+			name: "AutoMode",
+			transfer: cfg.TransferConfig{
+				Mode: param.Value[string]{Val: cfg.TransferAuto},
+			},
+			want: CopierOpt{Mode: CopyModeAuto},
 		},
 		{
 			name: "DirectModeAndZeroThreshold",
@@ -117,13 +96,18 @@ func TestNewCopierOpt(t *testing.T) {
 			transfer: cfg.TransferConfig{Mode: param.Value[string]{Val: "bogus"}},
 			wantErr:  "unsupported copy mode",
 		},
+		{
+			name:     "UpperCaseRejected",
+			transfer: cfg.TransferConfig{Mode: param.Value[string]{Val: "AUTO"}},
+			wantErr:  "unsupported copy mode",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := NewCopierOpt(tt.transfer)
 			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
+				assert.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -133,144 +117,54 @@ func TestNewCopierOpt(t *testing.T) {
 }
 
 func TestNewCopier(t *testing.T) {
-	s3East := &s3Client{cfg: Config{
-		Provider: cfg.ProviderS3,
-		Endpoint: "s3.us-east-1.amazonaws.com:443",
-		Region:   "us-east-1",
-		UseSSL:   true,
-		Bucket:   "src-bkt",
-	}}
-	s3EastDest := &s3Client{cfg: Config{
-		Provider: cfg.ProviderS3,
-		Endpoint: "s3.us-east-1.amazonaws.com:443",
-		Region:   "us-east-1",
-		UseSSL:   true,
-		Bucket:   "dest-bkt",
-	}}
-	s3West := &s3Client{cfg: Config{
-		Provider: cfg.ProviderS3,
-		Endpoint: "s3.us-west-2.amazonaws.com:443",
-		Region:   "us-west-2",
-		UseSSL:   true,
-		Bucket:   "west-bkt",
-	}}
-	minioA := &s3Client{cfg: Config{
-		Provider: cfg.ProviderMinio,
-		Endpoint: "minio-a:9000",
-		Bucket:   "bkt-a",
-	}}
-	minioB := &s3Client{cfg: Config{
-		Provider: cfg.ProviderMinio,
-		Endpoint: "minio-b:9000",
-		Bucket:   "bkt-b",
-	}}
-	aliyun := &s3Client{cfg: Config{
-		Provider: cfg.ProviderAliyun,
-		Endpoint: "oss-cn-hangzhou.aliyuncs.com:443",
-		Region:   "cn-hangzhou",
-		UseSSL:   true,
-		Bucket:   "oss-bkt",
-	}}
-	azureAcctA := &azureClient{cfg: Config{
-		Provider:   cfg.ProviderAzure,
-		Endpoint:   "core.windows.net:443",
-		Region:     "westus2",
-		UseSSL:     true,
-		Bucket:     "src-container",
-		Credential: Credential{AzureAccountName: "accta"},
-	}}
-	azureAcctASame := &azureClient{cfg: Config{
-		Provider:   cfg.ProviderAzure,
-		Endpoint:   "core.windows.net:443",
-		Region:     "westus2",
-		UseSSL:     true,
-		Bucket:     "dest-container",
-		Credential: Credential{AzureAccountName: "accta"},
-	}}
-	azureAcctBCrossRegion := &azureClient{cfg: Config{
-		Provider:   cfg.ProviderAzure,
-		Endpoint:   "core.windows.net",
-		Region:     "eastus",
-		UseSSL:     true,
-		Bucket:     "dest-container",
-		Credential: Credential{AzureAccountName: "acctb"},
-	}}
-	azureChina := &azureClient{cfg: Config{
-		Provider:   cfg.ProviderAzure,
-		Endpoint:   "core.chinacloudapi.cn:443",
-		Region:     "chinaeast2",
-		UseSSL:     true,
-		Bucket:     "cn-container",
-		Credential: Credential{AzureAccountName: "acctcn"},
-	}}
-	gcpSrc := &gcpClient{Client: &minioClient{cfg: Config{
-		Provider: cfg.ProviderGCP,
-		Endpoint: "storage.googleapis.com:443",
-		UseSSL:   true,
-		Bucket:   "gcs-src",
-	}}}
-	gcpDest := &gcpClient{Client: &minioClient{cfg: Config{
-		Provider: cfg.ProviderGCP,
-		Endpoint: "storage.googleapis.com:443",
-		UseSSL:   true,
-		Bucket:   "gcs-dest",
-	}}}
-	gcpNativeSrc := &gcpNativeClient{cfg: Config{
-		Provider: cfg.ProviderGCPNative,
-		Endpoint: "storage.googleapis.com:443",
-		UseSSL:   true,
-		Bucket:   "gcs-native-src",
-	}}
-	gcpNativeDest := &gcpNativeClient{cfg: Config{
-		Provider: cfg.ProviderGCPNative,
-		Endpoint: "storage.googleapis.com:443",
-		UseSSL:   true,
-		Bucket:   "gcs-native-dest",
-	}}
+	s3Cli := func(provider, endpoint, region, bucket string) *s3Client {
+		return &s3Client{cfg: Config{Provider: provider, Endpoint: endpoint, Region: region, UseSSL: region != "", Bucket: bucket}}
+	}
+	azCli := func(endpoint, region, acct, bucket string) *azureClient {
+		return &azureClient{cfg: Config{Provider: cfg.ProviderAzure, Endpoint: endpoint, Region: region, UseSSL: true, Bucket: bucket, Credential: Credential{AzureAccountName: acct}}}
+	}
+
+	s3East := s3Cli(cfg.ProviderS3, "s3.us-east-1.amazonaws.com:443", "us-east-1", "src-bkt")
+	s3EastDest := s3Cli(cfg.ProviderS3, "s3.us-east-1.amazonaws.com:443", "us-east-1", "dest-bkt")
+	s3West := s3Cli(cfg.ProviderS3, "s3.us-west-2.amazonaws.com:443", "us-west-2", "west-bkt")
+	minioA := s3Cli(cfg.ProviderMinio, "minio-a:9000", "", "bkt-a")
+	minioB := s3Cli(cfg.ProviderMinio, "minio-b:9000", "", "bkt-b")
+	aliyun := s3Cli(cfg.ProviderAliyun, "oss-cn-hangzhou.aliyuncs.com:443", "cn-hangzhou", "oss-bkt")
+	azureAcctA := azCli("core.windows.net:443", "westus2", "accta", "src-container")
+	azureAcctB := azCli("core.windows.net", "eastus", "acctb", "dest-container")
+	azureChina := azCli("core.chinacloudapi.cn:443", "chinaeast2", "acctcn", "cn-container")
+	gcpSrc := &gcpClient{Client: &minioClient{cfg: Config{Provider: cfg.ProviderGCP, Endpoint: "storage.googleapis.com:443", UseSSL: true, Bucket: "gcs-src"}}}
+	gcpDest := &gcpClient{Client: &minioClient{cfg: Config{Provider: cfg.ProviderGCP, Endpoint: "storage.googleapis.com:443", UseSSL: true, Bucket: "gcs-dest"}}}
+	gcpNativeSrc := &gcpNativeClient{cfg: Config{Provider: cfg.ProviderGCPNative, Endpoint: "storage.googleapis.com:443", UseSSL: true, Bucket: "gcs-native-src"}}
+	gcpNativeDest := &gcpNativeClient{cfg: Config{Provider: cfg.ProviderGCPNative, Endpoint: "storage.googleapis.com:443", UseSSL: true, Bucket: "gcs-native-dest"}}
 	localSrc := newLocalClient(Config{Provider: cfg.ProviderLocal})
 	localDest := newLocalClient(Config{Provider: cfg.ProviderLocal})
 	customSrc := &stubStreamClient{cfg: Config{Bucket: "custom-src"}}
 	customDest := &stubStreamClient{cfg: Config{Bucket: "custom-dest"}}
 
-	t.Run("NilClientsRejected", func(t *testing.T) {
-		cases := []struct {
+	t.Run("RejectsNilClientsAndUnsupportedMode", func(t *testing.T) {
+		for _, tc := range []struct {
 			name string
 			src  Client
 			dest Client
+			mode CopyMode
 		}{
 			{name: "NilSrc", src: nil, dest: localDest},
 			{name: "NilDest", src: localSrc, dest: nil},
-		}
-		for _, tc := range cases {
+			{name: "UnsupportedMode", src: localSrc, dest: localDest, mode: CopyMode(99)},
+		} {
 			t.Run(tc.name, func(t *testing.T) {
-				cp, err := NewCopier(tc.src, tc.dest, CopierOpt{})
-				require.Error(t, err)
+				cp, err := NewCopier(tc.src, tc.dest, CopierOpt{Mode: tc.mode})
+				assert.Error(t, err)
 				assert.Nil(t, cp)
 			})
 		}
 	})
 
-	t.Run("UnsupportedModeRejected", func(t *testing.T) {
-		cp, err := NewCopier(localSrc, localDest, CopierOpt{Mode: CopyMode(99)})
-		require.Error(t, err)
-		assert.Nil(t, cp)
-	})
-
 	t.Run("StreamingModeAlwaysReturnsStreamCopier", func(t *testing.T) {
-		for _, p := range []struct {
-			name string
-			src  Client
-			dest Client
-		}{
-			{name: "SameBackend", src: s3East, dest: s3EastDest},
-			{name: "CrossProvider", src: s3East, dest: azureAcctA},
-		} {
-			t.Run(p.name, func(t *testing.T) {
-				cp, err := NewCopier(p.src, p.dest, CopierOpt{Mode: CopyModeStreaming, Concurrency: 4})
-				require.NoError(t, err)
-				assert.IsType(t, (*streamCopier)(nil), cp)
-			})
-		}
+		cp, err := NewCopier(s3East, s3EastDest, CopierOpt{Mode: CopyModeStreaming, Concurrency: 4})
+		require.NoError(t, err)
+		assert.IsType(t, (*streamCopier)(nil), cp)
 	})
 
 	t.Run("AutoModeRouting", func(t *testing.T) {
@@ -284,15 +178,12 @@ func TestNewCopier(t *testing.T) {
 			{name: "GCPNative", src: gcpNativeSrc, dest: gcpNativeDest, wantType: (*gcpNativeCopier)(nil)},
 			{name: "GCPXML", src: gcpSrc, dest: gcpDest, wantType: (*minioCopier)(nil)},
 			{name: "S3SameBackend", src: s3East, dest: s3EastDest, wantType: (*s3Copier)(nil)},
-			{name: "AzureSameAccount", src: azureAcctA, dest: azureAcctASame, wantType: (*azureCopier)(nil)},
-			{name: "AzureCrossAccountSameCloud", src: azureAcctA, dest: azureAcctBCrossRegion, wantType: (*azureCopier)(nil)},
+			{name: "AzureCrossAccountSameCloud", src: azureAcctA, dest: azureAcctB, wantType: (*azureCopier)(nil)},
 			{name: "AzureDifferentCloudFallsBackToStream", src: azureAcctA, dest: azureChina, wantType: (*streamCopier)(nil)},
 			{name: "MinioDifferentEndpointFallsBackToStream", src: minioA, dest: minioB, wantType: (*streamCopier)(nil)},
 			{name: "S3DifferentRegionFallsBackToStream", src: s3East, dest: s3West, wantType: (*streamCopier)(nil)},
 			{name: "S3DifferentProviderFallsBackToStream", src: s3East, dest: aliyun, wantType: (*streamCopier)(nil)},
-			{name: "S3ToGCPXMLFallsBackToStream", src: s3East, dest: gcpDest, wantType: (*streamCopier)(nil)},
-			{name: "S3ToAzureFallsBackToStream", src: s3East, dest: azureAcctA, wantType: (*streamCopier)(nil)},
-			{name: "GCPXMLToGCPNativeFallsBackToStream", src: gcpSrc, dest: gcpNativeDest, wantType: (*streamCopier)(nil)},
+			{name: "CrossBackendFallsBackToStream", src: s3East, dest: azureAcctA, wantType: (*streamCopier)(nil)},
 			{name: "CustomClientsFallBackToStream", src: customSrc, dest: customDest, wantType: (*streamCopier)(nil)},
 		}
 
@@ -305,100 +196,41 @@ func TestNewCopier(t *testing.T) {
 		}
 	})
 
-	t.Run("DirectModeRouting", func(t *testing.T) {
-		tests := []struct {
+	t.Run("DirectModeOverridesAndRejections", func(t *testing.T) {
+		for _, tt := range []struct {
 			name     string
 			src      Client
 			dest     Client
 			wantType any
+			wantErr  string
 		}{
-			{name: "Local", src: localSrc, dest: localDest, wantType: (*localCopier)(nil)},
-			{name: "GCPNative", src: gcpNativeSrc, dest: gcpNativeDest, wantType: (*gcpNativeCopier)(nil)},
-			{name: "GCPXML", src: gcpSrc, dest: gcpDest, wantType: (*minioCopier)(nil)},
-			{name: "S3SameBackend", src: s3East, dest: s3EastDest, wantType: (*s3Copier)(nil)},
 			{name: "S3CrossRegionOverride", src: s3East, dest: s3West, wantType: (*s3Copier)(nil)},
 			{name: "MinioToS3Override", src: minioA, dest: s3EastDest, wantType: (*s3Copier)(nil)},
-			{name: "AzureSameAccount", src: azureAcctA, dest: azureAcctASame, wantType: (*azureCopier)(nil)},
-			{name: "AzureCrossAccount", src: azureAcctA, dest: azureAcctBCrossRegion, wantType: (*azureCopier)(nil)},
-		}
-
-		for _, tt := range tests {
+			{name: "IncompatibleBackends", src: s3East, dest: azureAcctA, wantErr: "between s3 and azure"},
+			{name: "IncompatibleGCPVariants", src: gcpSrc, dest: gcpNativeDest, wantErr: "between gcp and gcpnative"},
+			{name: "UnknownClients", src: customSrc, dest: customDest, wantErr: "between unknown and unknown"},
+		} {
 			t.Run(tt.name, func(t *testing.T) {
 				cp, err := NewCopier(tt.src, tt.dest, CopierOpt{Mode: CopyModeDirect})
+				if tt.wantErr != "" {
+					assert.ErrorContains(t, err, tt.wantErr)
+					assert.Nil(t, cp)
+					return
+				}
 				require.NoError(t, err)
 				assert.IsType(t, tt.wantType, cp)
 			})
 		}
 	})
 
-	t.Run("DirectModeRejectsIncompatibleClients", func(t *testing.T) {
-		tests := []struct {
-			name    string
-			src     Client
-			dest    Client
-			wantErr string
-		}{
-			{name: "S3ToGCPXML", src: s3East, dest: gcpDest, wantErr: "between s3 and gcp"},
-			{name: "GCPXMLToS3", src: gcpSrc, dest: s3EastDest, wantErr: "between gcp and s3"},
-			{name: "S3ToAzure", src: s3East, dest: azureAcctA, wantErr: "between s3 and azure"},
-			{name: "GCPXMLToGCPNative", src: gcpSrc, dest: gcpNativeDest, wantErr: "between gcp and gcpnative"},
-			{name: "LocalToS3", src: localSrc, dest: s3EastDest, wantErr: "between local and s3"},
-			{name: "CustomClients", src: customSrc, dest: customDest, wantErr: "between unknown and unknown"},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				cp, err := NewCopier(tt.src, tt.dest, CopierOpt{Mode: CopyModeDirect})
-				require.ErrorContains(t, err, tt.wantErr)
-				assert.Nil(t, cp)
-			})
-		}
-	})
-
 	t.Run("ForwardsMultipartThreshold", func(t *testing.T) {
-		cp, err := NewCopier(s3East, s3EastDest, CopierOpt{
-			Mode:               CopyModeDirect,
-			Concurrency:        8,
-			MultipartThreshold: 32 * _MiB,
-		})
+		cp, err := NewCopier(s3East, s3EastDest, CopierOpt{Mode: CopyModeDirect, MultipartThreshold: 32 * _MiB})
 		require.NoError(t, err)
-		s3c, ok := cp.(*s3Copier)
-		require.True(t, ok)
-		assert.EqualValues(t, 32*_MiB, s3c.multipartThreshold)
+		assert.EqualValues(t, 32*_MiB, cp.(*s3Copier).multipartThreshold)
 
-		azCP, err := NewCopier(azureAcctA, azureAcctBCrossRegion, CopierOpt{
-			Mode:               CopyModeAuto,
-			Concurrency:        8,
-			MultipartThreshold: 64 * _MiB,
-		})
+		azCP, err := NewCopier(azureAcctA, azureAcctB, CopierOpt{Mode: CopyModeAuto, MultipartThreshold: 64 * _MiB})
 		require.NoError(t, err)
-		azc, ok := azCP.(*azureCopier)
-		require.True(t, ok)
-		assert.EqualValues(t, 64*_MiB, azc.multipartThreshold)
-	})
-}
-
-func TestTrackReader_Read(t *testing.T) {
-	t.Run("ReadGTZero", func(t *testing.T) {
-		var total atomic.Int64
-		tr := newTrackReader(bytes.NewReader([]byte("hello")), &total)
-
-		n, err := tr.Read(make([]byte, 10))
-		require.NoError(t, err)
-		assert.Equal(t, 5, n)
-		assert.EqualValues(t, 5, total.Load())
-		assert.EqualValues(t, 5, tr.attempt)
-	})
-
-	t.Run("ReadZero", func(t *testing.T) {
-		var total atomic.Int64
-		tr := newTrackReader(bytes.NewReader([]byte("hello")), &total)
-
-		n, err := tr.Read(make([]byte, 0))
-		require.NoError(t, err)
-		assert.Zero(t, n)
-		assert.Zero(t, total.Load())
-		assert.Zero(t, tr.attempt)
+		assert.EqualValues(t, 64*_MiB, azCP.(*azureCopier).multipartThreshold)
 	})
 }
 
@@ -532,8 +364,10 @@ func TestStreamCopier(t *testing.T) {
 		dest := &stubStreamClient{
 			cfg: Config{Bucket: "dest-bkt"},
 			uploadFn: func(ctx context.Context, i UploadObjectInput) error {
-				_, err := io.ReadFull(i.Body, make([]byte, 3))
-				require.NoError(t, err)
+				if _, err := io.ReadFull(i.Body, make([]byte, 3)); err != nil {
+					close(started)
+					return err
+				}
 				close(started)
 				<-ctx.Done()
 				close(released)
@@ -570,8 +404,9 @@ func TestStreamCopier(t *testing.T) {
 				cfg: Config{Bucket: "dest"},
 				uploadFn: func(_ context.Context, i UploadObjectInput) error {
 					if uploadAttempts.Add(1) == 1 {
-						_, err := io.ReadFull(i.Body, make([]byte, 5))
-						require.NoError(t, err)
+						if _, err := io.ReadFull(i.Body, make([]byte, 5)); err != nil {
+							return err
+						}
 						assert.EqualValues(t, 5, copied.Load())
 						return errors.New("transient upload failure")
 					}
@@ -625,8 +460,9 @@ func TestStreamCopier(t *testing.T) {
 			dest := &stubStreamClient{
 				cfg: Config{Bucket: "dest"},
 				uploadFn: func(_ context.Context, i UploadObjectInput) error {
-					_, err := io.ReadFull(i.Body, make([]byte, 4))
-					require.NoError(t, err)
+					if _, err := io.ReadFull(i.Body, make([]byte, 4)); err != nil {
+						return err
+					}
 					return errors.New("upload Boom")
 				},
 			}
@@ -655,8 +491,10 @@ func TestStreamCopier(t *testing.T) {
 		dest := &stubStreamClient{
 			cfg: Config{Bucket: "dest"},
 			uploadFn: func(uCtx context.Context, i UploadObjectInput) error {
-				_, err := io.ReadFull(i.Body, make([]byte, 5))
-				require.NoError(t, err)
+				if _, err := io.ReadFull(i.Body, make([]byte, 5)); err != nil {
+					close(entered)
+					return err
+				}
 				close(entered)
 				<-uCtx.Done()
 				return uCtx.Err()

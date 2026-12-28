@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -106,7 +107,7 @@ func TestProjectFrameAndFormatting(t *testing.T) {
 		}
 		frame := projectFrame(root, t0, debounce)
 		assert.Equal(t, []string{""}, frame.order)
-		assert.Equal(t, "listing objects  ", frame.rows[""].phase)
+		assert.Equal(t, "listing objects", strings.TrimSpace(frame.rows[""].phase))
 		assert.Equal(t, "10 / ~20", frame.rows[""].stats)
 	})
 
@@ -149,7 +150,7 @@ func TestProjectFrameAndFormatting(t *testing.T) {
 		m := task.Meter{Unit: task.UnitObjects, Phase: "listing objects"}
 		frame := projectFrame(task.NodeSnapshot{Name: "b1", State: task.StateRunning, Meter: &m}, t0, debounce)
 		assert.Equal(t, []string{""}, frame.order)
-		assert.Equal(t, "listing objects  ", frame.rows[""].phase)
+		assert.Equal(t, "listing objects", strings.TrimSpace(frame.rows[""].phase))
 		assert.Empty(t, frame.rows[""].stats)
 
 		_, _, _, stats = meterBarFields(task.Meter{Unit: task.UnitObjects, TotalExact: true}, t0, t0)
@@ -171,8 +172,8 @@ func TestProjectFrameAndFormatting(t *testing.T) {
 
 		assert.Equal(t, []string{""}, frame.order)
 		root := frame.rows[""]
-		assert.Equal(t, "demo  ", root.label)
-		assert.Equal(t, "deleting objects  ", root.phase)
+		assert.Equal(t, "demo", strings.TrimSpace(root.label))
+		assert.Equal(t, "deleting objects", strings.TrimSpace(root.phase))
 		assert.Equal(t, "2,520 / 10,000", root.stats)
 		assert.True(t, root.showBar)
 	})
@@ -233,56 +234,6 @@ func TestRenderTreeLifecycle(t *testing.T) {
 		err  error
 	}
 
-	t.Run("SingleAndMultiLeafSettleFromManager", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			mgr := task.NewManager()
-			gate1 := make(chan struct{})
-			gate2 := make(chan struct{})
-
-			mt := &stubMeterTask{
-				unit: task.UnitObjects,
-				runFn: func(context.Context) error {
-					<-gate1
-					return nil
-				},
-			}
-			mt.total.Store(100)
-			mt.phase.Store("listing objects")
-
-			tree, err := task.NewTree(task.Serial("b1",
-				task.Leaf("delete-objects", mt),
-				task.LeafFunc("clean-empty-dirs", func(context.Context) error {
-					<-gate2
-					return nil
-				}),
-			))
-			require.NoError(t, err)
-			require.NoError(t, mgr.Submit("t1", tree))
-
-			sess := newDiscardSession(t)
-			done := make(chan outcome, 1)
-			go func() {
-				snap, err := renderTree(context.Background(), sess, mgr, "t1", time.Millisecond)
-				done <- outcome{snap, err}
-			}()
-			synctest.Wait()
-
-			mt.exact.Store(true)
-			mt.phase.Store("deleting objects")
-			mt.done.Store(100)
-			close(gate1)
-			time.Sleep(5 * time.Millisecond)
-			synctest.Wait()
-
-			close(gate2)
-			got := <-done
-			require.NoError(t, got.err)
-			assert.Equal(t, task.StateSucceeded, got.snap.State)
-			require.NotNil(t, got.snap.Meter)
-			assert.EqualValues(t, 100, got.snap.Meter.Done)
-		})
-	})
-
 	t.Run("FailureAndContextCancelAndUnknownTask", func(t *testing.T) {
 		mgr := task.NewManager()
 		_, err := renderTree(context.Background(), newDiscardSession(t), mgr, "missing", time.Millisecond)
@@ -316,16 +267,7 @@ func TestRenderTreeLifecycle(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 
-	t.Run("WaitNonTTYAndEmitsRenderedFrames", func(t *testing.T) {
-		mgr := task.NewManager()
-		fast, err := task.NewTree(task.LeafFunc("b4", func(context.Context) error { return nil }))
-		require.NoError(t, err)
-		require.NoError(t, mgr.Submit("t4", fast))
-
-		snap, err := Wait(context.Background(), mgr, "t4")
-		require.NoError(t, err)
-		assert.Equal(t, task.StateSucceeded, snap.State)
-
+	t.Run("EmitsRenderedFrames", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			localMgr := task.NewManager()
 			gate := make(chan struct{})

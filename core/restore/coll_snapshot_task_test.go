@@ -14,9 +14,11 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/restoreplan"
 	"github.com/zilliztech/milvus-backup/internal/snapshotsource"
 )
 
@@ -383,4 +385,55 @@ func TestSnapshotSubmitWithoutIDDoesNotRepeatCleanup(t *testing.T) {
 	require.ErrorIs(t, task.Execute(t.Context()), assert.AnError)
 	expectSnapshotSuccess(cli)
 	require.NoError(t, task.Execute(t.Context()))
+}
+
+// After cleanup the failed job ID must stay cleared even when the
+// replacement submission loses its reply. A later Resume must not drop again.
+func TestSnapshotReplacementDoesNotRepeatDrop(t *testing.T) {
+	cases := []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "Default", enabled: false},
+		{name: "SaveOnProgress", enabled: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := milvus.NewMockGrpc(t)
+			task, _ := newTestCollSnapshotTask(t, cli, true)
+			task.enableResume = true
+			c := cfg.New().Restore.Persistence
+			c.Storage.Provider.Val = cfg.ProviderLocal
+			c.Enabled.Val = true
+			c.SaveOnProgress.Val = tc.enabled
+			c.Storage.RootPath.Val = t.TempDir()
+			cold := func() *jobstate.Store {
+				s := jobstate.NewStore()
+				s.ConfigurePersistence(c)
+				return s
+			}
+			tr, err := cold().AddRestoreTask("job", true)
+			require.NoError(t, err)
+			require.True(t, tr.Start())
+			task.tracker = tr.NewCollTracker(task.target, 10).NewSnapshotRestoreJob(10)
+			tr.SavePlan(&restoreplan.Plan{Strategy: restoreplan.StrategyRestoreSnap, Option: restoreplan.Option{EnableResume: true, DropExistCollection: true}, Collections: []restoreplan.Collection{{Target: task.target, Metadata: task.collBackup}}})
+			task.tracker.Bind("9000")
+			task.tracker.MarkSnapshotTargetPrepared()
+			tr.Finish(assert.AnError)
+			cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9000)).Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotFailed}, nil)
+			cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil)
+			cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil)
+			cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(0), assert.AnError)
+			for range 2 {
+				tr, _, err := cold().StartResume("job")
+				require.NoError(t, err)
+				task.tracker = tr.TrackerForCollection(task.target).TrackerForSingleJob()
+				err = task.Execute(t.Context())
+				require.Error(t, err)
+				tr.Finish(err)
+			}
+			cli.AssertNumberOfCalls(t, "DropCollection", 1)
+			cli.AssertNumberOfCalls(t, "RestoreExternalSnapshot", 2)
+		})
+	}
 }

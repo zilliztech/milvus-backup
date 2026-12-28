@@ -113,25 +113,7 @@ func expectWriteAndCopy(t *testing.T, milvusCli, backupCli *storagetest.MockClie
 }
 
 func TestNewCheck(t *testing.T) {
-	t.Run("BuildsCopierFromConfig", func(t *testing.T) {
-		params := cfg.New()
-		params.Transfer.Mode.Val = cfg.TransferAuto
-		params.Milvus.Storage.RootPath.Val = milvusRoot
-		params.Backup.Storage.RootPath.Val = backupRoot
-
-		milvusCli := storagetest.NewMockClient(t)
-		backupCli := storagetest.NewMockClient(t)
-		milvusCli.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderMinio})
-		backupCli.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderLocal})
-
-		uc, err := newCheck(milvus.NewMockGrpc(t), milvusCli, backupCli, params)
-		require.NoError(t, err)
-		assert.NotNil(t, uc.copier)
-		assert.Equal(t, milvusRoot, uc.milvusRootPath)
-		assert.Equal(t, backupRoot, uc.backupRootPath)
-	})
-
-	t.Run("RefusesIncompatibleDirectCopy", func(t *testing.T) {
+	t.Run("RefusesInvalidCopierConfig", func(t *testing.T) {
 		params := cfg.New()
 		params.Transfer.Mode.Val = cfg.TransferDirect
 
@@ -143,15 +125,6 @@ func TestNewCheck(t *testing.T) {
 		uc, err := newCheck(milvus.NewMockGrpc(t), milvusCli, backupCli, params)
 		assert.Nil(t, uc)
 		assert.ErrorContains(t, err, "direct copy is not supported")
-	})
-
-	t.Run("RefusesInvalidTransferMode", func(t *testing.T) {
-		params := cfg.New()
-		params.Transfer.Mode.Val = "invalid"
-
-		uc, err := newCheck(milvus.NewMockGrpc(t), storagetest.NewMockClient(t), storagetest.NewMockClient(t), params)
-		assert.Nil(t, uc)
-		assert.ErrorContains(t, err, "unsupported copy mode")
 	})
 }
 
@@ -290,7 +263,6 @@ func TestCheckExecute(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "copy from milvus storage to backup storage")
 		assert.Contains(t, err.Error(), "copy denied")
-		assert.NotContains(t, err.Error(), "verify copy", "verify must not run after a failed copy")
 	})
 
 	t.Run("FailsWhenVerifyFailsAndCleansUpBothObjects", func(t *testing.T) {

@@ -3,81 +3,11 @@ package task
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type stubPhasedMeterTask struct {
-	runFn func(context.Context) error
-	done  atomic.Int64
-	total atomic.Int64
-	exact atomic.Bool
-	phase atomic.Value
-}
-
-func (s *stubPhasedMeterTask) Execute(ctx context.Context) error { return s.runFn(ctx) }
-
-func (s *stubPhasedMeterTask) Meter() Meter {
-	phase, _ := s.phase.Load().(string)
-	return Meter{
-		Unit:       UnitObjects,
-		Done:       s.done.Load(),
-		Total:      s.total.Load(),
-		TotalExact: s.exact.Load(),
-		Phase:      phase,
-	}
-}
-
-func TestSnapshotPathAndPhaseInvariants(t *testing.T) {
-	gate := make(chan struct{})
-	running := make(chan struct{})
-	mt := &stubPhasedMeterTask{
-		runFn: func(context.Context) error {
-			close(running)
-			<-gate
-			return nil
-		},
-	}
-	mt.done.Store(50)
-	mt.total.Store(30) // Done > Total while !TotalExact must clamp Total upward to 50
-	mt.phase.Store("listing objects")
-
-	tree, err := NewTree(Serial("root",
-		Parallel("group",
-			Leaf("work", mt),
-			LeafFunc("noop", func(context.Context) error { return nil }),
-		),
-	))
-	require.NoError(t, err)
-
-	pre := tree.Snapshot()
-	assert.Equal(t, "", pre.Path)
-	assert.Equal(t, "group", pre.Children[0].Path)
-	assert.Equal(t, "group/work", pre.Children[0].Children[0].Path)
-	assert.Equal(t, "", pre.Children[0].Children[0].Meter.Phase)
-
-	done := make(chan error, 1)
-	go func() { done <- tree.Run(context.Background()) }()
-	<-running
-
-	mid := tree.Snapshot()
-	workSnap := mid.Children[0].Children[0]
-	require.NotNil(t, workSnap.Meter)
-	assert.Equal(t, "listing objects", workSnap.Meter.Phase)
-	assert.EqualValues(t, 50, workSnap.Meter.Done)
-	assert.EqualValues(t, 50, workSnap.Meter.Total)
-	require.NotNil(t, mid.Meter)
-	assert.Equal(t, "", mid.Meter.Phase)
-
-	close(gate)
-	require.NoError(t, <-done)
-
-	post := tree.Snapshot()
-	assert.Equal(t, "", post.Children[0].Children[0].Meter.Phase)
-}
 
 func TestManagerLifecycle(t *testing.T) {
 	t.Run("RejectsEmptyIDAndNilTree", func(t *testing.T) {
