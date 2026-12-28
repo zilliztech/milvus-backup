@@ -160,7 +160,11 @@ func (uc *Check) checkMilvusStorage(ctx context.Context) (bool, error) {
 
 func (uc *Check) checkBackupStorage(ctx context.Context) error {
 	log.Info("check backup storage")
-	if _, err := storage.Exist(ctx, uc.backupStorage, mpath.BackupRootDir(uc.backupRootPath)); err != nil {
+	backupRoot := mpath.BackupRootDir(uc.backupRootPath)
+	if err := storage.CreateBucketIfNotExist(ctx, uc.backupStorage, backupRoot); err != nil {
+		return fmt.Errorf("app: ensure backup bucket: %w", err)
+	}
+	if _, err := storage.Exist(ctx, uc.backupStorage, backupRoot); err != nil {
 		return fmt.Errorf("app: list backup root dir %w", err)
 	}
 	log.Info("connect to backup storage success")

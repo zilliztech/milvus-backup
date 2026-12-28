@@ -111,32 +111,7 @@ func NewBackupStorage(ctx context.Context, c *cfg.Config) (Client, error) {
 	conf := BackupStorageConfig(c)
 	log.Info("create backup storage client", clientLogFields(conf)...)
 
-	cli, err := newClient(ctx, conf)
-	if err != nil {
-		return nil, fmt.Errorf("storage: create backup storage client: %w", err)
-	}
-	if err := createBucketIfNotExist(ctx, cli, ""); err != nil {
-		return nil, fmt.Errorf("storage: create backup storage client: %w", err)
-	}
-
-	return cli, nil
-}
-
-func createBucketIfNotExist(ctx context.Context, cli Client, prefix string) error {
-	exist, err := cli.BucketExist(ctx, prefix)
-	if err != nil {
-		return fmt.Errorf("storage: create bucket if not exist: %w", err)
-	}
-
-	if exist {
-		return nil
-	}
-
-	if err := cli.CreateBucket(ctx); err != nil {
-		return fmt.Errorf("storage: create bucket if not exist: %w", err)
-	}
-
-	return nil
+	return newClient(ctx, conf)
 }
 
 // SameBackend reports whether two configs name the same backend, i.e. the same

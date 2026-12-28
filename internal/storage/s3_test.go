@@ -300,8 +300,8 @@ func TestNewS3ClientDiscoversRegion(t *testing.T) {
 			wantAuthRegion: "/eu-west-2/",
 		},
 		{
-			// A probe on a bucket that does not exist yet (NewBackupStorage
-			// creates it after the client) falls back to us-east-1 signing.
+			// A probe on a bucket that does not exist yet (before
+			// CreateBucketIfNotExist creates it) falls back to us-east-1 signing.
 			name:           "FallsBackOnMissingBucket",
 			locationStatus: http.StatusNotFound,
 			locationBody: `<?xml version="1.0" encoding="UTF-8"?>

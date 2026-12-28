@@ -260,3 +260,24 @@ func Write(ctx context.Context, cli Client, key string, body []byte) error {
 
 	return nil
 }
+
+// CreateBucketIfNotExist creates cli's configured bucket when it does not
+// already exist. Existence is checked by listing under prefix (see
+// Client.BucketExist) so callers with prefix-scoped list permissions do not
+// need bucket-level head permissions.
+func CreateBucketIfNotExist(ctx context.Context, cli Client, prefix string) error {
+	exist, err := cli.BucketExist(ctx, prefix)
+	if err != nil {
+		return fmt.Errorf("storage: create bucket if not exist: %w", err)
+	}
+
+	if exist {
+		return nil
+	}
+
+	if err := cli.CreateBucket(ctx); err != nil {
+		return fmt.Errorf("storage: create bucket if not exist: %w", err)
+	}
+
+	return nil
+}
