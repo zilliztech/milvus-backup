@@ -28,12 +28,16 @@ const _copyConcurrency = 10
 const LabelSource = "source"
 
 var (
-	_ task.Executor = (*copyBinlogsTask)(nil)
-	_ task.Metered  = (*copyBinlogsTask)(nil)
-	_ task.Executor = (*foldL0Task)(nil)
-	_ task.Metered  = (*foldL0Task)(nil)
-	_ task.Executor = (*cleanupL0OrphansTask)(nil)
-	_ task.Executor = (*writeMetaTask)(nil)
+	_ task.Executor  = (*copyBinlogsTask)(nil)
+	_ task.Metered   = (*copyBinlogsTask)(nil)
+	_ task.Describer = (*copyBinlogsTask)(nil)
+	_ task.Executor  = (*foldL0Task)(nil)
+	_ task.Metered   = (*foldL0Task)(nil)
+	_ task.Describer = (*foldL0Task)(nil)
+	_ task.Executor  = (*cleanupL0OrphansTask)(nil)
+	_ task.Describer = (*cleanupL0OrphansTask)(nil)
+	_ task.Executor  = (*writeMetaTask)(nil)
+	_ task.Describer = (*writeMetaTask)(nil)
 )
 
 // PlanArgs carries the dependencies needed to build an l0compact task tree.
@@ -49,11 +53,13 @@ type PlanArgs struct {
 	ClearDst   bool
 }
 
-// Plan builds the static serial task tree that copies binlogs, folds L0
-// segments into per-segment deltalogs, cleans orphaned L0 delta objects, and
-// writes the washed backup metadata without performing remote side effects.
+// Plan builds the static serial task tree rooted at "l0-compact" that copies
+// binlogs, folds L0 segments into per-segment deltalogs, cleans orphaned L0
+// delta objects, and writes the washed backup metadata without performing
+// remote side effects.
 func Plan(args PlanArgs) task.Node {
 	foldedMeta := task.NewSlot[*backuppb.BackupInfo]("folded-meta")
+	l0segs := allL0Segments(args.Info)
 
 	children := make([]task.Node, 0, 5)
 	if args.ClearDst {
@@ -74,13 +80,14 @@ func Plan(args PlanArgs) task.Node {
 			srcDir:  args.SrcDir,
 			dstDir:  args.DstDir,
 			srcInfo: args.Info,
+			l0Count: len(l0segs),
 			total:   countFoldSegments(args.Info),
 			out:     foldedMeta.Writer(),
 		}),
 		task.Leaf("cleanup-l0-orphans", &cleanupL0OrphansTask{
 			cli:    args.Cli,
 			dstDir: args.DstDir,
-			l0segs: allL0Segments(args.Info),
+			l0segs: l0segs,
 		}),
 		task.Leaf("write-meta", &writeMetaTask{
 			cli:    args.Cli,
@@ -89,11 +96,24 @@ func Plan(args PlanArgs) task.Node {
 		}),
 	)
 
-	root := task.Serial(args.OutputName, children...)
+	root := task.Serial("l0-compact", children...).WithDesc(planDesc(args.BackupName, args.OutputName))
 	if args.BackupName != "" {
 		root.WithLabels(task.Labels{LabelSource: args.BackupName})
 	}
 	return root
+}
+
+func planDesc(backupName, outputName string) string {
+	switch {
+	case backupName != "" && outputName != "":
+		return fmt.Sprintf("backup=%s, output=%s", backupName, outputName)
+	case backupName != "":
+		return fmt.Sprintf("backup=%s", backupName)
+	case outputName != "":
+		return fmt.Sprintf("output=%s", outputName)
+	default:
+		return ""
+	}
 }
 
 // copyBinlogsTask copies every object under the source backup's binlogs/
@@ -106,6 +126,13 @@ type copyBinlogsTask struct {
 	copied      atomic.Int64
 	discovered  atomic.Int64
 	listingDone atomic.Bool
+}
+
+func (t *copyBinlogsTask) Describe() string {
+	return fmt.Sprintf("src=%s, dst=%s, concurrency=%d",
+		storage.Location(t.cli, t.srcPrefix),
+		storage.Location(t.cli, t.dstPrefix),
+		_copyConcurrency)
 }
 
 func (t *copyBinlogsTask) Meter() task.Meter {
@@ -174,11 +201,16 @@ type foldL0Task struct {
 	srcDir  string
 	dstDir  string
 	srcInfo *backuppb.BackupInfo
+	l0Count int
 	total   int64
 	out     task.SlotWriter[*backuppb.BackupInfo]
 
 	nextID int64
 	folded atomic.Int64
+}
+
+func (t *foldL0Task) Describe() string {
+	return fmt.Sprintf("l0_segments=%d, target_segments=%d", t.l0Count, t.total)
 }
 
 func (t *foldL0Task) Meter() task.Meter {
@@ -429,6 +461,10 @@ type cleanupL0OrphansTask struct {
 	l0segs []*backuppb.SegmentBackupInfo
 }
 
+func (t *cleanupL0OrphansTask) Describe() string {
+	return fmt.Sprintf("l0_segments=%d", len(t.l0segs))
+}
+
 func (t *cleanupL0OrphansTask) Execute(ctx context.Context) error {
 	for _, seg := range t.l0segs {
 		dir := deltaDir(t.dstDir, seg)
@@ -446,6 +482,10 @@ type writeMetaTask struct {
 	cli    storage.Client
 	dstDir string
 	meta   task.SlotReader[*backuppb.BackupInfo]
+}
+
+func (t *writeMetaTask) Describe() string {
+	return fmt.Sprintf("dst=%s", storage.Location(t.cli, mpath.MetaDir(t.dstDir)))
 }
 
 func (t *writeMetaTask) Execute(ctx context.Context) error {
