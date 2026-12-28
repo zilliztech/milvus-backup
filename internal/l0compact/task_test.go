@@ -109,6 +109,59 @@ func TestPlanFoldsAndDropsL0(t *testing.T) {
 	assert.Equal(t, uint64(50), entries[0].Ts)
 }
 
+func TestPlanCollectionL0Channels(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, l0 string
+		folds            int64
+	}{
+		{"Matching", "a", "a", 1},
+		{"Different", "a", "b", 0},
+		{"MissingTarget", "", "b", 1},
+		{"MissingL0", "a", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})
+			require.NoError(t, err)
+			src, dst := t.TempDir(), t.TempDir()
+			info := buildSyntheticV2Backup(ctx, t, cli, src)
+			coll := info.CollectionBackups[0]
+			part := coll.PartitionBackups[0]
+			data, l0 := part.SegmentBackups[0], part.SegmentBackups[1]
+			data.VChannel, l0.VChannel = tc.target, tc.l0
+			part.SegmentBackups = []*backuppb.SegmentBackupInfo{data}
+			l0.PartitionId = -1
+			coll.L0Segments = []*backuppb.SegmentBackupInfo{l0}
+
+			// Only PK 2 belongs to the target, even when channel pruning is unavailable.
+			hit := DeleteEntry{PK: PrimaryKey{Type: PKInt64, Int: 2}, Ts: 50}
+			miss := DeleteEntry{PK: PrimaryKey{Type: PKInt64, Int: 99}, Ts: 60}
+			blob, err := WriteDeltalog([]DeleteEntry{hit, miss}, KindV2, PKInt64)
+			require.NoError(t, err)
+			require.NoError(t, storage.Write(ctx, cli, deltaKey(src, l0, 1), blob))
+			tree, err := task.NewTree(Plan(PlanArgs{OutputName: "dst", Cli: cli, SrcDir: src, DstDir: dst, Info: info}))
+			require.NoError(t, err)
+			require.NoError(t, tree.Run(ctx))
+			meter := tree.Snapshot().Children[1].Meter
+			assert.Equal(t, tc.folds, meter.Total)
+			assert.Equal(t, tc.folds, meter.Done)
+			out, err := meta.Read(ctx, cli, dst)
+			require.NoError(t, err)
+			assert.False(t, HasL0(out))
+			logs := findSeg(out, 200).GetDeltalogs()
+			require.Len(t, logs, int(tc.folds))
+			if tc.folds == 0 {
+				return
+			}
+			blob, err = storage.Read(ctx, cli, logs[0].GetBinlogs()[0].GetLogPath())
+			require.NoError(t, err)
+			entries, err := ReadDeltalog(blob, KindV1, PKInt64)
+			require.NoError(t, err)
+			assert.Equal(t, []DeleteEntry{hit}, entries)
+		})
+	}
+}
+
 func TestPlanClearDstRemovesStaleObjects(t *testing.T) {
 	ctx := context.Background()
 	cli, err := storage.NewClient(ctx, storage.Config{Provider: cfg.ProviderLocal})

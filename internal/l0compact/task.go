@@ -251,11 +251,10 @@ func (t *foldL0Task) foldCollection(ctx context.Context, coll *backuppb.Collecti
 		if err != nil {
 			return err
 		}
-		// Overlay the cached channel-level map for each vchannel this partition's
-		// targets span, keeping the max delete ts per pk (identical merge to folding
-		// channel + partition L0 into one map, since max-ts is order-independent).
+		// Merge each selected L0 channel once, keeping the max delete ts per PK.
+		// The targets alone may not name all channels when metadata is incomplete.
 		vchans := map[string]struct{}{}
-		for _, seg := range targets {
+		for _, seg := range channelL0 {
 			vchans[seg.GetVChannel()] = struct{}{}
 		}
 		for vch := range vchans {
@@ -566,14 +565,21 @@ func partitionL0(part *backuppb.PartitionBackupInfo) []*backuppb.SegmentBackupIn
 }
 
 // channelL0For returns collection-level (all-partition) L0 segments whose vchannel
-// matches any target data segment's vchannel.
+// matches a target. A missing vchannel on either side prevents pruning:
+// foldIntoSegment still checks each delete against the segment's actual PKs.
 func channelL0For(coll *backuppb.CollectionBackupInfo, targets []*backuppb.SegmentBackupInfo) []*backuppb.SegmentBackupInfo {
 	vch := map[string]struct{}{}
 	for _, s := range targets {
+		if s.GetVChannel() == "" {
+			return coll.GetL0Segments()
+		}
 		vch[s.GetVChannel()] = struct{}{}
 	}
 	var out []*backuppb.SegmentBackupInfo
 	for _, s := range coll.GetL0Segments() {
+		if s.GetVChannel() == "" {
+			return coll.GetL0Segments()
+		}
 		if _, ok := vch[s.GetVChannel()]; ok {
 			out = append(out, s)
 		}
