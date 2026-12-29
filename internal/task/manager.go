@@ -22,6 +22,7 @@ var DefaultManager = sync.OnceValue(NewManager)
 
 type submitConfig struct {
 	exclusiveKey string
+	alias        string
 }
 
 // SubmitOption configures how a Tree is admitted into a Manager.
@@ -33,6 +34,15 @@ type SubmitOption func(*submitConfig)
 func WithExclusiveKey(key string) SubmitOption {
 	return func(c *submitConfig) {
 		c.exclusiveKey = key
+	}
+}
+
+// WithAlias indexes the submitted task under a non-exclusive lookup key so
+// callers can retrieve the latest submission via SnapshotByAlias without
+// knowing its task ID.
+func WithAlias(key string) SubmitOption {
+	return func(c *submitConfig) {
+		c.alias = key
 	}
 }
 
@@ -72,6 +82,7 @@ type Manager struct {
 	mu        sync.RWMutex
 	entries   map[string]*managedEntry
 	exclusive map[string]string
+	aliases   map[string]string
 }
 
 // NewManager constructs an empty Manager.
@@ -79,6 +90,7 @@ func NewManager() *Manager {
 	return &Manager{
 		entries:   make(map[string]*managedEntry),
 		exclusive: make(map[string]string),
+		aliases:   make(map[string]string),
 	}
 }
 
@@ -122,6 +134,9 @@ func (m *Manager) Submit(id string, tree *Tree, opts ...SubmitOption) error {
 	if cfg.exclusiveKey != "" {
 		m.exclusive[cfg.exclusiveKey] = id
 	}
+	if cfg.alias != "" {
+		m.aliases[cfg.alias] = id
+	}
 
 	go entry.run()
 
@@ -139,6 +154,23 @@ func (m *Manager) Snapshot(id string) (NodeSnapshot, error) {
 	}
 
 	return entry.tree.Snapshot(), nil
+}
+
+// SnapshotByAlias returns the task ID and lock-free point-in-time snapshot of
+// the latest task registered under alias via WithAlias.
+func (m *Manager) SnapshotByAlias(alias string) (string, NodeSnapshot, error) {
+	m.mu.RLock()
+	id, ok := m.aliases[alias]
+	var entry *managedEntry
+	if ok {
+		entry, ok = m.entries[id]
+	}
+	m.mu.RUnlock()
+	if !ok || entry == nil {
+		return "", NodeSnapshot{}, ErrNotFound
+	}
+
+	return id, entry.tree.Snapshot(), nil
 }
 
 // Wait blocks until the task tree under id settles or ctx is done, and returns

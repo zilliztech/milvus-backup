@@ -13,9 +13,10 @@ import (
 
 	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/core/apiv1"
+	"github.com/zilliztech/milvus-backup/core/backup"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // stubGetBackup stands in for app.GetBackup: a canned artifact read, the
@@ -36,23 +37,24 @@ func (s *stubGetBackup) Execute(_ context.Context, name string) (*backuppb.Backu
 	return s.info, s.size, s.err
 }
 
-// stubGetBackupTask is the job-half counterpart of stubGetBackup, standing
-// in for app.GetBackupTask. A nil status answers err, like the store does
-// for a job that was never registered.
+// stubGetBackupTask is the task-half counterpart of stubGetBackup, standing
+// in for app.GetBackupTask. A nil snap answers err, like the manager does
+// for a task that was never registered.
 type stubGetBackupTask struct {
 	req    app.GetBackupTaskRequest
-	status *jobstate.BackupStatus
+	taskID string
+	snap   *task.NodeSnapshot
 	err    error
 	calls  int
 }
 
-func (s *stubGetBackupTask) Execute(_ context.Context, req app.GetBackupTaskRequest) (jobstate.BackupStatus, error) {
+func (s *stubGetBackupTask) Execute(_ context.Context, req app.GetBackupTaskRequest) (string, task.NodeSnapshot, error) {
 	s.req = req
 	s.calls++
-	if s.status == nil {
-		return jobstate.BackupStatus{}, s.err
+	if s.snap == nil {
+		return "", task.NodeSnapshot{}, s.err
 	}
-	return *s.status, nil
+	return s.taskID, *s.snap, nil
 }
 
 // withGetBackup wires the stub as the artifact usecase. newErr simulates the
@@ -66,7 +68,7 @@ func withGetBackup(stub *stubGetBackup, newErr error) Option {
 	}
 }
 
-// withGetBackupTask is the job-half counterpart of withGetBackup.
+// withGetBackupTask is the task-half counterpart of withGetBackup.
 func withGetBackupTask(stub *stubGetBackupTask, newErr error) Option {
 	return func(c *config) {
 		c.newGetBackupTask = func() (getBackupTaskUC, error) {
@@ -75,10 +77,10 @@ func withGetBackupTask(stub *stubGetBackupTask, newErr error) Option {
 	}
 }
 
-// noBackupTask wires the common post-restart case: no job is known for any
+// noBackupTask wires the common post-restart case: no task is known for any
 // selector.
 func noBackupTask() Option {
-	return withGetBackupTask(&stubGetBackupTask{err: jobstate.ErrTaskNotFound}, nil)
+	return withGetBackupTask(&stubGetBackupTask{err: task.ErrNotFound}, nil)
 }
 
 func getBackup(t *testing.T, s *Server, query string) apiv1.BackupInfoResponse {
@@ -122,10 +124,10 @@ func TestHandleGetBackup(t *testing.T) {
 		check     func(t *testing.T, s *Server, resp apiv1.BackupInfoResponse, backup *stubGetBackup, task *stubGetBackupTask)
 	}{
 		{
-			name:      "ArtifactWithoutJob",
+			name:      "ArtifactWithoutTask",
 			query:     "?backup_name=backup1",
 			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1", Size: 100}, size: 42},
-			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			task:      stubGetBackupTask{err: task.ErrNotFound},
 			wantCode:  backuppb.ResponseCode_Success,
 			wantCalls: 1,
 			check: func(t *testing.T, s *Server, resp apiv1.BackupInfoResponse, backup *stubGetBackup, _ *stubGetBackupTask) {
@@ -136,10 +138,17 @@ func TestHandleGetBackup(t *testing.T) {
 			},
 		},
 		{
-			name:      "InFlightJobWithoutArtifact",
-			query:     "?backup_name=backup1",
-			backup:    stubGetBackup{err: app.ErrBackupNotFound},
-			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateCollectionExecuting}},
+			name:   "InFlightTaskWithoutArtifact",
+			query:  "?backup_name=backup1",
+			backup: stubGetBackup{err: app.ErrBackupNotFound},
+			task: stubGetBackupTask{
+				taskID: "task-1",
+				snap: &task.NodeSnapshot{
+					Name:   "backup",
+					State:  task.StateRunning,
+					Labels: task.Labels{backup.LabelBackupName: "backup1"},
+				},
+			},
 			wantCode:  backuppb.ResponseCode_Success,
 			wantCalls: 1,
 			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
@@ -147,13 +156,22 @@ func TestHandleGetBackup(t *testing.T) {
 				assert.Equal(t, "backup1", resp.Data.Name)
 				assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, resp.Data.StateCode)
 				assert.Zero(t, resp.Data.Size)
+				assert.Zero(t, resp.Data.StartTime)
+				assert.Zero(t, resp.Data.EndTime)
 			},
 		},
 		{
-			name:      "SuccessJobWithoutArtifactFails",
-			query:     "?backup_name=backup1",
-			backup:    stubGetBackup{err: app.ErrBackupNotFound},
-			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}},
+			name:   "SuccessTaskWithoutArtifactFails",
+			query:  "?backup_name=backup1",
+			backup: stubGetBackup{err: app.ErrBackupNotFound},
+			task: stubGetBackupTask{
+				taskID: "task-1",
+				snap: &task.NodeSnapshot{
+					Name:   "backup",
+					State:  task.StateSucceeded,
+					Labels: task.Labels{backup.LabelBackupName: "backup1"},
+				},
+			},
 			wantCode:  backuppb.ResponseCode_Fail,
 			wantCalls: 1,
 			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
@@ -164,7 +182,7 @@ func TestHandleGetBackup(t *testing.T) {
 			name:      "NeitherHalfExistsIsNotFound",
 			query:     "?backup_name=backup1",
 			backup:    stubGetBackup{err: app.ErrBackupNotFound},
-			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			task:      stubGetBackupTask{err: task.ErrNotFound},
 			wantCode:  backuppb.ResponseCode_Fail,
 			wantCalls: 1,
 			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {
@@ -173,10 +191,17 @@ func TestHandleGetBackup(t *testing.T) {
 			},
 		},
 		{
-			name:      "IDResolvesBackupNameThroughJob",
-			query:     "?backup_id=task-1",
-			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
-			task:      stubGetBackupTask{status: &jobstate.BackupStatus{ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess}},
+			name:   "IDResolvesBackupNameThroughTask",
+			query:  "?backup_id=task-1",
+			backup: stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
+			task: stubGetBackupTask{
+				taskID: "task-1",
+				snap: &task.NodeSnapshot{
+					Name:   "backup",
+					State:  task.StateSucceeded,
+					Labels: task.Labels{backup.LabelBackupName: "backup1"},
+				},
+			},
 			wantCode:  backuppb.ResponseCode_Success,
 			wantCalls: 1,
 			check: func(t *testing.T, _ *Server, _ apiv1.BackupInfoResponse, backup *stubGetBackup, task *stubGetBackupTask) {
@@ -188,12 +213,12 @@ func TestHandleGetBackup(t *testing.T) {
 			name:      "UnknownIDFailsWithoutReadingArtifact",
 			query:     "?backup_id=task-1",
 			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
-			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			task:      stubGetBackupTask{err: task.ErrNotFound},
 			wantCode:  backuppb.ResponseCode_Fail,
 			wantCalls: 0,
 		},
 		{
-			name:      "JobLookupFailureByNameFails",
+			name:      "TaskLookupFailureByNameFails",
 			query:     "?backup_name=backup1",
 			backup:    stubGetBackup{info: &backuppb.BackupInfo{Name: "backup1"}},
 			task:      stubGetBackupTask{err: errors.New("manager closed")},
@@ -207,7 +232,7 @@ func TestHandleGetBackup(t *testing.T) {
 			name:      "ArtifactReadFailureFails",
 			query:     "?backup_name=backup1",
 			backup:    stubGetBackup{err: errors.New("connection closed")},
-			task:      stubGetBackupTask{err: jobstate.ErrTaskNotFound},
+			task:      stubGetBackupTask{err: task.ErrNotFound},
 			wantCode:  backuppb.ResponseCode_Fail,
 			wantCalls: 1,
 			check: func(t *testing.T, _ *Server, resp apiv1.BackupInfoResponse, _ *stubGetBackup, _ *stubGetBackupTask) {

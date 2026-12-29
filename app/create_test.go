@@ -18,6 +18,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // expectClientConfigs teaches both mock clients everything a clean admission
@@ -321,4 +322,165 @@ func errorSeq(err error) iter.Seq2[storage.ObjectAttr, error] {
 	return func(yield func(storage.ObjectAttr, error) bool) {
 		yield(storage.ObjectAttr{}, err)
 	}
+}
+
+func TestStartCreateBackup(t *testing.T) {
+	newCreateParams := func() *cfg.Config {
+		params := cfg.New()
+		params.Backup.Concurrency.Collections.Val = 4
+		return params
+	}
+
+	noopDiscover := func(_ context.Context, _ *cfg.Config, _ backup.Option) (backup.Discovery, error) {
+		return backup.Discovery{
+			MilvusVersion: "2.6.0",
+			Strategy:      backup.StrategyBulkFlush,
+		}, nil
+	}
+
+	stubPlan := func(t *testing.T) planBackupFunc {
+		t.Helper()
+		return func(args backup.PlanArgs) (task.Node, error) {
+			// Validate real PlanArgs wiring without opening network clients.
+			realRoot, err := backup.Plan(args)
+			require.NoError(t, err)
+			_, err = task.NewTree(realRoot)
+			require.NoError(t, err)
+
+			return task.LeafFunc("backup", func(context.Context) error {
+				return nil
+			}).WithLabels(task.Labels{backup.LabelBackupName: args.Option.BackupName}), nil
+		}
+	}
+
+	t.Run("SubmitsTreeAndExposesAliasLookup", func(t *testing.T) {
+		params := newCreateParams()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
+
+		mgr := task.NewManager()
+		err := startCreateBackup(context.Background(), params, mgr, milvusStorage, backupStorage,
+			noopDiscover, stubPlan(t),
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+		require.NoError(t, err)
+
+		snap, err := mgr.Wait(context.Background(), "task-1")
+		require.NoError(t, err)
+		assert.Equal(t, task.StateSucceeded, snap.State)
+
+		id, aliasSnap, err := NewGetBackupTask(mgr).Execute(context.Background(), GetBackupTaskRequest{Name: "backup1"})
+		require.NoError(t, err)
+		assert.Equal(t, "task-1", id)
+		assert.Equal(t, "backup1", aliasSnap.Labels[backup.LabelBackupName])
+	})
+
+	t.Run("RefusesDuplicateNameInFlight", func(t *testing.T) {
+		params := newCreateParams()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
+
+		mgr := task.NewManager()
+		gate := make(chan struct{})
+		defer func() {
+			close(gate)
+			_, _ = mgr.Wait(context.Background(), "task-0")
+		}()
+
+		existing, err := task.NewTree(task.LeafFunc("backup", func(context.Context) error {
+			<-gate
+			return nil
+		}).WithLabels(task.Labels{backup.LabelBackupName: "backup1"}))
+		require.NoError(t, err)
+		require.NoError(t, mgr.Submit("task-0", existing,
+			task.WithExclusiveKey("backup:backup1"),
+			task.WithAlias(backupCreateAlias("backup1"))))
+
+		err = startCreateBackup(context.Background(), params, mgr, milvusStorage, backupStorage,
+			noopDiscover, stubPlan(t),
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+		assert.ErrorIs(t, err, task.ErrConflict)
+
+		_, snapErr := mgr.Snapshot("task-1")
+		assert.ErrorIs(t, snapErr, task.ErrNotFound)
+
+		id, _, aliasErr := NewGetBackupTask(mgr).Execute(context.Background(), GetBackupTaskRequest{Name: "backup1"})
+		require.NoError(t, aliasErr)
+		assert.Equal(t, "task-0", id)
+	})
+
+	t.Run("DiscoverFailureLeavesNoTaskRegistered", func(t *testing.T) {
+		params := newCreateParams()
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "backup1")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		expectClientConfigs(t, milvusStorage, backupStorage, backupRoot, backupDir)
+
+		discoverErr := errors.New("milvus unreachable")
+		discoverFn := func(context.Context, *cfg.Config, backup.Option) (backup.Discovery, error) {
+			return backup.Discovery{}, discoverErr
+		}
+
+		mgr := task.NewManager()
+		err := startCreateBackup(context.Background(), params, mgr, milvusStorage, backupStorage,
+			discoverFn, stubPlan(t),
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+		assert.ErrorIs(t, err, discoverErr)
+
+		_, snapErr := mgr.Snapshot("task-1")
+		assert.ErrorIs(t, snapErr, task.ErrNotFound)
+	})
+
+	t.Run("StorageAdmissionFailureStopsBeforeDiscover", func(t *testing.T) {
+		params := newCreateParams()
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		denied := errors.New("list denied")
+		milvusStorage.EXPECT().NewObjectIter(mock.Anything, mock.Anything, true).Return(errorSeq(denied)).Once()
+		milvusStorage.EXPECT().Config().Return(storage.Config{Bucket: "src"})
+
+		discoverFn := func(context.Context, *cfg.Config, backup.Option) (backup.Discovery, error) {
+			t.Fatal("discover must not run after storage admission fails")
+			return backup.Discovery{}, nil
+		}
+
+		mgr := task.NewManager()
+		err := startCreateBackup(context.Background(), params, mgr, milvusStorage, backupStorage,
+			discoverFn, stubPlan(t),
+			CreateBackupRequest{TaskID: "task-1", Option: backup.Option{BackupName: "backup1"}})
+		assert.ErrorIs(t, err, ErrStorageNotReady)
+		assert.ErrorIs(t, err, denied)
+	})
+
+	t.Run("MetaOnlySkipsSourcePreflightAndCopier", func(t *testing.T) {
+		params := newCreateParams()
+		params.Transfer.Mode.Val = cfg.TransferDirect
+		backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+		backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, "meta_backup")
+		milvusStorage := storagetest.NewMockClient(t)
+		backupStorage := storagetest.NewMockClient(t)
+		backupStorage.EXPECT().BucketExist(mock.Anything, backupRoot).Return(true, nil).Once()
+		backupStorage.EXPECT().NewObjectIter(mock.Anything, backupDir, false).Return(storagetest.NewMockObjectIterator(nil)).Once()
+		backupStorage.EXPECT().Config().Return(storage.Config{}).Maybe()
+
+		discoverFn := func(_ context.Context, _ *cfg.Config, _ backup.Option) (backup.Discovery, error) {
+			return backup.Discovery{MilvusVersion: "2.6.0", Strategy: backup.StrategyMetaOnly}, nil
+		}
+
+		mgr := task.NewManager()
+		err := startCreateBackup(context.Background(), params, mgr, milvusStorage, backupStorage,
+			discoverFn, stubPlan(t),
+			CreateBackupRequest{TaskID: "meta-1", Option: backup.Option{BackupName: "meta_backup", Strategy: backup.StrategyMetaOnly}})
+		require.NoError(t, err)
+
+		snap, err := mgr.Wait(context.Background(), "meta-1")
+		require.NoError(t, err)
+		assert.Equal(t, task.StateSucceeded, snap.State)
+	})
 }

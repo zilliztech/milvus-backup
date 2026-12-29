@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,49 +19,42 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/filter"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// stubBackupJob stands in for *app.BackupJob: a canned settlement status and a
-// ran flag recording whether Run was invoked. A stub without a status settles
-// Initial, which the sync handler does not read as failure.
-type stubBackupJob struct {
-	status jobstate.BackupStatus
-	ran    bool
+// stubCreateBackup stands in for app.StartCreateBackup over an isolated
+// task.Manager: startErr simulates an admission failure, runErr is what the
+// background task settles on, and gate (when non-nil) holds execution until
+// closed so tests can assert async responses return before completion.
+type stubCreateBackup struct {
+	params   *cfg.Config
+	req      app.CreateBackupRequest
+	startErr error
+	runErr   error
+	gate     <-chan struct{}
+	calls    int
 }
 
-func (j *stubBackupJob) Run(context.Context) {
-	j.ran = true
-}
-
-func (j *stubBackupJob) Wait(context.Context) (jobstate.BackupStatus, error) {
-	return j.status, nil
-}
-
-// stubCreateFactory stands in for the job factory: the params and request it
-// was called with, a canned construction error, and a call count so tests can
-// assert whether the handler reached the action at all.
-type stubCreateFactory struct {
-	params *cfg.Config
-	req    app.CreateBackupRequest
-	newErr error
-	job    stubBackupJob
-	calls  int
-}
-
-// withCreateBackup wires the stub as the job factory. newErr simulates a
-// construction failure — client build, preflight or registration — which
-// happens before any job runs.
-func withCreateBackup(stub *stubCreateFactory) Option {
+func withCreateBackup(stub *stubCreateBackup) Option {
 	return func(c *config) {
-		c.newBackupJob = func(_ context.Context, params *cfg.Config, req app.CreateBackupRequest) (app.AsyncJob[jobstate.BackupStatus], error) {
+		c.taskMgr = task.NewManager()
+		c.startCreateBackup = func(_ context.Context, params *cfg.Config, mgr *task.Manager, req app.CreateBackupRequest) error {
 			stub.params = params
 			stub.req = req
 			stub.calls++
-			if stub.newErr != nil {
-				return nil, stub.newErr
+			if stub.startErr != nil {
+				return stub.startErr
 			}
-			return &stub.job, nil
+			tree, err := task.NewTree(task.LeafFunc("backup", func(context.Context) error {
+				if stub.gate != nil {
+					<-stub.gate
+				}
+				return stub.runErr
+			}).WithLabels(task.Labels{backup.LabelBackupName: req.Option.BackupName}))
+			if err != nil {
+				return err
+			}
+			return mgr.Submit(req.TaskID, tree, task.WithExclusiveKey("backup:"+req.Option.BackupName))
 		}
 	}
 }
@@ -83,8 +77,8 @@ func postBackup(t *testing.T, s *Server, body, requestID string) apiv1.BackupInf
 }
 
 func TestHandleCreateBackup(t *testing.T) {
-	t.Run("SyncRunsTheJob", func(t *testing.T) {
-		stub := &stubCreateFactory{}
+	t.Run("SyncRunsTheTask", func(t *testing.T) {
+		stub := &stubCreateBackup{}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
@@ -95,13 +89,16 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Equal(t, "rid-1", stub.req.TaskID)
 		assert.Equal(t, backup.StrategyAuto, stub.req.Option.Strategy)
 		assert.Equal(t, 1, stub.calls)
-		assert.True(t, stub.job.ran)
-		// No backup_root_path: the config travels to the job untouched.
+		// No backup_root_path: the config travels to the action untouched.
 		assert.Same(t, s.params, stub.params)
+
+		snap, err := s.config.taskMgr.Snapshot("rid-1")
+		require.NoError(t, err)
+		assert.Equal(t, task.StateSucceeded, snap.State)
 	})
 
-	t.Run("RejectsInvalidNameWithoutBuildingAJob", func(t *testing.T) {
-		stub := &stubCreateFactory{}
+	t.Run("RejectsInvalidNameWithoutStartingATask", func(t *testing.T) {
+		stub := &stubCreateBackup{}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"bad name"}`, "")
@@ -111,8 +108,8 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Zero(t, stub.calls)
 	})
 
-	t.Run("RejectsEmptyNameWithoutBuildingAJob", func(t *testing.T) {
-		stub := &stubCreateFactory{}
+	t.Run("RejectsEmptyNameWithoutStartingATask", func(t *testing.T) {
+		stub := &stubCreateBackup{}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{}`, "")
@@ -123,7 +120,7 @@ func TestHandleCreateBackup(t *testing.T) {
 	})
 
 	t.Run("MapsStorageNotReady", func(t *testing.T) {
-		stub := &stubCreateFactory{newErr: fmt.Errorf("preflight: %w", app.ErrStorageNotReady)}
+		stub := &stubCreateBackup{startErr: fmt.Errorf("preflight: %w", app.ErrStorageNotReady)}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
@@ -134,7 +131,7 @@ func TestHandleCreateBackup(t *testing.T) {
 	})
 
 	t.Run("MapsRequestBuildErrorToFail", func(t *testing.T) {
-		stub := &stubCreateFactory{}
+		stub := &stubCreateBackup{}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1","strategy":"bogus"}`, "")
@@ -145,10 +142,7 @@ func TestHandleCreateBackup(t *testing.T) {
 	})
 
 	t.Run("SyncMapsFailStateToFail", func(t *testing.T) {
-		stub := &stubCreateFactory{job: stubBackupJob{status: jobstate.BackupStatus{
-			State:        jobstate.BackupStateFail,
-			ErrorMessage: "bucket unavailable",
-		}}}
+		stub := &stubCreateBackup{runErr: errors.New("bucket unavailable")}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1"}`, "rid-1")
@@ -159,23 +153,28 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Equal(t, 1, stub.calls)
 	})
 
-	t.Run("AsyncRunsTheJobInTheBackground", func(t *testing.T) {
-		stub := &stubCreateFactory{}
+	t.Run("AsyncReturnsBeforeTaskSettles", func(t *testing.T) {
+		gate := make(chan struct{})
+		stub := &stubCreateBackup{gate: gate}
 		s := newTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1","async":true}`, "rid-1")
+		close(gate)
 
 		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
 		assert.Equal(t, "create backup is executing asynchronously", resp.GetMsg())
 		assert.Equal(t, "rid-1", resp.GetRequestId())
 		assert.Equal(t, "rid-1", stub.req.TaskID)
-		assert.True(t, stub.job.ran)
+
+		snap, err := s.config.taskMgr.Wait(context.Background(), "rid-1")
+		require.NoError(t, err)
+		assert.Equal(t, task.StateSucceeded, snap.State)
 	})
 
 	t.Run("BackupRootPathForksConfig", func(t *testing.T) {
 		// The v1 backup_root_path field is applied as a config override, not
 		// sent through the request.
-		stub := &stubCreateFactory{}
+		stub := &stubCreateBackup{}
 		s := newLoadedTestServer(t, withCreateBackup(stub))
 
 		resp := postBackup(t, s, `{"backup_name":"backup1","backup_root_path":"other"}`, "rid-1")
@@ -183,7 +182,7 @@ func TestHandleCreateBackup(t *testing.T) {
 		assert.Equal(t, backuppb.ResponseCode_Success, resp.GetCode())
 		require.NotNil(t, stub.params)
 		assert.Equal(t, "other", stub.params.Backup.Storage.RootPath.Val)
-		// The fork, not the server's own config, reaches the job.
+		// The fork, not the server's own config, reaches the action.
 		assert.NotSame(t, s.params, stub.params)
 		// The server's own config stays on the default root path.
 		assert.Equal(t, "backup", s.params.Backup.Storage.RootPath.Val)
@@ -308,7 +307,7 @@ func TestCreateBackupDbCollectionsWireForms(t *testing.T) {
 		"ObjectForm": `{"backup_name":"backup1","db_collections":{"db1":[],"db2":["c1"]}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			stub := &stubCreateFactory{}
+			stub := &stubCreateBackup{}
 			s := newTestServer(t, withCreateBackup(stub))
 
 			w := httptest.NewRecorder()

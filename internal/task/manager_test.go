@@ -78,4 +78,44 @@ func TestManagerLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, StateSucceeded, snap.State)
 	})
+
+	t.Run("SnapshotByAliasTracksLatestSubmissionAndIgnoresRejected", func(t *testing.T) {
+		mgr := NewManager()
+
+		_, _, err := mgr.SnapshotByAlias("backup_create:b1")
+		assert.ErrorIs(t, err, ErrNotFound)
+
+		gate := make(chan struct{})
+		tree1, err := NewTree(LeafFunc("b1", func(context.Context) error {
+			<-gate
+			return errors.New("first failed")
+		}))
+		require.NoError(t, err)
+		require.NoError(t, mgr.Submit("t1", tree1, WithExclusiveKey("backup:b1"), WithAlias("backup_create:b1")))
+
+		// A rejected conflicting submission must not overwrite the alias.
+		treeDup, err := NewTree(LeafFunc("b1", func(context.Context) error { return nil }))
+		require.NoError(t, err)
+		assert.ErrorIs(t, mgr.Submit("t-dup", treeDup, WithExclusiveKey("backup:b1"), WithAlias("backup_create:b1")), ErrConflict)
+
+		id, _, err := mgr.SnapshotByAlias("backup_create:b1")
+		require.NoError(t, err)
+		assert.Equal(t, "t1", id)
+
+		close(gate)
+		_, err = mgr.Wait(context.Background(), "t1")
+		require.NoError(t, err)
+
+		// A retry after settlement rebinds the alias to the latest task ID.
+		tree2, err := NewTree(LeafFunc("b1", func(context.Context) error { return nil }))
+		require.NoError(t, err)
+		require.NoError(t, mgr.Submit("t2", tree2, WithExclusiveKey("backup:b1"), WithAlias("backup_create:b1")))
+		_, err = mgr.Wait(context.Background(), "t2")
+		require.NoError(t, err)
+
+		id, snap, err := mgr.SnapshotByAlias("backup_create:b1")
+		require.NoError(t, err)
+		assert.Equal(t, "t2", id)
+		assert.Equal(t, StateSucceeded, snap.State)
+	})
 }

@@ -18,14 +18,13 @@ import (
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/filter"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// backupJobFactory builds and registers the job for one create request.
-// Unlike the other new* constructors it takes the request: a backup job is
-// per-request, so construction and registration are one step.
-type backupJobFactory func(ctx context.Context, params *cfg.Config, req app.CreateBackupRequest) (app.AsyncJob[jobstate.BackupStatus], error)
+// startCreateBackupFunc validates, plans, and submits one create-backup task
+// into mgr.
+type startCreateBackupFunc func(ctx context.Context, params *cfg.Config, mgr *task.Manager, req app.CreateBackupRequest) error
 
 // CreateBackup Create backup interface
 // @Summary Create backup interface
@@ -52,10 +51,10 @@ func (s *Server) handleCreateBackup(c *echo.Context) error {
 	return writeResponse(c, resp)
 }
 
-// createBackup maps the v1 request onto the backup job and the outcome onto
+// createBackup maps the v1 request onto the backup task and the outcome onto
 // the v1 wire shape. Binding, request_id defaulting, the deprecated fields,
 // name validation and the error-to-code mapping stay here; the action itself
-// lives in app.NewBackupJob.
+// lives in app.StartCreateBackup.
 func (s *Server) createBackup(ctx context.Context, request *apiv1.CreateBackupRequest) *apiv1.BackupInfoResponse {
 	if request.RequestId == "" {
 		request.RequestId = uuid.NewString()
@@ -93,11 +92,10 @@ func (s *Server) createBackup(ctx context.Context, request *apiv1.CreateBackupRe
 		return resp
 	}
 
-	job, err := s.config.newBackupJob(ctx, params, req)
-	if err != nil {
-		// Admission refused the request before any job existed, so this log
-		// is the failure's only settlement — a registered job that fails
-		// later logs at its own settlement instead.
+	if err := s.config.startCreateBackup(ctx, params, s.config.taskMgr, req); err != nil {
+		// Admission refused the request before any task existed, so this log
+		// is the failure's only settlement — a submitted task that fails later
+		// logs at its own settlement instead.
 		log.Error("create backup fail",
 			zap.String("request_id", request.RequestId),
 			zap.String("backup_name", req.Option.BackupName),
@@ -108,9 +106,37 @@ func (s *Server) createBackup(ctx context.Context, request *apiv1.CreateBackupRe
 	}
 
 	if request.Async {
-		return runCreateBackupAsync(job, request.RequestId)
+		return &apiv1.BackupInfoResponse{
+			RequestId: request.RequestId,
+			Code:      backuppb.ResponseCode_Success,
+			Msg:       "create backup is executing asynchronously",
+		}
 	}
-	return runCreateBackupSync(ctx, job, request.RequestId)
+
+	// The task runs detached in taskMgr — a client disconnect must not kill a
+	// half-done backup — and the handler waits on the request context for its
+	// settled outcome. The v1 sync success response carries only code and msg.
+	snap, err := s.config.taskMgr.Wait(ctx, req.TaskID)
+	if err != nil {
+		return &apiv1.BackupInfoResponse{
+			RequestId: request.RequestId,
+			Code:      backuppb.ResponseCode_Fail,
+			Msg:       err.Error(),
+		}
+	}
+	if snap.State != task.StateSucceeded {
+		var msg string
+		if snap.Error != nil {
+			msg = snap.Error.Error()
+		}
+		return &apiv1.BackupInfoResponse{
+			RequestId: request.RequestId,
+			Code:      backuppb.ResponseCode_Fail,
+			Msg:       msg,
+		}
+	}
+
+	return &apiv1.BackupInfoResponse{Code: backuppb.ResponseCode_Success, Msg: "success"}
 }
 
 func createBackupErrorCode(err error) backuppb.ResponseCode {
@@ -118,52 +144,6 @@ func createBackupErrorCode(err error) backuppb.ResponseCode {
 		return backuppb.ResponseCode_Storage_Not_Ready
 	}
 	return backuppb.ResponseCode_Fail
-}
-
-// runCreateBackupSync releases the job into the background and waits for it
-// to settle on the request path. The v1 success response carries only code
-// and msg — whatever a v1 response needs, this handler assembles itself, and
-// this one needs nothing. The historical handler additionally read the
-// persisted meta after a successful run and answered Fail when that read
-// failed, but the read only fed a payload the response then discarded, so it
-// is gone together with the payload.
-func runCreateBackupSync(ctx context.Context, job app.AsyncJob[jobstate.BackupStatus], requestID string) *apiv1.BackupInfoResponse {
-	// The job runs detached from the request — a client disconnect must not
-	// kill a half-done backup — and the handler answers with the outcome it
-	// settles on.
-	job.Run(context.Background())
-
-	status, err := job.Wait(ctx)
-	if err != nil {
-		// The request context died while waiting; the backup itself keeps
-		// running to completion in the background.
-		return &apiv1.BackupInfoResponse{
-			RequestId: requestID,
-			Code:      backuppb.ResponseCode_Fail,
-			Msg:       err.Error(),
-		}
-	}
-	if status.State == jobstate.BackupStateFail {
-		return &apiv1.BackupInfoResponse{
-			RequestId: requestID,
-			Code:      backuppb.ResponseCode_Fail,
-			Msg:       status.ErrorMessage,
-		}
-	}
-
-	return &apiv1.BackupInfoResponse{Code: backuppb.ResponseCode_Success, Msg: "success"}
-}
-
-// runCreateBackupAsync releases the job and returns immediately; Run is what
-// releases it into the background, the flag only selects not waiting for it.
-func runCreateBackupAsync(job app.AsyncJob[jobstate.BackupStatus], requestID string) *apiv1.BackupInfoResponse {
-	job.Run(context.Background())
-
-	return &apiv1.BackupInfoResponse{
-		RequestId: requestID,
-		Code:      backuppb.ResponseCode_Success,
-		Msg:       "create backup is executing asynchronously",
-	}
 }
 
 // toCreateBackupRequest renders the v1 request into the usecase request. The

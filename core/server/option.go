@@ -42,15 +42,13 @@ type config struct {
 	newGetBackup func(ctx context.Context, params *cfg.Config) (getBackupUC, error)
 
 	// newGetBackupTask is the get-backup-task counterpart of newGetRestore:
-	// job state is process-local, so there is no client to build and
+	// task state is process-local, so there is no client to build and
 	// construction cannot fail. The error stays so the seam matches the
 	// other constructors.
 	newGetBackupTask func() (getBackupTaskUC, error)
 
-	// newBackupJob is the create counterpart of newListBackups, extended with
-	// the request: a backup job is per-request, so building it and registering
-	// it are one step.
-	newBackupJob backupJobFactory
+	// startCreateBackup validates, plans, and submits a backup task into taskMgr.
+	startCreateBackup startCreateBackupFunc
 
 	// newRestoreJob builds and registers the job for one restore request: a
 	// restore job is per-request, so building it and registering it are one
@@ -63,7 +61,7 @@ type config struct {
 }
 
 func newDefaultConfig() *config {
-	return &config{
+	conf := &config{
 		port:    ":8080",
 		taskMgr: task.DefaultManager(),
 		// Go function types do not convert covariantly, so the concrete
@@ -71,6 +69,7 @@ func newDefaultConfig() *config {
 		newListBackups: func(ctx context.Context, params *cfg.Config) (listBackupsUC, error) {
 			return app.NewListBackups(ctx, params)
 		},
+		startCreateBackup:     app.StartCreateBackup,
 		startDelete:           app.StartDelete,
 		startL0Compact:        app.StartL0Compact,
 		l0CompactOutputExists: app.L0CompactOutputExists,
@@ -83,12 +82,6 @@ func newDefaultConfig() *config {
 		newGetBackup: func(ctx context.Context, params *cfg.Config) (getBackupUC, error) {
 			return app.NewGetBackup(ctx, params)
 		},
-		newGetBackupTask: func() (getBackupTaskUC, error) {
-			return app.NewGetBackupTask(jobstate.Default()), nil
-		},
-		newBackupJob: func(ctx context.Context, params *cfg.Config, req app.CreateBackupRequest) (app.AsyncJob[jobstate.BackupStatus], error) {
-			return app.NewBackupJob(ctx, params, jobstate.Default(), req)
-		},
 		newRestoreJob: func(ctx context.Context, params *cfg.Config, req app.RestoreRequest) (restoreJob, error) {
 			return app.NewRestoreJob(ctx, params, jobstate.Default(), req)
 		},
@@ -96,6 +89,10 @@ func newDefaultConfig() *config {
 			return app.NewRestoreSecondaryJob(ctx, params, jobstate.Default(), req)
 		},
 	}
+	conf.newGetBackupTask = func() (getBackupTaskUC, error) {
+		return app.NewGetBackupTask(conf.taskMgr), nil
+	}
+	return conf
 }
 
 // Option is used to config the retry function.
