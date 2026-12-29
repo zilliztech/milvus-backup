@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/zilliztech/milvus-backup/core/backup"
+	"github.com/zilliztech/milvus-backup/internal/backup"
 )
 
 // The --for purpose preset is CLI sugar, phase one: the CLI expands it into the
