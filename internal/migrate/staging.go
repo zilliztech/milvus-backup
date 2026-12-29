@@ -160,19 +160,14 @@ func parseStagingEndpoint(raw string) (endpoint string, useSSL bool) {
 type volumeStorageFactory func(ctx context.Context, creds *credProvider, resp cloud.ApplyVolumeResp) (storage.Client, error)
 
 func newStagingStorage(ctx context.Context, creds *credProvider, resp cloud.ApplyVolumeResp) (storage.Client, error) {
-	var cred storage.Credential
-	switch resp.Cloud {
-	case cfg.ProviderGCP:
-		cred = storage.Credential{Type: storage.OAuth2TokenSource, OAuth2TokenSource: creds}
-	case cfg.ProviderAWS:
-		cred = storage.Credential{Type: storage.AWSCredProvider, AWSCredProvider: creds}
-	default:
-		return nil, fmt.Errorf("migrate: unsupported cloud provider: %s", resp.Cloud)
+	provider, cred, err := resolveStagingCloud(resp.Cloud, creds)
+	if err != nil {
+		return nil, err
 	}
 
 	endpoint, useSSL := parseStagingEndpoint(resp.Endpoint)
 	storeCfg := storage.Config{
-		Provider:   resp.Cloud,
+		Provider:   provider,
 		Endpoint:   endpoint,
 		Region:     resp.Region,
 		UseSSL:     useSSL,
@@ -186,4 +181,19 @@ func newStagingStorage(ctx context.Context, creds *credProvider, resp cloud.Appl
 	}
 
 	return cli, nil
+}
+
+func resolveStagingCloud(raw string, creds *credProvider) (string, storage.Credential, error) {
+	switch strings.ToLower(raw) {
+	case cfg.ProviderGCP:
+		return cfg.ProviderGCP, storage.Credential{Type: storage.OAuth2TokenSource, OAuth2TokenSource: creds}, nil
+	case cfg.ProviderAWS:
+		return cfg.ProviderAWS, storage.Credential{Type: storage.AWSCredProvider, AWSCredProvider: creds}, nil
+	case "ali", "alibaba", "alicloud", cfg.ProviderAliyun:
+		return cfg.ProviderAliyun, storage.Credential{Type: storage.AWSCredProvider, AWSCredProvider: creds}, nil
+	case "tc", cfg.ProviderTencent:
+		return cfg.ProviderTencent, storage.Credential{Type: storage.AWSCredProvider, AWSCredProvider: creds}, nil
+	default:
+		return "", storage.Credential{}, fmt.Errorf("migrate: unsupported cloud provider: %s", raw)
+	}
 }

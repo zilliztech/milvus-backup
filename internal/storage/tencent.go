@@ -24,6 +24,11 @@ func newTencentClient(ctx context.Context, cfg Config) (*s3Client, error) {
 		provider = p
 	case Static:
 		provider = staticS3CredProvider(cfg.Credential)
+	case AWSCredProvider:
+		if cfg.Credential.AWSCredProvider == nil {
+			return nil, fmt.Errorf("storage: tencent credential type %s requires a provider", cfg.Credential.Type.String())
+		}
+		provider = cfg.Credential.AWSCredProvider
 	default:
 		return nil, fmt.Errorf("storage: tencent unsupported credential type: %s", cfg.Credential.Type.String())
 	}
