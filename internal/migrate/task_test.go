@@ -146,7 +146,7 @@ func TestMigratePlanExecution(t *testing.T) {
 			BackupDir:     srcRoot,
 			Concurrency:   2,
 			JobIDOut:      cloudJobID.Writer(),
-			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+			newVolumeStorage: func(context.Context, *credProvider, cloud.ApplyVolumeResp) (storage.Client, error) {
 				return localCli, nil
 			},
 		}))
@@ -247,7 +247,7 @@ func TestMigratePlanExecution(t *testing.T) {
 			CloudCli:      newTestApplyCloudClient("upload/task-1/", &migrateCalled),
 			BackupStorage: localCli,
 			BackupDir:     srcRoot,
-			newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+			newVolumeStorage: func(context.Context, *credProvider, cloud.ApplyVolumeResp) (storage.Client, error) {
 				return dest, nil
 			},
 		}))
@@ -284,7 +284,7 @@ func TestMigratePlanExecution(t *testing.T) {
 				CloudCli:      newTestApplyCloudClient("upload/task-1/", &migrateCalled),
 				BackupStorage: localCli,
 				BackupDir:     srcRoot,
-				newVolumeStorage: func(context.Context, *volume, cloud.ApplyVolumeResp) (storage.Client, error) {
+				newVolumeStorage: func(context.Context, *credProvider, cloud.ApplyVolumeResp) (storage.Client, error) {
 					return dest, nil
 				},
 			}))

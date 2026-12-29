@@ -25,39 +25,32 @@ var (
 	_ task.Describer = (*startMigrateTask)(nil)
 )
 
-// stagingTarget carries the resolved cloud staging client and destination coordinates
-// produced by apply-volume and consumed by upload and start-migrate.
-type stagingTarget struct {
-	cli        storage.Client
-	uploadPath string
-	volumeName string
-}
-
 type applyVolumeTask struct {
-	vol        *volume
+	creds      *credProvider
 	newStorage volumeStorageFactory
 	out        task.SlotWriter[stagingTarget]
 }
 
 func (t *applyVolumeTask) Describe() string {
-	return fmt.Sprintf("cluster=%s", t.vol.clusterID)
+	return fmt.Sprintf("cluster=%s", t.creds.clusterID)
 }
 
 func (t *applyVolumeTask) Execute(ctx context.Context) error {
-	resp, err := t.vol.applyInitial(ctx)
+	resp, err := t.creds.applyInitial(ctx)
 	if err != nil {
-		return fmt.Errorf("migrate: apply volume %w", err)
+		return err
 	}
 
-	cli, err := t.newStorage(ctx, t.vol, resp)
+	cli, err := t.newStorage(ctx, t.creds, *resp)
 	if err != nil {
-		return fmt.Errorf("migrate: new volume storage %w", err)
+		return err
 	}
 
 	t.out.Set(stagingTarget{
 		cli:        cli,
 		uploadPath: resp.UploadPath,
 		volumeName: resp.VolumeName,
+		dataPath:   t.creds.dataPath,
 	})
 	return nil
 }
@@ -199,7 +192,6 @@ type startMigrateTask struct {
 	logger    *zap.Logger
 	cloudCli  cloud.Client
 	clusterID string
-	dataPath  string
 	staging   task.SlotReader[stagingTarget]
 	jobIDOut  task.SlotWriter[string]
 }
@@ -211,10 +203,10 @@ func (t *startMigrateTask) Describe() string {
 func (t *startMigrateTask) Execute(ctx context.Context) error {
 	target, err := t.staging.Get()
 	if err != nil {
-		return fmt.Errorf("migrate: start migrate %w", err)
+		return fmt.Errorf("migrate: start migrate: %w", err)
 	}
 
-	src := cloud.Source{StageName: target.volumeName, DataPath: t.dataPath}
+	src := cloud.Source{StageName: target.volumeName, DataPath: target.dataPath}
 	dest := cloud.Destination{ClusterID: t.clusterID}
 
 	t.logger.Info("trigger migrate job")
@@ -248,10 +240,10 @@ func Plan(args PlanArgs) task.Node {
 	logger := log.With(zap.String("task_id", args.TaskID))
 	newStorage := args.newVolumeStorage
 	if newStorage == nil {
-		newStorage = newVolumeStorage
+		newStorage = newStagingStorage
 	}
 
-	vol := newVolume(args.ClusterID, args.TaskID, args.CloudCli)
+	creds := newCredProvider(args.ClusterID, args.TaskID, args.CloudCli)
 	staging := task.NewSlot[stagingTarget]("staging-volume")
 
 	return task.Serial("migrate",
@@ -266,13 +258,12 @@ func Plan(args PlanArgs) task.Node {
 			logger:    logger,
 			cloudCli:  args.CloudCli,
 			clusterID: args.ClusterID,
-			dataPath:  args.TaskID,
 			staging:   staging.Reader(),
 			jobIDOut:  args.JobIDOut,
 		}),
 	).WithSetup(
 		task.Leaf("apply-volume", &applyVolumeTask{
-			vol:        vol,
+			creds:      creds,
 			newStorage: newStorage,
 			out:        staging.Writer(),
 		}),
