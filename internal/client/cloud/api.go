@@ -13,6 +13,7 @@ import (
 
 type statusCoder interface {
 	code() int
+	message() string
 }
 
 type common[T any] struct {
@@ -21,7 +22,8 @@ type common[T any] struct {
 	Data    T      `json:"data"`
 }
 
-func (c *common[T]) code() int { return c.Code }
+func (c *common[T]) code() int       { return c.Code }
+func (c *common[T]) message() string { return c.Message }
 
 type Credentials struct {
 	ExpireTime   string `json:"expireTime"`
@@ -41,7 +43,7 @@ func mask(s string) string {
 	return "****"
 }
 
-func (cred *Credentials) String() string {
+func (cred Credentials) String() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "expireTime: %s, ", cred.ExpireTime)
 	fmt.Fprintf(&sb, "sessionToken: %s, ", mask(cred.SessionToken))
@@ -55,7 +57,7 @@ type Condition struct {
 	MaxContentLength int `json:"maxContentLength"`
 }
 
-func (c *Condition) String() string {
+func (c Condition) String() string {
 	return fmt.Sprintf("maxContentLength: %d", c.MaxContentLength)
 }
 
@@ -70,7 +72,7 @@ type ApplyVolumeResp struct {
 	VolumeName  string      `json:"volumeName"`
 }
 
-func (a *ApplyVolumeResp) String() string {
+func (a ApplyVolumeResp) String() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "bucketName: %s, ", mask(a.BucketName))
 	fmt.Fprintf(&sb, "cloud: %s, ", a.Cloud)
@@ -78,7 +80,8 @@ func (a *ApplyVolumeResp) String() string {
 	fmt.Fprintf(&sb, "credentials: %s, ", a.Credentials.String())
 	fmt.Fprintf(&sb, "endpoint: %s, ", a.Endpoint)
 	fmt.Fprintf(&sb, "region: %s, ", a.Region)
-	fmt.Fprintf(&sb, "uploadPath: %s", mask(a.UploadPath))
+	fmt.Fprintf(&sb, "uploadPath: %s, ", mask(a.UploadPath))
+	fmt.Fprintf(&sb, "volumeName: %s", a.VolumeName)
 
 	return sb.String()
 }
@@ -110,13 +113,13 @@ type applyVolumeReq struct {
 
 func (a *APIClient) checkResp(httpResp *req.Response, resp statusCoder, err error) error {
 	if err != nil {
-		return fmt.Errorf("cloud: send reqeust failed: %w", err)
+		return fmt.Errorf("cloud: send request failed: %w", err)
 	}
 	if httpResp.IsErrorState() {
 		return fmt.Errorf("cloud: http resp code is error: %v", httpResp)
 	}
 	if resp.code() != 0 {
-		return fmt.Errorf("cloud: inner resp code is error: %v", resp)
+		return fmt.Errorf("cloud: inner resp code is error: code=%d, message=%s", resp.code(), resp.message())
 	}
 
 	return nil
@@ -147,10 +150,6 @@ type Source struct {
 
 type Destination struct {
 	ClusterID string `json:"clusterId"`
-}
-
-func (d *Destination) String() string {
-	return fmt.Sprintf("clusterId: %s", d.ClusterID)
 }
 
 type Migrate struct {
