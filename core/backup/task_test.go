@@ -44,11 +44,11 @@ func (g *recordingGCCtrl) ResumeGC(context.Context) {
 func (g *recordingGCCtrl) PauseCollectionGC(context.Context, int64)  {}
 func (g *recordingGCCtrl) ResumeCollectionGC(context.Context, int64) {}
 
-func TestTask_ExecuteInitClientFailure(t *testing.T) {
+func TestDiscoverInitClientFailure(t *testing.T) {
 	params := cfg.New()
 	params.Milvus.Grpc.TLSMode.Val = cfg.TLSMutual
 
-	err := NewTask(TaskArgs{Params: params}).Execute(context.Background())
+	_, err := Discover(context.Background(), params, Option{})
 	assert.ErrorContains(t, err, "client: load client cert")
 }
 

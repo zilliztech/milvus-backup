@@ -12,9 +12,7 @@ var Default = sync.OnceValue(NewStore)
 
 func NewStore() *Store {
 	return &Store{
-		restoreTask:        make(map[string]*restoreTask),
-		backupTask:         make(map[string]*backupTask),
-		backupNameBackupID: make(map[string]string),
+		restoreTask: make(map[string]*restoreTask),
 	}
 }
 
@@ -25,11 +23,6 @@ type Store struct {
 
 	// restoreID -> restoreTask
 	restoreTask map[string]*restoreTask
-
-	// backupID -> backupTask
-	backupTask map[string]*backupTask
-	// backupName -> backupID
-	backupNameBackupID map[string]string
 }
 
 // AddRestoreTask registers a new task in memory without accessing persistence.
@@ -55,57 +48,4 @@ func (m *Store) GetRestoreTask(taskID string) (RestoreStatus, error) {
 		return RestoreStatus{}, err
 	}
 	return tr.Snapshot(), nil
-}
-
-// AddBackupTask registers one backup job and returns its tracker. A backup
-// name with a live job is refused, so two jobs cannot write one artifact
-// directory concurrently; a failed job does not block a retry. A succeeded
-// one does: the name is taken by its artifact for as long as this process
-// remembers it.
-func (m *Store) AddBackupTask(taskID, backupName string) (*BackupTracker, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if existID, ok := m.backupNameBackupID[backupName]; ok {
-		if exist := m.backupTask[existID]; exist != nil && exist.snapshot().State != BackupStateFail {
-			return nil, fmt.Errorf("%s (existing task %s)", backupName, existID)
-		}
-	}
-
-	task := newBackupTask(taskID, backupName)
-	m.backupTask[taskID] = task
-	m.backupNameBackupID[backupName] = taskID
-
-	return &BackupTracker{task: task}, nil
-}
-
-// GetBackupTask reads a snapshot of one backup job.
-func (m *Store) GetBackupTask(taskID string) (BackupStatus, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	task, ok := m.backupTask[taskID]
-	if !ok {
-		return BackupStatus{}, ErrTaskNotFound
-	}
-
-	return task.snapshot(), nil
-}
-
-// GetBackupTaskByName reads a snapshot of the job behind one backup name.
-func (m *Store) GetBackupTaskByName(backupName string) (BackupStatus, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	taskID, ok := m.backupNameBackupID[backupName]
-	if !ok {
-		return BackupStatus{}, ErrTaskNotFound
-	}
-
-	task, ok := m.backupTask[taskID]
-	if !ok {
-		return BackupStatus{}, ErrTaskNotFound
-	}
-
-	return task.snapshot(), nil
 }

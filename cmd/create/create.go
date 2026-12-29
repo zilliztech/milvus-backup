@@ -16,7 +16,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/filter"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // removedFlags are the create flags dropped in 0.6, after 0.5 accepted them with
@@ -45,6 +45,10 @@ type options struct {
 	dropSnapshotIfExists bool
 
 	forPreset string
+
+	explain bool
+
+	planBackup func(ctx context.Context, params *cfg.Config, req app.CreateBackupRequest) (*task.Tree, error)
 }
 
 func (o *options) validate() error {
@@ -94,6 +98,8 @@ func (o *options) addFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVarP(&o.dropSnapshotIfExists, "drop_snapshot_if_exists", "", false, "drop a snapshot of the same name before creating the backup's own snapshot, to clear a leftover from an earlier run that died mid-flight; snapshot format only")
 
 	cmd.Flags().StringVarP(&o.forPreset, "for", "", "", "purpose preset, one of [archive, clone, secondary]: forces the option values the matching restore path requires, overriding conflicting flags")
+
+	cmd.Flags().BoolVar(&o.explain, "explain", false, "print the execution plan without creating the backup")
 
 	flags.AddRemoved(cmd, removedFlags)
 }
@@ -151,7 +157,6 @@ func (o *options) toOption(params *cfg.Config) (backup.Option, error) {
 
 func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	start := time.Now()
-
 	ctx := context.Background()
 
 	opt, err := o.toOption(params)
@@ -159,40 +164,37 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 		return fmt.Errorf("create: build option: %w", err)
 	}
 
+	if o.explain {
+		planFn := o.planBackup
+		if planFn == nil {
+			planFn = app.PlanCreateBackup
+		}
+		tree, err := planFn(ctx, params, app.CreateBackupRequest{Option: opt})
+		if err != nil {
+			return fmt.Errorf("create: plan backup: %w", err)
+		}
+		return ui.WritePlan(cmd.OutOrStdout(), tree.Snapshot())
+	}
+
 	if summary := presetSummary(o.forPreset, opt); summary != "" {
 		cmd.Println(summary)
 	}
 
-	store := jobstate.Default()
+	mgr := task.DefaultManager()
 	taskID := uuid.NewString()
-	job, err := app.NewBackupJob(ctx, params, store, app.CreateBackupRequest{
+	if err := app.StartCreateBackup(ctx, params, mgr, app.CreateBackupRequest{
 		TaskID: taskID,
 		Option: opt,
-	})
-	if err != nil {
-		return fmt.Errorf("create: new backup job: %w", err)
+	}); err != nil {
+		return fmt.Errorf("create: start backup: %w", err)
 	}
 
-	// The CLI exposes no async form: the job runs detached and the command
-	// waits on it. On a terminal it renders progress from job-store
-	// snapshots; piped output keeps the old plain behavior, so scripts and
-	// CI logs never see bar frames.
-	job.Run(ctx)
-
-	var status jobstate.BackupStatus
-	if ui.IsTerminal() {
-		sess := ui.NewSession()
-		defer sess.Close()
-		status, err = renderBackup(ctx, sess, store, taskID, 200*time.Millisecond, params.Backup.Concurrency.Collections.Val)
-		sess.Close()
-	} else {
-		status, err = job.Wait(ctx)
-	}
+	snap, err := ui.Wait(ctx, mgr, taskID)
 	if err != nil {
-		return fmt.Errorf("create: wait backup job: %w", err)
+		return fmt.Errorf("create: wait backup: %w", err)
 	}
-	if status.State == jobstate.BackupStateFail {
-		return fmt.Errorf("create: run backup job: %s", status.ErrorMessage)
+	if snap.State != task.StateSucceeded {
+		return fmt.Errorf("create: run backup: %w", snap.Error)
 	}
 
 	cmd.Println("create backup success")
