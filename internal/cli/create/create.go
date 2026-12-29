@@ -10,10 +10,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zilliztech/milvus-backup/app"
-	"github.com/zilliztech/milvus-backup/cmd/flags"
-	"github.com/zilliztech/milvus-backup/cmd/root"
 	"github.com/zilliztech/milvus-backup/internal/backup"
 	"github.com/zilliztech/milvus-backup/internal/cfg"
+	"github.com/zilliztech/milvus-backup/internal/cli/flags"
 	"github.com/zilliztech/milvus-backup/internal/cli/ui"
 	"github.com/zilliztech/milvus-backup/internal/filter"
 	"github.com/zilliztech/milvus-backup/internal/task"
@@ -198,7 +197,7 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	return nil
 }
 
-func NewCmd(opt *root.Options) *cobra.Command {
+func NewCmd(initCfg func() (*cfg.Config, error)) *cobra.Command {
 	var o options
 
 	cmd := &cobra.Command{
@@ -210,7 +209,7 @@ func NewCmd(opt *root.Options) *cobra.Command {
 				return err
 			}
 
-			params, err := opt.InitGlobalVars()
+			params, err := initCfg()
 			if err != nil {
 				return err
 			}

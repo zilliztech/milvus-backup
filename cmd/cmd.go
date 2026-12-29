@@ -5,12 +5,12 @@ import (
 
 	"github.com/zilliztech/milvus-backup/cmd/check"
 	"github.com/zilliztech/milvus-backup/cmd/config"
-	"github.com/zilliztech/milvus-backup/cmd/create"
 	"github.com/zilliztech/milvus-backup/cmd/get"
 	"github.com/zilliztech/milvus-backup/cmd/list"
 	"github.com/zilliztech/milvus-backup/cmd/restore"
 	"github.com/zilliztech/milvus-backup/cmd/root"
 	"github.com/zilliztech/milvus-backup/cmd/server"
+	"github.com/zilliztech/milvus-backup/internal/cli/create"
 	"github.com/zilliztech/milvus-backup/internal/cli/del"
 	"github.com/zilliztech/milvus-backup/internal/cli/l0compact"
 	"github.com/zilliztech/milvus-backup/internal/cli/migrate"
@@ -26,7 +26,7 @@ func Execute() {
 
 	cmd.AddCommand(check.NewCmd(&opt))
 	cmd.AddCommand(config.NewCmd(&opt))
-	cmd.AddCommand(create.NewCmd(&opt))
+	cmd.AddCommand(create.NewCmd(opt.InitGlobalVars))
 	cmd.AddCommand(del.NewCmd(opt.InitGlobalVars))
 	cmd.AddCommand(get.NewCmd(&opt))
 	cmd.AddCommand(l0compact.NewCmd(opt.InitGlobalVars))
