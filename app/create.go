@@ -15,6 +15,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // ErrStorageNotReady means storage admission failed before a job was registered.
@@ -22,6 +23,15 @@ import (
 var ErrStorageNotReady = errors.New("storage not ready")
 
 const createStoragePreflightTimeout = 10 * time.Second
+
+func backupCreateAlias(name string) string {
+	return "backup_create:" + name
+}
+
+type (
+	discoverBackupFunc func(ctx context.Context, params *cfg.Config, opt backup.Option) (backup.Discovery, error)
+	planBackupFunc     func(args backup.PlanArgs) (task.Node, error)
+)
 
 // BackupJob is one registered create-backup run. A job is what a create call
 // makes: the backup artifact is what a
@@ -103,6 +113,91 @@ type CreateBackupRequest struct {
 	// like. Option.BackupName is also the key the job is visible under to
 	// the task APIs, so it must be the one name the transport validated.
 	Option backup.Option
+}
+
+// StartCreateBackup validates storage admission, discovers target databases and
+// collections, builds the backup task tree, and submits it to mgr. Admission
+// runs on ctx so unreachable storage, an existing artifact directory, or a
+// duplicate live backup fails immediately before any task runs; once submitted,
+// the backup runs detached in mgr.
+func StartCreateBackup(ctx context.Context, params *cfg.Config, mgr *task.Manager, req CreateBackupRequest) error {
+	backupStorage, err := storage.NewBackupStorage(ctx, params)
+	if err != nil {
+		return fmt.Errorf("app: %w", err)
+	}
+
+	milvusStorage, err := storage.NewMilvusStorage(ctx, params)
+	if err != nil {
+		return fmt.Errorf("app: %w", err)
+	}
+
+	return startCreateBackup(ctx, params, mgr, milvusStorage, backupStorage, backup.Discover, backup.Plan, req)
+}
+
+func startCreateBackup(
+	ctx context.Context,
+	params *cfg.Config,
+	mgr *task.Manager,
+	milvusStorage, backupStorage storage.Client,
+	discoverFn discoverBackupFunc,
+	planFn planBackupFunc,
+	req CreateBackupRequest,
+) error {
+	if err := preflightSourceStorage(ctx, params, milvusStorage, req.Option.Strategy); err != nil {
+		return err
+	}
+
+	backupRoot := mpath.BackupRootDir(params.Backup.Storage.RootPath.Val)
+	if err := storage.CreateBucketIfNotExist(ctx, backupStorage, backupRoot); err != nil {
+		return fmt.Errorf("app: ensure backup bucket: %w", err)
+	}
+
+	backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, req.Option.BackupName)
+	if err := preflightBackupDir(ctx, backupStorage, backupDir, req.Option.BackupName); err != nil {
+		return err
+	}
+
+	var copier storage.Copier
+	if req.Option.Strategy != backup.StrategyMetaOnly {
+		var err error
+		copier, err = newBackupCopier(params, milvusStorage, backupStorage)
+		if err != nil {
+			return err
+		}
+	}
+
+	discovery, err := discoverFn(ctx, params, req.Option)
+	if err != nil {
+		return fmt.Errorf("app: discover backup: %w", err)
+	}
+
+	root, err := planFn(backup.PlanArgs{
+		TaskID:        req.TaskID,
+		Option:        req.Option,
+		Discovery:     discovery,
+		MilvusStorage: milvusStorage,
+		BackupStorage: backupStorage,
+		BackupDir:     backupDir,
+		Copier:        copier,
+		Params:        params,
+	})
+	if err != nil {
+		return fmt.Errorf("app: plan backup: %w", err)
+	}
+
+	tree, err := task.NewTree(root)
+	if err != nil {
+		return fmt.Errorf("app: build backup task tree: %w", err)
+	}
+
+	if err := mgr.Submit(req.TaskID, tree,
+		task.WithExclusiveKey("backup:"+req.Option.BackupName),
+		task.WithAlias(backupCreateAlias(req.Option.BackupName)),
+	); err != nil {
+		return fmt.Errorf("app: submit backup task: %w", err)
+	}
+
+	return nil
 }
 
 // NewBackupJob creates both storage clients from the config and registers the

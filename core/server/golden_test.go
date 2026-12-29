@@ -16,9 +16,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/app"
+	"github.com/zilliztech/milvus-backup/core/backup"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // The v1 wire shape is an external contract, and this package carries the
@@ -104,25 +106,25 @@ func newGoldenRestoreStatus() jobstate.RestoreStatus {
 
 func TestGoldenV1(t *testing.T) {
 	t.Run("CreateSyncSuccess", func(t *testing.T) {
-		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateBackup{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateAsyncSuccess", func(t *testing.T) {
-		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateBackup{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1","async":true}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateParamError", func(t *testing.T) {
-		s := newTestServer(t, withCreateBackup(&stubCreateFactory{}))
+		s := newTestServer(t, withCreateBackup(&stubCreateBackup{}))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"bad/name"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
 	})
 
 	t.Run("CreateJobFail", func(t *testing.T) {
-		stub := &stubCreateFactory{newErr: assert.AnError}
+		stub := &stubCreateBackup{startErr: assert.AnError}
 		s := newTestServer(t, withCreateBackup(stub))
 		body := call(t, s, http.MethodPost, "/api/v1/create", `{"backup_name":"backup1"}`, "rid-1")
 		assertGolden(t, t.Name(), body)
@@ -161,9 +163,12 @@ func TestGoldenV1(t *testing.T) {
 		// its tag visible: zero-able fields the wire never omits (size,
 		// has_index) sit next to ones it does (schema, index_infos), so the
 		// golden tells the two apart.
-		task := &jobstate.BackupStatus{
-			ID: "task-1", Name: "backup1", State: jobstate.BackupStateSuccess,
-			StartTime: time.Unix(1, 0), EndTime: time.Unix(2, 0),
+		snap := &task.NodeSnapshot{
+			Name:      "backup",
+			State:     task.StateSucceeded,
+			Labels:    task.Labels{backup.LabelBackupName: "backup1"},
+			StartTime: time.Unix(1, 0),
+			EndTime:   time.Unix(2, 0),
 		}
 		backup := &stubGetBackup{
 			info: &backuppb.BackupInfo{
@@ -180,7 +185,7 @@ func TestGoldenV1(t *testing.T) {
 			},
 			size: 42,
 		}
-		s := newTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{status: task}, nil))
+		s := newTestServer(t, withGetBackup(backup, nil), withGetBackupTask(&stubGetBackupTask{taskID: "task-1", snap: snap}, nil))
 
 		body := call(t, s, http.MethodGet, "/api/v1/get_backup?backup_name=backup1", "", "rid-1")
 		assertGolden(t, t.Name(), body)

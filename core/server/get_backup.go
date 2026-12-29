@@ -10,9 +10,10 @@ import (
 
 	"github.com/zilliztech/milvus-backup/app"
 	"github.com/zilliztech/milvus-backup/core/apiv1"
+	"github.com/zilliztech/milvus-backup/core/backup"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
 	"github.com/zilliztech/milvus-backup/internal/log"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // getBackupUC is the slice of app.GetBackup the handler needs. The consumer
@@ -22,10 +23,10 @@ type getBackupUC interface {
 	Execute(ctx context.Context, name string) (*backuppb.BackupInfo, int64, error)
 }
 
-// getBackupTaskUC is the job-half counterpart of getBackupUC, the slice of
+// getBackupTaskUC is the task-half counterpart of getBackupUC, the slice of
 // app.GetBackupTask the handler needs.
 type getBackupTaskUC interface {
-	Execute(ctx context.Context, req app.GetBackupTaskRequest) (jobstate.BackupStatus, error)
+	Execute(ctx context.Context, req app.GetBackupTaskRequest) (string, task.NodeSnapshot, error)
 }
 
 // Get backup Get backup interface
@@ -93,27 +94,27 @@ func (s *Server) handleGetBackup(c *echo.Context) error {
 		return writeResponse(c, resp)
 	}
 
-	// The job half. An ID selects the job directly and resolves the backup
+	// The task half. An ID selects the task directly and resolves the backup
 	// name through it; an unknown ID has nothing to fall back to. A name only
-	// probes for a job — most backups outlive their creating process, so a
+	// probes for a task — most backups outlive their creating process, so a
 	// miss is the common case, not an error.
-	var task *jobstate.BackupStatus
+	var taskSnap *apiv1.BackupTaskSnapshot
 	if id != "" {
-		status, err := taskUC.Execute(ctx, app.GetBackupTaskRequest{ID: id})
+		taskID, snap, err := taskUC.Execute(ctx, app.GetBackupTaskRequest{ID: id})
 		if err != nil {
 			resp.Code = backuppb.ResponseCode_Fail
 			resp.Msg = err.Error()
 			return writeResponse(c, resp)
 		}
-		task = &status
-		name = status.Name
+		taskSnap = &apiv1.BackupTaskSnapshot{ID: taskID, Snapshot: snap}
+		name = snap.Labels[backup.LabelBackupName]
 	} else {
-		status, err := taskUC.Execute(ctx, app.GetBackupTaskRequest{Name: name})
+		taskID, snap, err := taskUC.Execute(ctx, app.GetBackupTaskRequest{Name: name})
 		switch {
 		case err == nil:
-			task = &status
-		case errors.Is(err, jobstate.ErrTaskNotFound):
-			task = nil
+			taskSnap = &apiv1.BackupTaskSnapshot{ID: taskID, Snapshot: snap}
+		case errors.Is(err, task.ErrNotFound):
+			taskSnap = nil
 		default:
 			resp.Code = backuppb.ResponseCode_Fail
 			resp.Msg = err.Error()
@@ -121,7 +122,7 @@ func (s *Server) handleGetBackup(c *echo.Context) error {
 		}
 	}
 
-	// The artifact half. A miss is not an error either while the job is
+	// The artifact half. A miss is not an error either while the task is
 	// still in flight and has persisted nothing yet.
 	metaInfo, metaSize, err := backupUC.Execute(ctx, name)
 	switch {
@@ -134,20 +135,20 @@ func (s *Server) handleGetBackup(c *echo.Context) error {
 		return writeResponse(c, resp)
 	}
 
-	// The merge: the artifact is the source of truth, the job overlays
-	// progress. A job that reports success while its artifact is missing is
+	// The merge: the artifact is the source of truth, the task overlays
+	// progress. A task that reports success while its artifact is missing is
 	// an error — the backup it claims to have produced is gone. A selector
 	// with neither half behind it is not found, not success with zeros.
 	switch {
 	case metaInfo != nil:
-		// The artifact is the answer; the job, when known, overlays progress.
-	case task != nil && task.State == jobstate.BackupStateSuccess:
+		// The artifact is the answer; the task, when known, overlays progress.
+	case taskSnap != nil && taskSnap.Snapshot.State == task.StateSucceeded:
 		resp.Code = backuppb.ResponseCode_Fail
 		resp.Msg = "server: backup task " + name + " reports success but its meta is missing"
 		return writeResponse(c, resp)
-	case task != nil:
-		// An in-flight or failed job that has persisted nothing yet: the
-		// job view alone is the answer.
+	case taskSnap != nil:
+		// An in-flight or failed task that has persisted nothing yet: the
+		// task view alone is the answer.
 	default:
 		resp.Code = backuppb.ResponseCode_Fail
 		resp.Msg = "server: backup " + name + " not found"
@@ -156,7 +157,7 @@ func (s *Server) handleGetBackup(c *echo.Context) error {
 
 	resp.Code = backuppb.ResponseCode_Success
 	resp.Msg = "success"
-	resp.Data = apiv1.NewBackupInfoBrief(task, metaInfo, metaSize)
+	resp.Data = apiv1.NewBackupInfoBrief(taskSnap, metaInfo, metaSize)
 
 	log.Info("response get backup response", zap.Any("resp", resp))
 	return writeResponse(c, resp)

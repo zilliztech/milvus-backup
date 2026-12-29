@@ -4,53 +4,56 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/core/backup"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
-// GetBackupTask reads the state of one backup job. The job half of a backup
-// lives only in the job state store, so like its sister GetRestore this usecase
+// GetBackupTask reads the state of one backup task. The task half of a backup
+// lives only in the task manager, so like its sister GetRestore this usecase
 // never touches storage, there is nothing to construct and construction
 // cannot fail.
 type GetBackupTask struct {
-	store *jobstate.Store
+	mgr *task.Manager
 }
 
-// NewGetBackupTask builds the usecase on the given job state store; the server
+// NewGetBackupTask builds the usecase on the given task manager; the server
 // wiring passes the process-local one. That manager's state dies with the
-// process — an artifact whose creating process has restarted has no job half
+// process — an artifact whose creating process has restarted has no task half
 // anymore and is read through GetBackup alone.
-func NewGetBackupTask(store *jobstate.Store) *GetBackupTask {
-	return &GetBackupTask{store: store}
+func NewGetBackupTask(mgr *task.Manager) *GetBackupTask {
+	return &GetBackupTask{mgr: mgr}
 }
 
-// GetBackupTaskRequest selects the job to read. Name and ID are alternative
+// GetBackupTaskRequest selects the task to read. Name and ID are alternative
 // selectors; the ID wins when both are set, because only the ID can pin down
-// one of several jobs that shared the name.
+// one of several tasks that shared the name.
 type GetBackupTaskRequest struct {
 	Name string
 	ID   string
 }
 
-// Execute returns the job state store's snapshot of the selected job. An
-// unknown selector is jobstate.ErrTaskNotFound, not a silent success. The
-// store's snapshot type travels unchanged, as in GetRestore: an app-defined
-// struct would only rename it.
-func (uc *GetBackupTask) Execute(ctx context.Context, req GetBackupTaskRequest) (jobstate.BackupStatus, error) {
+// Execute returns the task manager's ID and snapshot of the selected create-
+// backup task. An unknown selector — or an ID belonging to a non-backup task —
+// returns task.ErrNotFound, not a silent success.
+func (uc *GetBackupTask) Execute(_ context.Context, req GetBackupTaskRequest) (string, task.NodeSnapshot, error) {
 	if req.Name == "" && req.ID == "" {
-		return jobstate.BackupStatus{}, fmt.Errorf("app: empty backup name and backup id")
+		return "", task.NodeSnapshot{}, fmt.Errorf("app: empty backup name and backup id")
 	}
 
 	if req.ID != "" {
-		task, err := uc.store.GetBackupTask(req.ID)
+		snap, err := uc.mgr.Snapshot(req.ID)
 		if err != nil {
-			return jobstate.BackupStatus{}, fmt.Errorf("app: get backup task %w", err)
+			return "", task.NodeSnapshot{}, fmt.Errorf("app: get backup task %w", err)
 		}
-		return task, nil
+		if snap.Labels[backup.LabelBackupName] == "" {
+			return "", task.NodeSnapshot{}, fmt.Errorf("app: get backup task %w", task.ErrNotFound)
+		}
+		return req.ID, snap, nil
 	}
 
-	task, err := uc.store.GetBackupTaskByName(req.Name)
+	id, snap, err := uc.mgr.SnapshotByAlias(backupCreateAlias(req.Name))
 	if err != nil {
-		return jobstate.BackupStatus{}, fmt.Errorf("app: get backup task %w", err)
+		return "", task.NodeSnapshot{}, fmt.Errorf("app: get backup task %w", err)
 	}
-	return task, nil
+	return id, snap, nil
 }

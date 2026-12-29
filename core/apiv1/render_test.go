@@ -8,9 +8,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zilliztech/milvus-backup/core/backup"
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/jobstate"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 func TestNewRestoreCollTaskResp(t *testing.T) {
@@ -205,85 +207,125 @@ func TestRestoreProgress(t *testing.T) {
 }
 
 func TestBackupStateToPB(t *testing.T) {
-	// The v1 pb enum is coarser than jobstate: both executing phases map to EXECUTING.
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateDatabaseExecuting))
-	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(jobstate.BackupStateCollectionExecuting))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_INITIAL, backupStateToPB(task.StatePending))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_EXECUTING, backupStateToPB(task.StateRunning))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_SUCCESS, backupStateToPB(task.StateSucceeded))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_FAIL, backupStateToPB(task.StateFailed))
+	assert.Equal(t, backuppb.BackupTaskStateCode_BACKUP_FAIL, backupStateToPB(task.StateCanceled))
 }
 
 // The progress mapping is the v1 wire's historical contract; these cases pin
-// the numbers the old view interface used to compute.
+// the numbers projected from labeled task tree snapshots.
 func TestBackupCollProgress(t *testing.T) {
 	t.Run("DDLHalfOnly", func(t *testing.T) {
-		// A meta_only collection has no data half: the schema half is the
-		// whole story, and its success reads as done.
-		assert.Equal(t, int32(1), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStatePending}}))
-		assert.Equal(t, int32(5), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStateExecuting}}))
-		assert.Equal(t, int32(100), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStateSuccess}}))
-		assert.Equal(t, int32(0), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStateFail}}))
+		assert.Equal(t, int32(1), backupCollProgress(&backupCollSnapshot{ddl: &task.NodeSnapshot{State: task.StatePending}}, false, false))
+		assert.Equal(t, int32(5), backupCollProgress(&backupCollSnapshot{ddl: &task.NodeSnapshot{State: task.StateRunning}}, false, false))
+		assert.Equal(t, int32(100), backupCollProgress(&backupCollSnapshot{ddl: &task.NodeSnapshot{State: task.StateSucceeded}}, false, false))
+		assert.Equal(t, int32(0), backupCollProgress(&backupCollSnapshot{ddl: &task.NodeSnapshot{State: task.StateFailed}}, false, false))
 	})
 
 	t.Run("DMLHalfDrives", func(t *testing.T) {
-		assert.Equal(t, int32(10), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStatePending}}))
-		assert.Equal(t, int32(15), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStatePrepare}}))
-		assert.Equal(t, int32(100), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateSuccess}}))
-		assert.Equal(t, int32(0), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateFail}}))
+		assert.Equal(t, int32(10), backupCollProgress(&backupCollSnapshot{dml: &task.NodeSnapshot{State: task.StatePending}}, false, false))
+		assert.Equal(t, int32(12), backupCollProgress(&backupCollSnapshot{dml: &task.NodeSnapshot{State: task.StatePending}}, true, false))
+		assert.Equal(t, int32(12), backupCollProgress(&backupCollSnapshot{
+			flush: &task.NodeSnapshot{State: task.StateRunning},
+			dml:   &task.NodeSnapshot{State: task.StatePending},
+		}, false, false))
+		assert.Equal(t, int32(15), backupCollProgress(&backupCollSnapshot{dml: &task.NodeSnapshot{State: task.StateRunning}}, false, false))
+		assert.Equal(t, int32(100), backupCollProgress(&backupCollSnapshot{dml: &task.NodeSnapshot{State: task.StateSucceeded}}, false, false))
+		assert.Equal(t, int32(0), backupCollProgress(&backupCollSnapshot{dml: &task.NodeSnapshot{State: task.StateFailed}}, false, false))
 	})
 
 	t.Run("FailOnEitherHalfZeroes", func(t *testing.T) {
-		assert.Equal(t, int32(0), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStateFail},
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStatePending}}))
-		assert.Equal(t, int32(0), backupCollProgress(jobstate.BackupCollStatus{
-			DDL: &jobstate.BackupCollDDLStatus{State: jobstate.BackupCollDDLStateSuccess},
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateFail}}))
+		assert.Equal(t, int32(0), backupCollProgress(&backupCollSnapshot{
+			ddl: &task.NodeSnapshot{State: task.StateFailed},
+			dml: &task.NodeSnapshot{State: task.StatePending},
+		}, false, false))
+		assert.Equal(t, int32(0), backupCollProgress(&backupCollSnapshot{
+			ddl: &task.NodeSnapshot{State: task.StateSucceeded},
+			dml: &task.NodeSnapshot{State: task.StateFailed},
+		}, false, false))
+		assert.Equal(t, int32(0), backupCollProgress(&backupCollSnapshot{
+			dml: &task.NodeSnapshot{State: task.StatePending},
+		}, false, true))
 	})
 
-	t.Run("MappedProgress", func(t *testing.T) {
-		assert.Equal(t, int32(15), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateExecuting, TotalSize: 100, CopiedSize: 0}}))
-		assert.Equal(t, int32(57), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateExecuting, TotalSize: 100, CopiedSize: 50}}))
-		assert.Equal(t, int32(100), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateExecuting, TotalSize: 100, CopiedSize: 100}}))
-		// total size is 0, so we just return 15
-		assert.Equal(t, int32(15), backupCollProgress(jobstate.BackupCollStatus{
-			DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateExecuting, TotalSize: 0, CopiedSize: 100}}))
+	t.Run("MappedCopyProgress", func(t *testing.T) {
+		dmlMeter := func(done, total int64, exact bool) *backupCollSnapshot {
+			return &backupCollSnapshot{
+				dml: &task.NodeSnapshot{
+					State: task.StateRunning,
+					Meter: &task.Meter{Unit: task.UnitBytes, Done: done, Total: total, TotalExact: exact},
+				},
+			}
+		}
+		assert.Equal(t, int32(15), backupCollProgress(dmlMeter(0, 100, true), false, false))
+		assert.Equal(t, int32(57), backupCollProgress(dmlMeter(50, 100, true), false, false))
+		assert.Equal(t, int32(100), backupCollProgress(dmlMeter(100, 100, true), false, false))
+		assert.Equal(t, int32(15), backupCollProgress(dmlMeter(0, 0, true), false, false))
+		assert.Equal(t, int32(15), backupCollProgress(dmlMeter(50, 100, false), false, false))
 	})
 }
 
 func TestBackupProgress(t *testing.T) {
-	t.Run("Success", func(t *testing.T) {
-		assert.Equal(t, int32(100), backupProgress(&jobstate.BackupStatus{State: jobstate.BackupStateSuccess}))
+	t.Run("LifecyclePhases", func(t *testing.T) {
+		assert.Equal(t, int32(1), backupProgress(task.NodeSnapshot{State: task.StatePending}))
+		assert.Equal(t, int32(100), backupProgress(task.NodeSnapshot{State: task.StateSucceeded}))
+		assert.Equal(t, int32(0), backupProgress(task.NodeSnapshot{State: task.StateFailed}))
+
+		// Setup running while databases still pending stays at 1.
+		assert.Equal(t, int32(1), backupProgress(task.NodeSnapshot{
+			State: task.StateRunning,
+			Children: []task.NodeSnapshot{
+				{Name: "init-clients", State: task.StateRunning},
+				{Name: "databases", State: task.StatePending, Labels: task.Labels{backup.LabelPhase: backup.PhaseDatabase}},
+			},
+		}))
+
+		// Databases executing reports 5.
+		assert.Equal(t, int32(5), backupProgress(task.NodeSnapshot{
+			State: task.StateRunning,
+			Children: []task.NodeSnapshot{
+				{Name: "databases", State: task.StateRunning, Labels: task.Labels{backup.LabelPhase: backup.PhaseDatabase}},
+				{Name: "collections", State: task.StatePending, Labels: task.Labels{backup.LabelPhase: backup.PhaseCollection}},
+			},
+		}))
+
+		// Collection executing with zero collections (e.g., empty BulkFlush) reports 5.
+		assert.Equal(t, int32(5), backupProgress(task.NodeSnapshot{
+			State: task.StateRunning,
+			Children: []task.NodeSnapshot{
+				{Name: "collections", State: task.StateRunning, Labels: task.Labels{backup.LabelPhase: backup.PhaseCollection}},
+			},
+		}))
 	})
 
-	t.Run("DatabaseExecuting", func(t *testing.T) {
-		assert.Equal(t, int32(5), backupProgress(&jobstate.BackupStatus{State: jobstate.BackupStateDatabaseExecuting}))
-	})
-
-	t.Run("CollectionExecuting", func(t *testing.T) {
-		status := &jobstate.BackupStatus{
-			State: jobstate.BackupStateCollectionExecuting,
-			Colls: map[collref.Name]jobstate.BackupCollStatus{
-				collref.New("db1", "coll1"): {
-					DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateExecuting, TotalSize: 100, CopiedSize: 50}},
-				collref.New("db1", "coll2"): {
-					DML: &jobstate.BackupCollDMLStatus{State: jobstate.BackupCollDMLStateSuccess}},
+	t.Run("AveragesCollectionsOntoFiveToHundred", func(t *testing.T) {
+		snap := task.NodeSnapshot{
+			State: task.StateRunning,
+			Children: []task.NodeSnapshot{
+				{
+					Name:   "collections",
+					State:  task.StateRunning,
+					Labels: task.Labels{backup.LabelPhase: backup.PhaseCollection},
+					Children: []task.NodeSnapshot{
+						{
+							Name:   "coll:db1.coll1",
+							State:  task.StateRunning,
+							Labels: task.Labels{backup.LabelColl: "db1.coll1", backup.LabelPhase: backup.PhaseDML},
+							Meter:  &task.Meter{Unit: task.UnitBytes, Done: 50, Total: 100, TotalExact: true},
+						},
+						{
+							Name:   "coll:db1.coll2",
+							State:  task.StateSucceeded,
+							Labels: task.Labels{backup.LabelColl: "db1.coll2", backup.LabelPhase: backup.PhaseDML},
+						},
+					},
+				},
 			},
 		}
 
-		assert.Equal(t, int32(79), backupProgress(status))
-	})
-
-	t.Run("CollectionExecutingWithoutCollections", func(t *testing.T) {
-		status := &jobstate.BackupStatus{State: jobstate.BackupStateCollectionExecuting}
-		assert.Equal(t, int32(5), backupProgress(status))
+		// (57 + 100) / 2 * 0.95 + 5 = 79
+		assert.Equal(t, int32(79), backupProgress(snap))
 	})
 }
