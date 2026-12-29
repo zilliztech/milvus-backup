@@ -157,8 +157,6 @@ func parseStagingEndpoint(raw string) (endpoint string, useSSL bool) {
 	}
 }
 
-type volumeStorageFactory func(ctx context.Context, creds *credProvider, resp cloud.ApplyVolumeResp) (storage.Client, error)
-
 func newStagingStorage(ctx context.Context, creds *credProvider, resp cloud.ApplyVolumeResp) (storage.Client, error) {
 	var cred storage.Credential
 	switch resp.Cloud {

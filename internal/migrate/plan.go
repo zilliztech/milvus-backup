@@ -21,14 +21,69 @@ var (
 	_ task.Executor  = (*uploadTask)(nil)
 	_ task.Metered   = (*uploadTask)(nil)
 	_ task.Describer = (*uploadTask)(nil)
+	_ task.Executor  = (*verifyTask)(nil)
+	_ task.Describer = (*verifyTask)(nil)
 	_ task.Executor  = (*startMigrateTask)(nil)
 	_ task.Describer = (*startMigrateTask)(nil)
 )
 
+// PlanArgs carries the dependencies needed to construct one migrate task plan.
+type PlanArgs struct {
+	TaskID        string
+	BackupName    string
+	ClusterID     string
+	CloudCli      cloud.Client
+	BackupStorage storage.Client
+	BackupDir     string
+	Concurrency   int
+	JobIDOut      task.SlotWriter[string]
+}
+
+// Plan builds the serial task node (setup apply-volume -> upload -> verify ->
+// start-migrate) rooted at "migrate" without performing any remote side effects.
+func Plan(args PlanArgs) task.Node {
+	logger := log.L()
+	if args.TaskID != "" {
+		logger = log.With(zap.String("task_id", args.TaskID))
+	}
+
+	creds := newCredProvider(args.ClusterID, args.TaskID, args.CloudCli)
+	staging := task.NewSlot[stagingTarget]("staging-volume")
+	expected := task.NewSlot[map[string]int64]("expected-objects")
+
+	return task.Serial("migrate",
+		task.Leaf("upload", &uploadTask{
+			logger:      logger,
+			src:         args.BackupStorage,
+			srcPrefix:   args.BackupDir,
+			concurrency: args.Concurrency,
+			staging:     staging.Reader(),
+			expectedOut: expected.Writer(),
+		}),
+		task.Leaf("verify", &verifyTask{
+			logger:    logger,
+			clusterID: args.ClusterID,
+			staging:   staging.Reader(),
+			expected:  expected.Reader(),
+		}),
+		task.Leaf("start-migrate", &startMigrateTask{
+			logger:    logger,
+			cloudCli:  args.CloudCli,
+			clusterID: args.ClusterID,
+			staging:   staging.Reader(),
+			jobIDOut:  args.JobIDOut,
+		}),
+	).WithSetup(
+		task.Leaf("apply-volume", &applyVolumeTask{
+			creds: creds,
+			out:   staging.Writer(),
+		}),
+	).WithDesc(fmt.Sprintf("backup=%s", args.BackupName))
+}
+
 type applyVolumeTask struct {
-	creds      *credProvider
-	newStorage volumeStorageFactory
-	out        task.SlotWriter[stagingTarget]
+	creds *credProvider
+	out   task.SlotWriter[stagingTarget]
 }
 
 func (t *applyVolumeTask) Describe() string {
@@ -41,7 +96,7 @@ func (t *applyVolumeTask) Execute(ctx context.Context) error {
 		return err
 	}
 
-	cli, err := t.newStorage(ctx, t.creds, *resp)
+	cli, err := newStagingStorage(ctx, t.creds, *resp)
 	if err != nil {
 		return err
 	}
@@ -55,37 +110,17 @@ func (t *applyVolumeTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-type uploadStage uint32
-
-const (
-	uploadStageListing uploadStage = iota
-	uploadStageUploading
-	uploadStageVerifying
-)
-
-func (s uploadStage) phase() string {
-	switch s {
-	case uploadStageListing:
-		return "listing objects"
-	case uploadStageUploading:
-		return "uploading"
-	case uploadStageVerifying:
-		return "verifying"
-	default:
-		return ""
-	}
-}
-
 type uploadTask struct {
 	logger      *zap.Logger
 	src         storage.Client
 	srcPrefix   string
 	concurrency int
 	staging     task.SlotReader[stagingTarget]
+	expectedOut task.SlotWriter[map[string]int64]
 
-	copied     atomic.Int64
-	discovered atomic.Int64
-	stage      atomic.Uint32
+	copied      atomic.Int64
+	discovered  atomic.Int64
+	listingDone atomic.Bool
 }
 
 func (t *uploadTask) Describe() string {
@@ -98,31 +133,26 @@ func (t *uploadTask) Describe() string {
 
 func (t *uploadTask) Meter() task.Meter {
 	done := t.copied.Load()
-	stage := uploadStage(t.stage.Load())
-	exact := stage >= uploadStageUploading
+	exact := t.listingDone.Load()
 	total := max(t.discovered.Load(), done)
+	phase := "listing objects"
+	if exact {
+		phase = "uploading"
+	}
 
 	return task.Meter{
 		Unit:       task.UnitBytes,
 		Done:       done,
 		Total:      total,
 		TotalExact: exact,
-		Phase:      stage.phase(),
+		Phase:      phase,
 	}
 }
 
-func (t *uploadTask) reset() {
-	t.copied.Store(0)
-	t.discovered.Store(0)
-	t.stage.Store(uint32(uploadStageListing))
-}
-
 func (t *uploadTask) Execute(ctx context.Context) error {
-	t.reset()
-
 	target, err := t.staging.Get()
 	if err != nil {
-		return fmt.Errorf("migrate: upload %w", err)
+		return fmt.Errorf("migrate: upload: %w", err)
 	}
 
 	// The cloud staging volume uses Zilliz-owned temporary credentials that
@@ -133,7 +163,7 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 		Concurrency: t.concurrency,
 	})
 	if err != nil {
-		return fmt.Errorf("migrate: new copier %w", err)
+		return fmt.Errorf("migrate: new copier: %w", err)
 	}
 
 	t.logger.Info("copy backup to cloud")
@@ -146,7 +176,7 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 	})
 	g.Go(func() error {
 		if err := cp.CopyPrefix(subCtx, t.srcPrefix, target.uploadPath, storage.WithCopied(&t.copied)); err != nil {
-			return fmt.Errorf("migrate: copy to cloud %w", err)
+			return fmt.Errorf("migrate: copy to cloud: %w", err)
 		}
 		return nil
 	})
@@ -155,19 +185,7 @@ func (t *uploadTask) Execute(ctx context.Context) error {
 	}
 	t.logger.Info("copy backup to cloud done")
 
-	// The cloud staging volume only grants ListObject (no HeadObject/GetObject),
-	// so verify the copy with a single recursive list instead of per-object head.
-	t.stage.Store(uint32(uploadStageVerifying))
-	verifyTask := storage.NewVerifyPrefixTask(storage.VerifyPrefixOpt{
-		Cli:      target.cli,
-		Prefix:   target.uploadPath,
-		Expected: expected,
-	})
-	if err := verifyTask.Execute(ctx); err != nil {
-		return fmt.Errorf("migrate: verify copy to cloud %w", err)
-	}
-	t.logger.Info("verify copy to cloud done")
-
+	t.expectedOut.Set(expected)
 	return nil
 }
 
@@ -175,7 +193,7 @@ func (t *uploadTask) scanExpected(ctx context.Context, destPrefix string) (map[s
 	expected := make(map[string]int64)
 	for attr, err := range t.src.NewObjectIter(ctx, t.srcPrefix, true) {
 		if err != nil {
-			return nil, fmt.Errorf("migrate: build expected %w", err)
+			return nil, fmt.Errorf("migrate: build expected: %w", err)
 		}
 		if attr.IsDirPlaceholder() {
 			continue
@@ -184,8 +202,43 @@ func (t *uploadTask) scanExpected(ctx context.Context, destPrefix string) (map[s
 		expected[destKey] = attr.Length
 		t.discovered.Add(attr.Length)
 	}
-	t.stage.Store(uint32(uploadStageUploading))
+	t.listingDone.Store(true)
 	return expected, nil
+}
+
+type verifyTask struct {
+	logger    *zap.Logger
+	clusterID string
+	staging   task.SlotReader[stagingTarget]
+	expected  task.SlotReader[map[string]int64]
+}
+
+func (t *verifyTask) Describe() string {
+	return fmt.Sprintf("cluster=%s", t.clusterID)
+}
+
+func (t *verifyTask) Execute(ctx context.Context) error {
+	target, err := t.staging.Get()
+	if err != nil {
+		return fmt.Errorf("migrate: verify: %w", err)
+	}
+	expected, err := t.expected.Get()
+	if err != nil {
+		return fmt.Errorf("migrate: verify: %w", err)
+	}
+
+	// The cloud staging volume only grants ListObject (no HeadObject/GetObject),
+	// so verify the copy with a single recursive list instead of per-object head.
+	vt := storage.NewVerifyPrefixTask(storage.VerifyPrefixOpt{
+		Cli:      target.cli,
+		Prefix:   target.uploadPath,
+		Expected: expected,
+	})
+	if err := vt.Execute(ctx); err != nil {
+		return fmt.Errorf("migrate: verify copy to cloud: %w", err)
+	}
+	t.logger.Info("verify copy to cloud done")
+	return nil
 }
 
 type startMigrateTask struct {
@@ -212,60 +265,10 @@ func (t *startMigrateTask) Execute(ctx context.Context) error {
 	t.logger.Info("trigger migrate job")
 	jobID, err := t.cloudCli.Migrate(ctx, src, dest)
 	if err != nil {
-		return fmt.Errorf("migrate: start migrate %w", err)
+		return fmt.Errorf("migrate: start migrate: %w", err)
 	}
 	t.logger.Info("trigger migrate job done", zap.String("job_id", jobID))
 	t.jobIDOut.Set(jobID)
 
 	return nil
-}
-
-// PlanArgs carries the dependencies needed to construct one migrate task plan.
-type PlanArgs struct {
-	TaskID        string
-	BackupName    string
-	ClusterID     string
-	CloudCli      cloud.Client
-	BackupStorage storage.Client
-	BackupDir     string
-	Concurrency   int
-	JobIDOut      task.SlotWriter[string]
-
-	newVolumeStorage volumeStorageFactory
-}
-
-// Plan builds the serial task node (setup apply-volume -> upload -> start-migrate)
-// rooted at "migrate" without performing any remote side effects.
-func Plan(args PlanArgs) task.Node {
-	logger := log.With(zap.String("task_id", args.TaskID))
-	newStorage := args.newVolumeStorage
-	if newStorage == nil {
-		newStorage = newStagingStorage
-	}
-
-	creds := newCredProvider(args.ClusterID, args.TaskID, args.CloudCli)
-	staging := task.NewSlot[stagingTarget]("staging-volume")
-
-	return task.Serial("migrate",
-		task.Leaf("upload", &uploadTask{
-			logger:      logger,
-			src:         args.BackupStorage,
-			srcPrefix:   args.BackupDir,
-			concurrency: args.Concurrency,
-			staging:     staging.Reader(),
-		}),
-		task.Leaf("start-migrate", &startMigrateTask{
-			logger:    logger,
-			cloudCli:  args.CloudCli,
-			clusterID: args.ClusterID,
-			staging:   staging.Reader(),
-			jobIDOut:  args.JobIDOut,
-		}),
-	).WithSetup(
-		task.Leaf("apply-volume", &applyVolumeTask{
-			creds:      creds,
-			newStorage: newStorage,
-			out:        staging.Writer(),
-		}),
-	).WithDesc(fmt.Sprintf("backup=%s", args.BackupName))
 }
