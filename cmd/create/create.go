@@ -47,8 +47,6 @@ type options struct {
 	forPreset string
 
 	explain bool
-
-	planBackup func(ctx context.Context, params *cfg.Config, req app.CreateBackupRequest) (*task.Tree, error)
 }
 
 func (o *options) validate() error {
@@ -165,11 +163,7 @@ func (o *options) run(cmd *cobra.Command, params *cfg.Config) error {
 	}
 
 	if o.explain {
-		planFn := o.planBackup
-		if planFn == nil {
-			planFn = app.PlanCreateBackup
-		}
-		tree, err := planFn(ctx, params, app.CreateBackupRequest{Option: opt})
+		tree, err := app.PlanCreateBackup(ctx, params, app.CreateBackupRequest{Option: opt})
 		if err != nil {
 			return fmt.Errorf("create: plan backup: %w", err)
 		}

@@ -47,17 +47,12 @@ type CreateBackupRequest struct {
 // builds the backup task tree without creating buckets, modifying storage, or
 // submitting the task to a manager.
 func PlanCreateBackup(ctx context.Context, params *cfg.Config, req CreateBackupRequest) (*task.Tree, error) {
-	backupStorage, err := storage.NewBackupStorage(ctx, params)
+	milvusStorage, backupStorage, err := newCreateStorageClients(ctx, params)
 	if err != nil {
-		return nil, fmt.Errorf("app: %w", err)
+		return nil, err
 	}
 
-	milvusStorage, err := storage.NewMilvusStorage(ctx, params)
-	if err != nil {
-		return nil, fmt.Errorf("app: %w", err)
-	}
-
-	return planCreateBackup(ctx, params, milvusStorage, backupStorage, backup.Discover, backup.Plan, req)
+	return buildCreateBackupTree(ctx, params, milvusStorage, backupStorage, backup.Discover, backup.Plan, req, false)
 }
 
 // StartCreateBackup validates storage admission, discovers target databases and
@@ -66,28 +61,26 @@ func PlanCreateBackup(ctx context.Context, params *cfg.Config, req CreateBackupR
 // duplicate live backup fails immediately before any task runs; once submitted,
 // the backup runs detached in mgr.
 func StartCreateBackup(ctx context.Context, params *cfg.Config, mgr *task.Manager, req CreateBackupRequest) error {
-	backupStorage, err := storage.NewBackupStorage(ctx, params)
+	milvusStorage, backupStorage, err := newCreateStorageClients(ctx, params)
 	if err != nil {
-		return fmt.Errorf("app: %w", err)
-	}
-
-	milvusStorage, err := storage.NewMilvusStorage(ctx, params)
-	if err != nil {
-		return fmt.Errorf("app: %w", err)
+		return err
 	}
 
 	return startCreateBackup(ctx, params, mgr, milvusStorage, backupStorage, backup.Discover, backup.Plan, req)
 }
 
-func planCreateBackup(
-	ctx context.Context,
-	params *cfg.Config,
-	milvusStorage, backupStorage storage.Client,
-	discoverFn discoverBackupFunc,
-	planFn planBackupFunc,
-	req CreateBackupRequest,
-) (*task.Tree, error) {
-	return buildCreateBackupTree(ctx, params, milvusStorage, backupStorage, discoverFn, planFn, req, false)
+func newCreateStorageClients(ctx context.Context, params *cfg.Config) (milvusStorage, backupStorage storage.Client, err error) {
+	backupStorage, err = storage.NewBackupStorage(ctx, params)
+	if err != nil {
+		return nil, nil, fmt.Errorf("app: %w", err)
+	}
+
+	milvusStorage, err = storage.NewMilvusStorage(ctx, params)
+	if err != nil {
+		return nil, nil, fmt.Errorf("app: %w", err)
+	}
+
+	return milvusStorage, backupStorage, nil
 }
 
 func startCreateBackup(
@@ -131,22 +124,21 @@ func buildCreateBackupTree(
 	// A per-call root path is the transport forking the config, not a field of
 	// the request: the artifact directory resolves from the config as given.
 	backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, req.Option.BackupName)
+	checkDir := true
 	if ensureBucket {
 		if err := storage.CreateBucketIfNotExist(ctx, backupStorage, backupRoot); err != nil {
 			return nil, fmt.Errorf("app: ensure backup bucket: %w", err)
 		}
-		if err := preflightBackupDir(ctx, backupStorage, backupDir, req.Option.BackupName); err != nil {
-			return nil, err
-		}
 	} else {
-		exist, err := backupStorage.BucketExist(ctx, backupRoot)
+		var err error
+		checkDir, err = backupStorage.BucketExist(ctx, backupRoot)
 		if err != nil {
 			return nil, fmt.Errorf("app: check backup bucket: %w", err)
 		}
-		if exist {
-			if err := preflightBackupDir(ctx, backupStorage, backupDir, req.Option.BackupName); err != nil {
-				return nil, err
-			}
+	}
+	if checkDir {
+		if err := preflightBackupDir(ctx, backupStorage, backupDir, req.Option.BackupName); err != nil {
+			return nil, err
 		}
 	}
 

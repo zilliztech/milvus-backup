@@ -364,9 +364,9 @@ func TestPlanCreateBackup(t *testing.T) {
 			}, nil
 		}
 
-		tree, err := planCreateBackup(context.Background(), params, milvusStorage, backupStorage,
+		tree, err := buildCreateBackupTree(context.Background(), params, milvusStorage, backupStorage,
 			discoverFn, backup.Plan,
-			CreateBackupRequest{Option: backup.Option{BackupName: "backup1"}})
+			CreateBackupRequest{Option: backup.Option{BackupName: "backup1"}}, false)
 		require.NoError(t, err)
 
 		snap := tree.Snapshot()
@@ -392,9 +392,9 @@ func TestPlanCreateBackup(t *testing.T) {
 			return backup.Discovery{}, nil
 		}
 
-		tree, err := planCreateBackup(context.Background(), params, milvusStorage, backupStorage,
+		tree, err := buildCreateBackupTree(context.Background(), params, milvusStorage, backupStorage,
 			discoverFn, backup.Plan,
-			CreateBackupRequest{Option: backup.Option{BackupName: "backup1"}})
+			CreateBackupRequest{Option: backup.Option{BackupName: "backup1"}}, false)
 		assert.Nil(t, tree)
 		assert.ErrorContains(t, err, "backup with name backup1 already exist")
 	})
