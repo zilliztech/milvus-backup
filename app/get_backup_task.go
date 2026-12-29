@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/zilliztech/milvus-backup/core/backup"
+	"github.com/zilliztech/milvus-backup/internal/backup"
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
