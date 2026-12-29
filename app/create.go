@@ -47,12 +47,12 @@ type CreateBackupRequest struct {
 // builds the backup task tree without creating buckets, modifying storage, or
 // submitting the task to a manager.
 func PlanCreateBackup(ctx context.Context, params *cfg.Config, req CreateBackupRequest) (*task.Tree, error) {
-	milvusStorage, backupStorage, err := newCreateStorageClients(ctx, params)
+	clients, err := newCreateStorageClients(ctx, params)
 	if err != nil {
 		return nil, err
 	}
 
-	return buildCreateBackupTree(ctx, params, milvusStorage, backupStorage, backup.Discover, backup.Plan, req, false)
+	return buildCreateBackupTree(ctx, params, clients.milvus, clients.backup, backup.Discover, backup.Plan, req, false)
 }
 
 // StartCreateBackup validates storage admission, discovers target databases and
@@ -61,26 +61,34 @@ func PlanCreateBackup(ctx context.Context, params *cfg.Config, req CreateBackupR
 // duplicate live backup fails immediately before any task runs; once submitted,
 // the backup runs detached in mgr.
 func StartCreateBackup(ctx context.Context, params *cfg.Config, mgr *task.Manager, req CreateBackupRequest) error {
-	milvusStorage, backupStorage, err := newCreateStorageClients(ctx, params)
+	clients, err := newCreateStorageClients(ctx, params)
 	if err != nil {
 		return err
 	}
 
-	return startCreateBackup(ctx, params, mgr, milvusStorage, backupStorage, backup.Discover, backup.Plan, req)
+	return startCreateBackup(ctx, params, mgr, clients.milvus, clients.backup, backup.Discover, backup.Plan, req)
 }
 
-func newCreateStorageClients(ctx context.Context, params *cfg.Config) (milvusStorage, backupStorage storage.Client, err error) {
-	backupStorage, err = storage.NewBackupStorage(ctx, params)
+type createStorageClients struct {
+	milvus storage.Client
+	backup storage.Client
+}
+
+func newCreateStorageClients(ctx context.Context, params *cfg.Config) (createStorageClients, error) {
+	backupStorage, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
-		return nil, nil, fmt.Errorf("app: %w", err)
+		return createStorageClients{}, fmt.Errorf("app: %w", err)
 	}
 
-	milvusStorage, err = storage.NewMilvusStorage(ctx, params)
+	milvusStorage, err := storage.NewMilvusStorage(ctx, params)
 	if err != nil {
-		return nil, nil, fmt.Errorf("app: %w", err)
+		return createStorageClients{}, fmt.Errorf("app: %w", err)
 	}
 
-	return milvusStorage, backupStorage, nil
+	return createStorageClients{
+		milvus: milvusStorage,
+		backup: backupStorage,
+	}, nil
 }
 
 func startCreateBackup(
