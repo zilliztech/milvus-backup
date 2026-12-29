@@ -15,6 +15,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/cloud"
+	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 type fakeCloudClient struct {
@@ -213,6 +214,34 @@ func TestNewStagingStorage(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "zilliz-gcp-stage", cli.Config().Bucket)
+	})
+
+	t.Run("MapsAlibabaAndTencentCloudAliases", func(t *testing.T) {
+		tests := []struct {
+			cloud        string
+			endpoint     string
+			region       string
+			wantProvider string
+		}{
+			{cloud: "ali", endpoint: "oss-cn-hangzhou.aliyuncs.com", region: "cn-hangzhou", wantProvider: cfg.ProviderAliyun},
+			{cloud: "alibaba", endpoint: "oss-ap-southeast-1.aliyuncs.com", region: "ap-southeast-1", wantProvider: cfg.ProviderAliyun},
+			{cloud: "alicloud", endpoint: "oss-cn-shanghai.aliyuncs.com", region: "cn-shanghai", wantProvider: cfg.ProviderAliyun},
+			{cloud: "aliyun", endpoint: "oss-cn-beijing.aliyuncs.com", region: "cn-beijing", wantProvider: cfg.ProviderAliyun},
+			{cloud: "tc", endpoint: "cos.ap-guangzhou.myqcloud.com", region: "ap-guangzhou", wantProvider: cfg.ProviderTencent},
+			{cloud: "tencent", endpoint: "cos.ap-shanghai.myqcloud.com", region: "ap-shanghai", wantProvider: cfg.ProviderTencent},
+		}
+		for _, tt := range tests {
+			cli, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{
+				Cloud:      tt.cloud,
+				Endpoint:   tt.endpoint,
+				Region:     tt.region,
+				BucketName: "zilliz-stage-bucket",
+			})
+			require.NoError(t, err, "cloud=%s", tt.cloud)
+			assert.Equal(t, tt.wantProvider, cli.Config().Provider)
+			assert.Equal(t, tt.region, cli.Config().Region)
+			assert.Equal(t, storage.AWSCredProvider, cli.Config().Credential.Type)
+		}
 	})
 
 	t.Run("RejectsUnsupportedCloudProvider", func(t *testing.T) {
