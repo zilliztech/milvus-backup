@@ -105,7 +105,7 @@ func (p *credProvider) applyLocked(ctx context.Context) (*cloud.ApplyVolumeResp,
 	start := time.Now()
 	resp, err := p.cloudCli.ApplyVolume(ctx, p.clusterID, p.dataPath)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: apply volume: %w", err)
+		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	p.logger.Info("apply volume done", zap.Duration("cost", time.Since(start)))
 
@@ -138,7 +138,7 @@ func (p *credProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
 func (p *credProvider) Token() (*oauth2.Token, error) {
 	c, err := p.getOrRefresh(context.Background(), _oauthExpirySkew)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: get volume token: %w", err)
+		return nil, err
 	}
 	return &oauth2.Token{
 		AccessToken: c.creds.SessionToken,
