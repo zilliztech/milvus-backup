@@ -13,28 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 )
 
 type fakeCloudClient struct {
-	mu         sync.Mutex
-	resp       cloud.ApplyVolumeResp
-	ttl        time.Duration
-	rawExpiry  string
-	applyErr   error
-	migrateErr error
+	mu        sync.Mutex
+	resp      applyVolumeResp
+	ttl       time.Duration
+	rawExpiry string
+	applyErr  error
 
 	applyCalls   int
 	lastCluster  string
 	lastDataPath string
-
-	migrateCalls int
-	gotSrc       cloud.Source
-	gotDest      cloud.Destination
 }
 
-func (f *fakeCloudClient) ApplyVolume(_ context.Context, clusterID, dataPath string) (*cloud.ApplyVolumeResp, error) {
+func (f *fakeCloudClient) applyVolume(_ context.Context, clusterID, dataPath string) (*applyVolumeResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -54,7 +48,7 @@ func (f *fakeCloudClient) ApplyVolume(_ context.Context, clusterID, dataPath str
 		}
 		expiry = time.Now().Add(ttl).UTC().Format(time.RFC3339Nano)
 	}
-	out.Credentials = cloud.Credentials{
+	out.Credentials = credentials{
 		ExpireTime:   expiry,
 		SessionToken: fmt.Sprintf("token-%d", f.applyCalls),
 		TmpAK:        fmt.Sprintf("ak-%d", f.applyCalls),
@@ -63,17 +57,8 @@ func (f *fakeCloudClient) ApplyVolume(_ context.Context, clusterID, dataPath str
 	return &out, nil
 }
 
-func (f *fakeCloudClient) Migrate(_ context.Context, source cloud.Source, dest cloud.Destination) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.migrateCalls++
-	f.gotSrc = source
-	f.gotDest = dest
-	if f.migrateErr != nil {
-		return "", f.migrateErr
-	}
-	return "cloud-job-99", nil
+func (f *fakeCloudClient) startMigrate(context.Context, string, string, string) (string, error) {
+	return "", nil
 }
 
 func (f *fakeCloudClient) applyCount() int {
@@ -183,7 +168,7 @@ func TestNewStagingStorage(t *testing.T) {
 	creds := newCredProvider("cluster-1", "task-1", nil)
 
 	t.Run("PropagatesAWSRegionAndStripsEndpointScheme", func(t *testing.T) {
-		cli, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{
+		cli, err := newStagingStorage(context.Background(), creds, applyVolumeResp{
 			Cloud:      cfg.ProviderAWS,
 			Endpoint:   "https://s3.amazonaws.com",
 			Region:     "us-west-2",
@@ -195,7 +180,7 @@ func TestNewStagingStorage(t *testing.T) {
 		assert.Equal(t, "us-west-2", cli.Config().Region)
 		assert.Equal(t, "zilliz-stage-uat-us-west-2", cli.Config().Bucket)
 
-		httpCli, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{
+		httpCli, err := newStagingStorage(context.Background(), creds, applyVolumeResp{
 			Cloud:      cfg.ProviderAWS,
 			Endpoint:   "http://127.0.0.1:9000",
 			Region:     "us-west-2",
@@ -207,7 +192,7 @@ func TestNewStagingStorage(t *testing.T) {
 	})
 
 	t.Run("BuildsGCPStagingClient", func(t *testing.T) {
-		cli, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{
+		cli, err := newStagingStorage(context.Background(), creds, applyVolumeResp{
 			Cloud:      cfg.ProviderGCP,
 			Endpoint:   "storage.googleapis.com",
 			BucketName: "zilliz-gcp-stage",
@@ -231,7 +216,7 @@ func TestNewStagingStorage(t *testing.T) {
 			{cloud: "tencent", endpoint: "cos.ap-shanghai.myqcloud.com", region: "ap-shanghai", wantProvider: cfg.ProviderTencent},
 		}
 		for _, tt := range tests {
-			cli, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{
+			cli, err := newStagingStorage(context.Background(), creds, applyVolumeResp{
 				Cloud:      tt.cloud,
 				Endpoint:   tt.endpoint,
 				Region:     tt.region,
@@ -245,7 +230,7 @@ func TestNewStagingStorage(t *testing.T) {
 	})
 
 	t.Run("RejectsUnsupportedCloudProvider", func(t *testing.T) {
-		_, err := newStagingStorage(context.Background(), creds, cloud.ApplyVolumeResp{Cloud: "unsupported-cloud"})
+		_, err := newStagingStorage(context.Background(), creds, applyVolumeResp{Cloud: "unsupported-cloud"})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "unsupported cloud provider: unsupported-cloud")
 	})

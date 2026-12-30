@@ -1,4 +1,4 @@
-package cloud
+package migrate
 
 import (
 	"context"
@@ -15,16 +15,16 @@ type statusCoder interface {
 	message() string
 }
 
-type common[T any] struct {
+type cloudResp[T any] struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    T      `json:"data"`
 }
 
-func (c *common[T]) code() int       { return c.Code }
-func (c *common[T]) message() string { return c.Message }
+func (c *cloudResp[T]) code() int       { return c.Code }
+func (c *cloudResp[T]) message() string { return c.Message }
 
-type Credentials struct {
+type credentials struct {
 	ExpireTime   string `json:"expireTime"`
 	SessionToken string `json:"sessionToken"`
 	TmpAK        string `json:"tmpAK"`
@@ -41,7 +41,7 @@ func mask(s string) string {
 	return "****"
 }
 
-func (cred Credentials) String() string {
+func (cred credentials) String() string {
 	return fmt.Sprintf("expireTime: %s, sessionToken: %s, tmpAK: %s, tmpSK: %s",
 		cred.ExpireTime, mask(cred.SessionToken), mask(cred.TmpAK), mask(cred.TmpSK))
 }
@@ -50,41 +50,41 @@ type condition struct {
 	MaxContentLength int `json:"maxContentLength"`
 }
 
-type ApplyVolumeResp struct {
+type applyVolumeResp struct {
 	BucketName  string      `json:"bucketName"`
 	Cloud       string      `json:"cloud"`
 	Condition   condition   `json:"condition"`
-	Credentials Credentials `json:"credentials"`
+	Credentials credentials `json:"credentials"`
 	Endpoint    string      `json:"endpoint"`
 	Region      string      `json:"region"`
 	UploadPath  string      `json:"uploadPath"`
 	VolumeName  string      `json:"volumeName"`
 }
 
-func (a ApplyVolumeResp) String() string {
+func (a applyVolumeResp) String() string {
 	return fmt.Sprintf(
 		"bucketName: %s, cloud: %s, condition: maxContentLength: %d, credentials: %s, endpoint: %s, region: %s, uploadPath: %s, volumeName: %s",
 		mask(a.BucketName), a.Cloud, a.Condition.MaxContentLength, a.Credentials, a.Endpoint, a.Region, mask(a.UploadPath), a.VolumeName,
 	)
 }
 
-type Client interface {
-	ApplyVolume(ctx context.Context, clusterID, dataPath string) (*ApplyVolumeResp, error)
-	Migrate(ctx context.Context, source Source, dest Destination) (string, error)
+type cloudClient interface {
+	applyVolume(ctx context.Context, clusterID, dataPath string) (*applyVolumeResp, error)
+	startMigrate(ctx context.Context, stageName, dataPath, clusterID string) (string, error)
 }
 
-var _ Client = (*APIClient)(nil)
+var _ cloudClient = (*apiClient)(nil)
 
-type APIClient struct {
+type apiClient struct {
 	cli    *req.Client
 	logger *zap.Logger
 }
 
-func NewClient(address, apikey string) *APIClient {
+func newCloudClient(endpoint, apiKey string) *apiClient {
 	cli := req.C().
-		SetBaseURL(address).
-		SetCommonBearerAuthToken(apikey)
-	return &APIClient{cli: cli, logger: log.L()}
+		SetBaseURL(endpoint).
+		SetCommonBearerAuthToken(apiKey)
+	return &apiClient{cli: cli, logger: log.L()}
 }
 
 type applyVolumeReq struct {
@@ -92,7 +92,7 @@ type applyVolumeReq struct {
 	Path      string `json:"path"`
 }
 
-func (a *APIClient) checkResp(httpResp *req.Response, resp statusCoder, err error) error {
+func (a *apiClient) checkResp(httpResp *req.Response, resp statusCoder, err error) error {
 	if err != nil {
 		return fmt.Errorf("send request: %w", err)
 	}
@@ -106,47 +106,50 @@ func (a *APIClient) checkResp(httpResp *req.Response, resp statusCoder, err erro
 	return nil
 }
 
-func (a *APIClient) ApplyVolume(ctx context.Context, clusterID, dataPath string) (*ApplyVolumeResp, error) {
+func (a *apiClient) applyVolume(ctx context.Context, clusterID, dataPath string) (*applyVolumeResp, error) {
 	in := applyVolumeReq{ClusterID: clusterID, Path: dataPath}
 	a.logger.Debug("send apply volume request", zap.Any("request", in))
 
-	var applyResp common[ApplyVolumeResp]
+	var out cloudResp[applyVolumeResp]
 	resp, err := a.cli.R().
 		SetContext(ctx).
 		SetBody(in).
-		SetSuccessResult(&applyResp).
+		SetSuccessResult(&out).
 		Post("/v2/volumes/apply")
-	if err := a.checkResp(resp, &applyResp, err); err != nil {
+	if err := a.checkResp(resp, &out, err); err != nil {
 		return nil, fmt.Errorf("cloud: apply volume: %w", err)
 	}
-	a.logger.Debug("apply volume response", zap.String("response", applyResp.Data.String()))
+	a.logger.Debug("apply volume response", zap.String("response", out.Data.String()))
 
-	return &applyResp.Data, nil
+	return &out.Data, nil
 }
 
-type Source struct {
+type migrateSource struct {
 	StageName string `json:"stageName"`
 	DataPath  string `json:"dataPath"`
 }
 
-type Destination struct {
+type migrateDest struct {
 	ClusterID string `json:"clusterId"`
 }
 
 type migrateReq struct {
-	Source      Source      `json:"source"`
-	Destination Destination `json:"destination"`
+	Source      migrateSource `json:"source"`
+	Destination migrateDest   `json:"destination"`
 }
 
 type migrateResp struct {
 	JobID string `json:"jobId"`
 }
 
-func (a *APIClient) Migrate(ctx context.Context, source Source, dest Destination) (string, error) {
-	in := migrateReq{Source: source, Destination: dest}
+func (a *apiClient) startMigrate(ctx context.Context, stageName, dataPath, clusterID string) (string, error) {
+	in := migrateReq{
+		Source:      migrateSource{StageName: stageName, DataPath: dataPath},
+		Destination: migrateDest{ClusterID: clusterID},
+	}
 	a.logger.Debug("send migrate request", zap.Any("request", in))
 
-	var out common[migrateResp]
+	var out cloudResp[migrateResp]
 	resp, err := a.cli.R().
 		SetContext(ctx).
 		SetBody(in).
