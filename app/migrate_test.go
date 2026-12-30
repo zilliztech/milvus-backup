@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,26 +19,40 @@ import (
 )
 
 type stubCloudClient struct {
-	applyFn   func(ctx context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error)
-	migrateFn func(ctx context.Context, source cloud.Source, dest cloud.Destination) (string, error)
+	mu           sync.Mutex
+	applyErr     error
+	applyCalls   int
+	migrateCalls int
+	lastCluster  string
+	lastDataPath string
 }
 
-func (s *stubCloudClient) ApplyVolume(ctx context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error) {
-	return s.applyFn(ctx, clusterID, dir)
+func (s *stubCloudClient) ApplyVolume(_ context.Context, clusterID, dataPath string) (*cloud.ApplyVolumeResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.applyCalls++
+	s.lastCluster = clusterID
+	s.lastDataPath = dataPath
+	return nil, s.applyErr
 }
 
-func (s *stubCloudClient) Migrate(ctx context.Context, source cloud.Source, dest cloud.Destination) (string, error) {
-	return s.migrateFn(ctx, source, dest)
+func (s *stubCloudClient) Migrate(context.Context, cloud.Source, cloud.Destination) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.migrateCalls++
+	return "", nil
+}
+
+func testMigrateParams(concurrency int) *cfg.Config {
+	var params cfg.Config
+	params.Backup.Storage.RootPath.Val = "root"
+	params.Transfer.Concurrency.Val = concurrency
+	return &params
 }
 
 func TestStartMigrate(t *testing.T) {
-	migrateParams := func() *cfg.Config {
-		var params cfg.Config
-		params.Backup.Storage.RootPath.Val = "root"
-		params.Transfer.Concurrency.Val = 2
-		return &params
-	}
-
 	t.Run("RefusesWhenMetaUnreadable", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
 		cli.EXPECT().
@@ -45,7 +60,7 @@ func TestStartMigrate(t *testing.T) {
 			Return(errorSeq(errors.New("stat denied")))
 
 		mgr := task.NewManager()
-		_, err := startMigrate(context.Background(), mgr, nil, cli, migrateParams(),
+		_, err := startMigrate(context.Background(), mgr, nil, cli, testMigrateParams(2),
 			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
 
 		assert.ErrorContains(t, err, "stat denied")
@@ -70,7 +85,7 @@ func TestStartMigrate(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, mgr.Submit("task-0", existingTree, task.WithExclusiveKey("backup:backup1")))
 
-		_, err = startMigrate(context.Background(), mgr, nil, cli, migrateParams(),
+		_, err = startMigrate(context.Background(), mgr, nil, cli, testMigrateParams(2),
 			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
 		assert.ErrorIs(t, err, task.ErrConflict)
 		assert.ErrorContains(t, err, "backup1")
@@ -82,16 +97,10 @@ func TestStartMigrate(t *testing.T) {
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
-		cloudCli := &stubCloudClient{
-			applyFn: func(_ context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error) {
-				assert.Equal(t, "cluster-1", clusterID)
-				assert.Equal(t, "task-1", dir)
-				return nil, errors.New("volume quota exceeded")
-			},
-		}
+		cloudCli := &stubCloudClient{applyErr: errors.New("volume quota exceeded")}
 
 		mgr := task.NewManager()
-		cloudJobID, err := startMigrate(context.Background(), mgr, cloudCli, cli, migrateParams(),
+		cloudJobID, err := startMigrate(context.Background(), mgr, cloudCli, cli, testMigrateParams(2),
 			MigrateRequest{TaskID: "task-1", BackupName: "backup1", ClusterID: "cluster-1"})
 		require.NoError(t, err)
 
@@ -99,6 +108,8 @@ func TestStartMigrate(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, task.StateFailed, snap.State)
 		assert.ErrorContains(t, snap.Error, "volume quota exceeded")
+		assert.Equal(t, "cluster-1", cloudCli.lastCluster)
+		assert.Equal(t, "task-1", cloudCli.lastDataPath)
 
 		_, err = cloudJobID.Get()
 		assert.ErrorIs(t, err, task.ErrSlotUnset)
@@ -106,13 +117,6 @@ func TestStartMigrate(t *testing.T) {
 }
 
 func TestPlanMigrate(t *testing.T) {
-	migrateParams := func() *cfg.Config {
-		var params cfg.Config
-		params.Backup.Storage.RootPath.Val = "root"
-		params.Transfer.Concurrency.Val = 4
-		return &params
-	}
-
 	t.Run("BuildsTreeWithoutCallingCloud", func(t *testing.T) {
 		cli := storagetest.NewMockClient(t)
 		cli.EXPECT().Config().Return(storage.Config{
@@ -122,20 +126,12 @@ func TestPlanMigrate(t *testing.T) {
 		expectFullMeta(t, cli, "root/backup1",
 			&backuppb.BackupInfo{Id: "a", Name: "backup1"})
 
-		cloudCli := &stubCloudClient{
-			applyFn: func(context.Context, string, string) (*cloud.ApplyVolumeResp, error) {
-				t.Fatal("ApplyVolume must not be called during PlanMigrate")
-				return nil, nil
-			},
-			migrateFn: func(context.Context, cloud.Source, cloud.Destination) (string, error) {
-				t.Fatal("Migrate must not be called during PlanMigrate")
-				return "", nil
-			},
-		}
-
-		tree, _, err := planMigrate(context.Background(), cloudCli, cli, migrateParams(),
+		cloudCli := &stubCloudClient{}
+		tree, _, err := planMigrate(context.Background(), cloudCli, cli, testMigrateParams(4),
 			MigrateRequest{BackupName: "backup1", ClusterID: "in01-abc"})
 		require.NoError(t, err)
+		assert.Zero(t, cloudCli.applyCalls)
+		assert.Zero(t, cloudCli.migrateCalls)
 
 		snap := tree.Snapshot()
 		assert.Equal(t, "migrate", snap.Name)
@@ -160,7 +156,7 @@ func TestPlanMigrate(t *testing.T) {
 			NewObjectIter(mock.Anything, "root/backup1/meta/full_meta.json", false).
 			Return(errorSeq(errors.New("stat denied")))
 
-		tree, _, err := planMigrate(context.Background(), nil, cli, migrateParams(),
+		tree, _, err := planMigrate(context.Background(), nil, cli, testMigrateParams(4),
 			MigrateRequest{BackupName: "backup1", ClusterID: "in01-abc"})
 		assert.Nil(t, tree)
 		assert.ErrorContains(t, err, "stat denied")
