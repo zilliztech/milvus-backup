@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -23,7 +24,6 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/client/cloud"
-	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/storage/storagetest"
 	"github.com/zilliztech/milvus-backup/internal/task"
@@ -96,7 +96,7 @@ func newFakeStagingS3(t *testing.T, bucket string) *fakeStagingS3 {
 	return s
 }
 
-func stagingCloudClient(s3URL, uploadPath string, migrateCalled *atomic.Bool) *fakeCloudClient {
+func stagingCloudClient(s3URL, uploadPath string, onMigrate func(cloud.Source, cloud.Destination)) *fakeCloudClient {
 	return &fakeCloudClient{
 		applyFn: func(context.Context, string, string) (*cloud.ApplyVolumeResp, error) {
 			resp := volumeResp(1, time.Now().Add(time.Hour))
@@ -108,9 +108,9 @@ func stagingCloudClient(s3URL, uploadPath string, migrateCalled *atomic.Bool) *f
 			resp.VolumeName = "stage-vol-1"
 			return resp, nil
 		},
-		migrateFn: func(context.Context, cloud.Source, cloud.Destination) (string, error) {
-			if migrateCalled != nil {
-				migrateCalled.Store(true)
+		migrateFn: func(_ context.Context, src cloud.Source, dst cloud.Destination) (string, error) {
+			if onMigrate != nil {
+				onMigrate(src, dst)
 			}
 			return "cloud-job-99", nil
 		},
@@ -131,22 +131,6 @@ func writeTestBackupFiles(t *testing.T, files map[string][]byte) (string, int64)
 	return srcRoot, totalBytes
 }
 
-func TestUploadTaskScanExpectedSkipsDirPlaceholders(t *testing.T) {
-	src := storagetest.NewMockClient(t)
-	src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
-		Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
-			{Key: "root/backup1/meta/", Length: 0},
-			{Key: "root/backup1/meta/full_meta.json", Length: 12},
-		})).Once()
-
-	ut := &uploadTask{logger: log.L(), src: src, srcPrefix: "root/backup1/"}
-	got, err := ut.scanExpected(t.Context(), "upload/task-1/")
-	require.NoError(t, err)
-	assert.Equal(t, map[string]int64{"upload/task-1/meta/full_meta.json": 12}, got)
-	assert.EqualValues(t, 12, ut.discovered.Load())
-	assert.True(t, ut.listingDone.Load())
-}
-
 func TestMigratePlanExecution(t *testing.T) {
 	t.Run("UploadsVerifiesAndTriggersCloudMigrate", func(t *testing.T) {
 		localCli, err := storage.NewClient(t.Context(), storage.Config{Provider: cfg.ProviderLocal})
@@ -162,25 +146,10 @@ func TestMigratePlanExecution(t *testing.T) {
 
 		var gotSrc cloud.Source
 		var gotDest cloud.Destination
-		cloudCli := &fakeCloudClient{
-			applyFn: func(_ context.Context, clusterID, dir string) (*cloud.ApplyVolumeResp, error) {
-				assert.Equal(t, "in01-cluster", clusterID)
-				assert.Equal(t, "task-42", dir)
-				resp := volumeResp(1, time.Now().Add(time.Hour))
-				resp.Cloud = cfg.ProviderAWS
-				resp.Endpoint = s3Srv.url
-				resp.Region = "us-west-2"
-				resp.BucketName = "stage-bucket"
-				resp.UploadPath = "volumes/stage-vol-1/task-42/"
-				resp.VolumeName = "stage-vol-1"
-				return resp, nil
-			},
-			migrateFn: func(_ context.Context, source cloud.Source, dest cloud.Destination) (string, error) {
-				gotSrc = source
-				gotDest = dest
-				return "cloud-job-99", nil
-			},
-		}
+		cloudCli := stagingCloudClient(s3Srv.url, "volumes/stage-vol-1/task-42/", func(src cloud.Source, dst cloud.Destination) {
+			gotSrc = src
+			gotDest = dst
+		})
 
 		cloudJobID := task.NewSlot[string]("cloud-job-id")
 		tree, err := task.NewTree(Plan(PlanArgs{
@@ -196,16 +165,19 @@ func TestMigratePlanExecution(t *testing.T) {
 		require.NoError(t, err)
 
 		pre := tree.Snapshot()
+		assert.Equal(t, "backup=backup1, cluster=in01-cluster", pre.Desc)
 		require.Len(t, pre.Children, 4)
 		assert.Equal(t, "apply-volume", pre.Children[0].Name)
 		assert.Equal(t, task.RoleSetup, pre.Children[0].Role)
+		assert.Empty(t, pre.Children[0].Desc)
 		assert.Equal(t, "upload", pre.Children[1].Name)
 		assert.Equal(t, task.RoleWork, pre.Children[1].Role)
 		assert.Equal(t, "verify", pre.Children[2].Name)
 		assert.Equal(t, task.RoleWork, pre.Children[2].Role)
-		assert.Equal(t, "cluster=in01-cluster", pre.Children[2].Desc)
+		assert.Empty(t, pre.Children[2].Desc)
 		assert.Equal(t, "start-migrate", pre.Children[3].Name)
 		assert.Equal(t, task.RoleWork, pre.Children[3].Role)
+		assert.Empty(t, pre.Children[3].Desc)
 
 		require.NoError(t, tree.Run(t.Context()))
 
@@ -226,6 +198,38 @@ func TestMigratePlanExecution(t *testing.T) {
 		jobID, err := cloudJobID.Reader().Get()
 		require.NoError(t, err)
 		assert.Equal(t, "cloud-job-99", jobID)
+	})
+
+	t.Run("SkipsDirectoryPlaceholdersFromObjectStorage", func(t *testing.T) {
+		payload := []byte(`{"id":"1"}`)
+		src := storagetest.NewMockClient(t)
+		src.EXPECT().Config().Return(storage.Config{Provider: cfg.ProviderS3, Bucket: "src-bucket"}).Maybe()
+		src.EXPECT().NewObjectIter(mock.Anything, "root/backup1/", true).
+			Return(storagetest.NewMockObjectIterator([]storage.ObjectAttr{
+				{Key: "root/backup1/meta/", Length: 0},
+				{Key: "root/backup1/meta/full_meta.json", Length: int64(len(payload))},
+			})).Times(2)
+		src.EXPECT().GetObject(mock.Anything, "root/backup1/meta/full_meta.json").
+			Return(&storage.Object{Length: int64(len(payload)), Body: io.NopCloser(bytes.NewReader(payload))}, nil).Once()
+
+		s3Srv := newFakeStagingS3(t, "stage-bucket")
+		cloudJobID := task.NewSlot[string]("cloud-job-id")
+		tree, err := task.NewTree(Plan(PlanArgs{
+			TaskID:        "task-dir",
+			BackupName:    "backup1",
+			ClusterID:     "in01-cluster",
+			CloudCli:      stagingCloudClient(s3Srv.url, "upload/task-dir/", nil),
+			BackupStorage: src,
+			BackupDir:     "root/backup1/",
+			JobIDOut:      cloudJobID.Writer(),
+		}))
+		require.NoError(t, err)
+		require.NoError(t, tree.Run(t.Context()))
+
+		snap := tree.Snapshot()
+		require.NotNil(t, snap.Meter)
+		assert.EqualValues(t, len(payload), snap.Meter.Total)
+		assert.Equal(t, map[string][]byte{"upload/task-dir/meta/full_meta.json": payload}, s3Srv.objects)
 	})
 
 	t.Run("ApplyFailureShortCircuitsDownstreamLeaves", func(t *testing.T) {
@@ -287,7 +291,7 @@ func TestMigratePlanExecution(t *testing.T) {
 			TaskID:        "task-1",
 			BackupName:    "backup1",
 			ClusterID:     "cluster-1",
-			CloudCli:      stagingCloudClient(s3Srv.url, "upload/task-1/", &migrateCalled),
+			CloudCli:      stagingCloudClient(s3Srv.url, "upload/task-1/", func(cloud.Source, cloud.Destination) { migrateCalled.Store(true) }),
 			BackupStorage: src,
 			BackupDir:     "root/backup1/",
 		}))
@@ -319,7 +323,7 @@ func TestMigratePlanExecution(t *testing.T) {
 			TaskID:        "task-1",
 			BackupName:    "backup1",
 			ClusterID:     "cluster-1",
-			CloudCli:      stagingCloudClient(s3Srv.url, "upload/task-1/", &migrateCalled),
+			CloudCli:      stagingCloudClient(s3Srv.url, "upload/task-1/", func(cloud.Source, cloud.Destination) { migrateCalled.Store(true) }),
 			BackupStorage: localCli,
 			BackupDir:     srcRoot,
 		}))
@@ -334,5 +338,37 @@ func TestMigratePlanExecution(t *testing.T) {
 		assert.Equal(t, task.StateSucceeded, snap.Children[1].State)
 		assert.Equal(t, task.StateFailed, snap.Children[2].State)
 		assert.Equal(t, task.StatePending, snap.Children[3].State)
+	})
+
+	t.Run("StartMigrateFailureLeavesJobIDUnset", func(t *testing.T) {
+		localCli, err := storage.NewClient(t.Context(), storage.Config{Provider: cfg.ProviderLocal})
+		require.NoError(t, err)
+		srcRoot, _ := writeTestBackupFiles(t, map[string][]byte{"meta/full_meta.json": []byte("0123456789ab")})
+
+		s3Srv := newFakeStagingS3(t, "stage-bucket")
+		cloudCli := stagingCloudClient(s3Srv.url, "upload/task-1/", nil)
+		cloudCli.migrateFn = func(context.Context, cloud.Source, cloud.Destination) (string, error) {
+			return "", errors.New("cluster not dedicated")
+		}
+
+		cloudJobID := task.NewSlot[string]("cloud-job-id")
+		tree, err := task.NewTree(Plan(PlanArgs{
+			TaskID:        "task-1",
+			BackupName:    "backup1",
+			ClusterID:     "cluster-1",
+			CloudCli:      cloudCli,
+			BackupStorage: localCli,
+			BackupDir:     srcRoot,
+			JobIDOut:      cloudJobID.Writer(),
+		}))
+		require.NoError(t, err)
+
+		runErr := tree.Run(t.Context())
+		assert.ErrorContains(t, runErr, "migrate: cluster not dedicated")
+
+		snap := tree.Snapshot()
+		assert.Equal(t, task.StateFailed, snap.Children[3].State)
+		_, err = cloudJobID.Reader().Get()
+		assert.ErrorIs(t, err, task.ErrSlotUnset)
 	})
 }

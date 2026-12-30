@@ -17,14 +17,11 @@ import (
 
 var (
 	_ task.Executor  = (*applyVolumeTask)(nil)
-	_ task.Describer = (*applyVolumeTask)(nil)
 	_ task.Executor  = (*uploadTask)(nil)
 	_ task.Metered   = (*uploadTask)(nil)
 	_ task.Describer = (*uploadTask)(nil)
 	_ task.Executor  = (*verifyTask)(nil)
-	_ task.Describer = (*verifyTask)(nil)
 	_ task.Executor  = (*startMigrateTask)(nil)
-	_ task.Describer = (*startMigrateTask)(nil)
 )
 
 // PlanArgs carries the dependencies needed to construct one migrate task plan.
@@ -61,10 +58,9 @@ func Plan(args PlanArgs) task.Node {
 			expectedOut: expected.Writer(),
 		}),
 		task.Leaf("verify", &verifyTask{
-			logger:    logger,
-			clusterID: args.ClusterID,
-			staging:   staging.Reader(),
-			expected:  expected.Reader(),
+			logger:   logger,
+			staging:  staging.Reader(),
+			expected: expected.Reader(),
 		}),
 		task.Leaf("start-migrate", &startMigrateTask{
 			logger:    logger,
@@ -78,16 +74,12 @@ func Plan(args PlanArgs) task.Node {
 			creds: creds,
 			out:   staging.Writer(),
 		}),
-	).WithDesc(fmt.Sprintf("backup=%s", args.BackupName))
+	).WithDesc(fmt.Sprintf("backup=%s, cluster=%s", args.BackupName, args.ClusterID))
 }
 
 type applyVolumeTask struct {
 	creds *credProvider
 	out   task.SlotWriter[stagingTarget]
-}
-
-func (t *applyVolumeTask) Describe() string {
-	return fmt.Sprintf("cluster=%s", t.creds.clusterID)
 }
 
 func (t *applyVolumeTask) Execute(ctx context.Context) error {
@@ -198,8 +190,11 @@ func (t *uploadTask) scanExpected(ctx context.Context, destPrefix string) (map[s
 		if attr.IsDirPlaceholder() {
 			continue
 		}
-		destKey := strings.Replace(attr.Key, t.srcPrefix, destPrefix, 1)
-		expected[destKey] = attr.Length
+		rel, ok := strings.CutPrefix(attr.Key, t.srcPrefix)
+		if !ok {
+			return nil, fmt.Errorf("migrate: source key %q is outside prefix %q", attr.Key, t.srcPrefix)
+		}
+		expected[destPrefix+rel] = attr.Length
 		t.discovered.Add(attr.Length)
 	}
 	t.listingDone.Store(true)
@@ -207,14 +202,9 @@ func (t *uploadTask) scanExpected(ctx context.Context, destPrefix string) (map[s
 }
 
 type verifyTask struct {
-	logger    *zap.Logger
-	clusterID string
-	staging   task.SlotReader[stagingTarget]
-	expected  task.SlotReader[map[string]int64]
-}
-
-func (t *verifyTask) Describe() string {
-	return fmt.Sprintf("cluster=%s", t.clusterID)
+	logger   *zap.Logger
+	staging  task.SlotReader[stagingTarget]
+	expected task.SlotReader[map[string]int64]
 }
 
 func (t *verifyTask) Execute(ctx context.Context) error {
@@ -249,10 +239,6 @@ type startMigrateTask struct {
 	jobIDOut  task.SlotWriter[string]
 }
 
-func (t *startMigrateTask) Describe() string {
-	return fmt.Sprintf("cluster=%s", t.clusterID)
-}
-
 func (t *startMigrateTask) Execute(ctx context.Context) error {
 	target, err := t.staging.Get()
 	if err != nil {
@@ -265,7 +251,7 @@ func (t *startMigrateTask) Execute(ctx context.Context) error {
 	t.logger.Info("trigger migrate job")
 	jobID, err := t.cloudCli.Migrate(ctx, src, dest)
 	if err != nil {
-		return fmt.Errorf("migrate: start migrate: %w", err)
+		return fmt.Errorf("migrate: %w", err)
 	}
 	t.logger.Info("trigger migrate job done", zap.String("job_id", jobID))
 	t.jobIDOut.Set(jobID)

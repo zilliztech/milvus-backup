@@ -164,7 +164,7 @@ func TestCredProvider(t *testing.T) {
 		assert.ErrorContains(t, err, "cloud unavailable")
 		_, err = p.Token()
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "migrate: get volume token:")
+		assert.ErrorContains(t, err, "migrate: cloud unavailable")
 
 		badTimeCli := &fakeCloudClient{
 			applyFn: func(_ context.Context, _, _ string) (*cloud.ApplyVolumeResp, error) {
