@@ -9,7 +9,6 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 	"github.com/zilliztech/milvus-backup/internal/task"
@@ -29,7 +28,8 @@ type PlanArgs struct {
 	TaskID        string
 	BackupName    string
 	ClusterID     string
-	CloudCli      cloud.Client
+	CloudEndpoint string
+	CloudAPIKey   string
 	BackupStorage storage.Client
 	BackupDir     string
 	Concurrency   int
@@ -44,7 +44,8 @@ func Plan(args PlanArgs) task.Node {
 		logger = log.With(zap.String("task_id", args.TaskID))
 	}
 
-	creds := newCredProvider(args.ClusterID, args.TaskID, args.CloudCli)
+	cloudCli := newCloudClient(args.CloudEndpoint, args.CloudAPIKey)
+	creds := newCredProvider(args.ClusterID, args.TaskID, cloudCli)
 	staging := task.NewSlot[stagingTarget]("staging-volume")
 	expected := task.NewSlot[map[string]int64]("expected-objects")
 
@@ -64,7 +65,7 @@ func Plan(args PlanArgs) task.Node {
 		}),
 		task.Leaf("start-migrate", &startMigrateTask{
 			logger:    logger,
-			cloudCli:  args.CloudCli,
+			cloudCli:  cloudCli,
 			clusterID: args.ClusterID,
 			staging:   staging.Reader(),
 			jobIDOut:  args.JobIDOut,
@@ -233,7 +234,7 @@ func (t *verifyTask) Execute(ctx context.Context) error {
 
 type startMigrateTask struct {
 	logger    *zap.Logger
-	cloudCli  cloud.Client
+	cloudCli  cloudClient
 	clusterID string
 	staging   task.SlotReader[stagingTarget]
 	jobIDOut  task.SlotWriter[string]
@@ -245,11 +246,8 @@ func (t *startMigrateTask) Execute(ctx context.Context) error {
 		return fmt.Errorf("migrate: start migrate: %w", err)
 	}
 
-	src := cloud.Source{StageName: target.volumeName, DataPath: target.dataPath}
-	dest := cloud.Destination{ClusterID: t.clusterID}
-
 	t.logger.Info("trigger migrate job")
-	jobID, err := t.cloudCli.Migrate(ctx, src, dest)
+	jobID, err := t.cloudCli.startMigrate(ctx, target.volumeName, target.dataPath, t.clusterID)
 	if err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}

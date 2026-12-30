@@ -12,7 +12,6 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/storage"
 )
@@ -37,7 +36,7 @@ type stagingTarget struct {
 }
 
 type cachedCreds struct {
-	creds      cloud.Credentials
+	creds      credentials
 	expiration time.Time
 }
 
@@ -47,14 +46,14 @@ type cachedCreds struct {
 type credProvider struct {
 	clusterID string
 	dataPath  string
-	cloudCli  cloud.Client
+	cloudCli  cloudClient
 	logger    *zap.Logger
 
 	mu     sync.RWMutex
 	cached *cachedCreds
 }
 
-func newCredProvider(clusterID, dataPath string, cloudCli cloud.Client) *credProvider {
+func newCredProvider(clusterID, dataPath string, cloudCli cloudClient) *credProvider {
 	return &credProvider{
 		clusterID: clusterID,
 		dataPath:  dataPath,
@@ -67,7 +66,7 @@ func (p *credProvider) validLocked(skew time.Duration) bool {
 	return p.cached != nil && !time.Now().Add(skew).After(p.cached.expiration)
 }
 
-func (p *credProvider) applyInitial(ctx context.Context) (*cloud.ApplyVolumeResp, error) {
+func (p *credProvider) applyInitial(ctx context.Context) (*applyVolumeResp, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -100,10 +99,10 @@ func (p *credProvider) getOrRefresh(ctx context.Context, skew time.Duration) (ca
 	return *p.cached, nil
 }
 
-func (p *credProvider) applyLocked(ctx context.Context) (*cloud.ApplyVolumeResp, error) {
+func (p *credProvider) applyLocked(ctx context.Context) (*applyVolumeResp, error) {
 	p.logger.Info("apply volume, it will take about 10 seconds")
 	start := time.Now()
-	resp, err := p.cloudCli.ApplyVolume(ctx, p.clusterID, p.dataPath)
+	resp, err := p.cloudCli.applyVolume(ctx, p.clusterID, p.dataPath)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
@@ -157,7 +156,7 @@ func parseStagingEndpoint(raw string) (endpoint string, useSSL bool) {
 	}
 }
 
-func newStagingStorage(ctx context.Context, creds *credProvider, resp cloud.ApplyVolumeResp) (storage.Client, error) {
+func newStagingStorage(ctx context.Context, creds *credProvider, resp applyVolumeResp) (storage.Client, error) {
 	provider, cred, err := resolveStagingCloud(resp.Cloud, creds)
 	if err != nil {
 		return nil, err
@@ -175,7 +174,7 @@ func newStagingStorage(ctx context.Context, creds *credProvider, resp cloud.Appl
 
 	cli, err := storage.NewClient(ctx, storeCfg)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: new volume storage: %w", err)
+		return nil, fmt.Errorf("migrate: new staging storage: %w", err)
 	}
 
 	return cli, nil

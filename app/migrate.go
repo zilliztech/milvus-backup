@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
-	"github.com/zilliztech/milvus-backup/internal/client/cloud"
 	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/migrate"
 	"github.com/zilliztech/milvus-backup/internal/storage"
@@ -25,14 +24,12 @@ type MigrateRequest struct {
 // PlanMigrate validates that the backup artifact's metadata is readable and
 // builds its migration task tree without executing or registering it.
 func PlanMigrate(ctx context.Context, params *cfg.Config, req MigrateRequest) (*task.Tree, error) {
-	cloudCli := cloud.NewClient(params.Cloud.Endpoint.Val, params.Cloud.APIKey.Val)
-
 	backupStorage, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 
-	tree, _, err := planMigrate(ctx, cloudCli, backupStorage, params, req)
+	tree, _, err := planMigrate(ctx, backupStorage, params, req)
 	return tree, err
 }
 
@@ -42,17 +39,15 @@ func PlanMigrate(ctx context.Context, params *cfg.Config, req MigrateRequest) (*
 // cloud staging volume is requested; once submitted, the migration runs
 // detached in mgr and populates the returned SlotReader with the cloud job ID.
 func StartMigrate(ctx context.Context, params *cfg.Config, mgr *task.Manager, req MigrateRequest) (task.SlotReader[string], error) {
-	cloudCli := cloud.NewClient(params.Cloud.Endpoint.Val, params.Cloud.APIKey.Val)
-
 	backupStorage, err := storage.NewBackupStorage(ctx, params)
 	if err != nil {
 		return task.SlotReader[string]{}, fmt.Errorf("app: %w", err)
 	}
 
-	return startMigrate(ctx, mgr, cloudCli, backupStorage, params, req)
+	return startMigrate(ctx, mgr, backupStorage, params, req)
 }
 
-func planMigrate(ctx context.Context, cloudCli cloud.Client, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (*task.Tree, task.SlotReader[string], error) {
+func planMigrate(ctx context.Context, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (*task.Tree, task.SlotReader[string], error) {
 	backupDir := mpath.BackupDir(params.Backup.Storage.RootPath.Val, req.BackupName)
 	if _, err := meta.Read(ctx, backupStorage, backupDir); err != nil {
 		return nil, task.SlotReader[string]{}, fmt.Errorf("app: read backup info: %w", err)
@@ -63,7 +58,8 @@ func planMigrate(ctx context.Context, cloudCli cloud.Client, backupStorage stora
 		TaskID:        req.TaskID,
 		BackupName:    req.BackupName,
 		ClusterID:     req.ClusterID,
-		CloudCli:      cloudCli,
+		CloudEndpoint: params.Cloud.Endpoint.Val,
+		CloudAPIKey:   params.Cloud.APIKey.Val,
 		BackupStorage: backupStorage,
 		BackupDir:     backupDir,
 		Concurrency:   params.Transfer.Concurrency.Val,
@@ -76,8 +72,8 @@ func planMigrate(ctx context.Context, cloudCli cloud.Client, backupStorage stora
 	return tree, cloudJobID.Reader(), nil
 }
 
-func startMigrate(ctx context.Context, mgr *task.Manager, cloudCli cloud.Client, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (task.SlotReader[string], error) {
-	tree, cloudJobID, err := planMigrate(ctx, cloudCli, backupStorage, params, req)
+func startMigrate(ctx context.Context, mgr *task.Manager, backupStorage storage.Client, params *cfg.Config, req MigrateRequest) (task.SlotReader[string], error) {
+	tree, cloudJobID, err := planMigrate(ctx, backupStorage, params, req)
 	if err != nil {
 		return task.SlotReader[string]{}, err
 	}

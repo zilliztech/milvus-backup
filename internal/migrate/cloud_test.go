@@ -1,4 +1,4 @@
-package cloud
+package migrate
 
 import (
 	"fmt"
@@ -31,7 +31,7 @@ func captureRequest(r *http.Request) *capturedRequest {
 	}
 }
 
-func TestApplyVolume(t *testing.T) {
+func TestCloudClientApplyVolume(t *testing.T) {
 	t.Run("SendsBearerAuthAndParsesResponse", func(t *testing.T) {
 		var got atomic.Pointer[capturedRequest]
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,8 +58,8 @@ func TestApplyVolume(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		cli := NewClient(srv.URL, "api-key-123")
-		resp, err := cli.ApplyVolume(t.Context(), "in01-cluster", "task-1")
+		cli := newCloudClient(srv.URL, "api-key-123")
+		resp, err := cli.applyVolume(t.Context(), "in01-cluster", "task-1")
 		require.NoError(t, err)
 
 		req := got.Load()
@@ -69,11 +69,11 @@ func TestApplyVolume(t *testing.T) {
 		assert.Equal(t, "/v2/volumes/apply", req.path)
 		assert.Equal(t, "Bearer api-key-123", req.auth)
 		assert.JSONEq(t, `{"clusterId":"in01-cluster","path":"task-1"}`, string(req.body))
-		assert.Equal(t, &ApplyVolumeResp{
+		assert.Equal(t, &applyVolumeResp{
 			BucketName: "stage-bucket",
 			Cloud:      "aws",
 			Condition:  condition{MaxContentLength: 1048576},
-			Credentials: Credentials{
+			Credentials: credentials{
 				ExpireTime:   "2027-01-15T09:00:00Z",
 				SessionToken: "sess-tok",
 				TmpAK:        "tmp-ak",
@@ -92,7 +92,7 @@ func TestApplyVolume(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		_, err := NewClient(srv.URL, "api-key").ApplyVolume(t.Context(), "in01-cluster", "task-1")
+		_, err := newCloudClient(srv.URL, "api-key").applyVolume(t.Context(), "in01-cluster", "task-1")
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "cloud: apply volume: http status 504")
 	})
@@ -116,7 +116,7 @@ func TestApplyVolume(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		_, err := NewClient(srv.URL, "api-key").ApplyVolume(t.Context(), "in01-cluster", "task-1")
+		_, err := newCloudClient(srv.URL, "api-key").applyVolume(t.Context(), "in01-cluster", "task-1")
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "code=63273")
 		assert.ErrorContains(t, err, "external volume is read-only")
@@ -129,13 +129,13 @@ func TestApplyVolume(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		srv.Close()
 
-		_, err := NewClient(srv.URL, "api-key").ApplyVolume(t.Context(), "in01-cluster", "task-1")
+		_, err := newCloudClient(srv.URL, "api-key").applyVolume(t.Context(), "in01-cluster", "task-1")
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "cloud: apply volume: send request:")
 	})
 }
 
-func TestMigrate(t *testing.T) {
+func TestCloudClientStartMigrate(t *testing.T) {
 	t.Run("TriggersRemoteMigrationAndReturnsJobID", func(t *testing.T) {
 		var got atomic.Pointer[capturedRequest]
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,9 +145,7 @@ func TestMigrate(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		src := Source{StageName: "vol-1", DataPath: "task-1"}
-		dest := Destination{ClusterID: "in01-cluster"}
-		jobID, err := NewClient(srv.URL, "api-key-123").Migrate(t.Context(), src, dest)
+		jobID, err := newCloudClient(srv.URL, "api-key-123").startMigrate(t.Context(), "vol-1", "task-1", "in01-cluster")
 		require.NoError(t, err)
 
 		req := got.Load()
@@ -167,11 +165,7 @@ func TestMigrate(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		_, err := NewClient(srv.URL, "api-key").Migrate(
-			t.Context(),
-			Source{StageName: "vol-1", DataPath: "task-1"},
-			Destination{ClusterID: "in01-cluster"},
-		)
+		_, err := newCloudClient(srv.URL, "api-key").startMigrate(t.Context(), "vol-1", "task-1", "in01-cluster")
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "cloud: start migrate job")
 		assert.ErrorContains(t, err, "code=1")
@@ -181,11 +175,11 @@ func TestMigrate(t *testing.T) {
 
 func TestApplyVolumeRespString(t *testing.T) {
 	t.Run("MasksAllSecretsByValueAndPointer", func(t *testing.T) {
-		resp := ApplyVolumeResp{
+		resp := applyVolumeResp{
 			BucketName: "secret-bucket",
 			Cloud:      "aws",
 			Condition:  condition{MaxContentLength: 100},
-			Credentials: Credentials{
+			Credentials: credentials{
 				ExpireTime:   "2027-01-15T09:00:00Z",
 				SessionToken: "secret-token",
 				TmpAK:        "secret-ak",
@@ -211,7 +205,7 @@ func TestApplyVolumeRespString(t *testing.T) {
 	})
 
 	t.Run("LeavesUnsetSecretsEmpty", func(t *testing.T) {
-		creds := Credentials{ExpireTime: "2027-01-15T09:00:00Z"}
+		creds := credentials{ExpireTime: "2027-01-15T09:00:00Z"}
 		assert.Equal(t, "expireTime: 2027-01-15T09:00:00Z, sessionToken: , tmpAK: , tmpSK: ", fmt.Sprint(creds))
 	})
 }
