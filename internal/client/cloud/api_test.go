@@ -72,7 +72,7 @@ func TestApplyVolume(t *testing.T) {
 		assert.Equal(t, &ApplyVolumeResp{
 			BucketName: "stage-bucket",
 			Cloud:      "aws",
-			Condition:  Condition{MaxContentLength: 1048576},
+			Condition:  condition{MaxContentLength: 1048576},
 			Credentials: Credentials{
 				ExpireTime:   "2027-01-15T09:00:00Z",
 				SessionToken: "sess-tok",
@@ -94,8 +94,7 @@ func TestApplyVolume(t *testing.T) {
 
 		_, err := NewClient(srv.URL, "api-key").ApplyVolume(t.Context(), "in01-cluster", "task-1")
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "cloud: apply volume")
-		assert.ErrorContains(t, err, "http resp code is error")
+		assert.ErrorContains(t, err, "cloud: apply volume: http status 504")
 	})
 
 	t.Run("ReturnsErrorOnNonZeroInnerCodeWithoutLeakingData", func(t *testing.T) {
@@ -132,7 +131,7 @@ func TestApplyVolume(t *testing.T) {
 
 		_, err := NewClient(srv.URL, "api-key").ApplyVolume(t.Context(), "in01-cluster", "task-1")
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "cloud: send request failed")
+		assert.ErrorContains(t, err, "cloud: apply volume: send request:")
 	})
 }
 
@@ -185,7 +184,7 @@ func TestApplyVolumeRespString(t *testing.T) {
 		resp := ApplyVolumeResp{
 			BucketName: "secret-bucket",
 			Cloud:      "aws",
-			Condition:  Condition{MaxContentLength: 100},
+			Condition:  condition{MaxContentLength: 100},
 			Credentials: Credentials{
 				ExpireTime:   "2027-01-15T09:00:00Z",
 				SessionToken: "secret-token",
