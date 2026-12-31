@@ -23,6 +23,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/cfg/param"
+	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
@@ -468,7 +469,7 @@ func TestGrpcClient_ListIndex(t *testing.T) {
 			Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_IndexNotExist}, //nolint:staticcheck // SA1019: testing legacy ErrorCode handling
 		}, nil)
 
-		indexes, err := cli.ListIndex(context.Background(), "db", "coll")
+		indexes, err := cli.ListIndex(context.Background(), collref.New("db", "coll"))
 		assert.NoError(t, err)
 		assert.Nil(t, indexes)
 	})
@@ -478,27 +479,28 @@ func TestGrpcClient_ListIndex(t *testing.T) {
 // with no expectations — reaching the wire would fail the test.
 func TestGrpcClient_SnapshotUnsupported(t *testing.T) {
 	ctx := context.Background()
+	collRef := collref.New("db", "coll")
 
 	t.Run("CreateSnapshot", func(t *testing.T) {
 		cli := &GrpcClient{srv: NewMockMilvusServiceClient(t), flags: 0}
-		assert.ErrorIs(t, cli.CreateSnapshot(ctx, "db", "coll", "snap", 0), errSnapshotUnsupported)
+		assert.ErrorIs(t, cli.CreateSnapshot(ctx, collRef, "snap", 0), errSnapshotUnsupported)
 	})
 
 	t.Run("DropSnapshot", func(t *testing.T) {
 		cli := &GrpcClient{srv: NewMockMilvusServiceClient(t), flags: 0}
-		assert.ErrorIs(t, cli.DropSnapshot(ctx, "db", "coll", "snap"), errSnapshotUnsupported)
+		assert.ErrorIs(t, cli.DropSnapshot(ctx, collRef, "snap"), errSnapshotUnsupported)
 	})
 
 	t.Run("DescribeSnapshot", func(t *testing.T) {
 		cli := &GrpcClient{srv: NewMockMilvusServiceClient(t), flags: 0}
-		resp, err := cli.DescribeSnapshot(ctx, "db", "coll", "snap")
+		resp, err := cli.DescribeSnapshot(ctx, collRef, "snap")
 		assert.ErrorIs(t, err, errSnapshotUnsupported)
 		assert.Nil(t, resp)
 	})
 
 	t.Run("RestoreExternalSnapshot", func(t *testing.T) {
 		cli := &GrpcClient{srv: NewMockMilvusServiceClient(t), flags: 0}
-		jobID, err := cli.RestoreExternalSnapshot(ctx, RestoreExternalSnapshotInput{DB: "db", TargetCollectionName: "coll"})
+		jobID, err := cli.RestoreExternalSnapshot(ctx, RestoreExternalSnapshotInput{CollRef: collRef})
 		assert.ErrorIs(t, err, errSnapshotUnsupported)
 		assert.Zero(t, jobID)
 	})
@@ -517,11 +519,18 @@ func TestGrpcClient_CreateSnapshot(t *testing.T) {
 		cli := &GrpcClient{srv: mockSrv, flags: Snapshot}
 
 		var got *milvuspb.CreateSnapshotRequest
+		var gotDB []string
 		mockSrv.EXPECT().CreateSnapshot(mock.Anything, mock.Anything).
-			Run(func(_ context.Context, in *milvuspb.CreateSnapshotRequest, _ ...grpc.CallOption) { got = in }).
+			Run(func(ctx context.Context, in *milvuspb.CreateSnapshotRequest, _ ...grpc.CallOption) {
+				md, ok := metadata.FromOutgoingContext(ctx)
+				require.True(t, ok)
+				gotDB = md.Get(_databaseHeader)
+				got = in
+			}).
 			Return(&commonpb.Status{Code: 0}, nil)
 
-		require.NoError(t, cli.CreateSnapshot(context.Background(), "db", "coll", "snap", 90*time.Minute))
+		require.NoError(t, cli.CreateSnapshot(context.Background(), collref.New("db", "coll"), "snap", 90*time.Minute))
+		assert.Equal(t, []string{"db"}, gotDB)
 		assert.Equal(t, "coll", got.GetCollectionName())
 		assert.Equal(t, "snap", got.GetName())
 		assert.EqualValues(t, 5400, got.GetCompactionProtectionSeconds())
@@ -541,7 +550,7 @@ func TestGrpcClient_DropSnapshot(t *testing.T) {
 			mockSrv.EXPECT().DropSnapshot(mock.Anything, mock.Anything).
 				Return(&commonpb.Status{Code: 0}, nil).Once()
 
-			require.NoError(t, cli.DropSnapshot(t.Context(), "db", "coll", "snap"))
+			require.NoError(t, cli.DropSnapshot(t.Context(), collref.New("db", "coll"), "snap"))
 		})
 	})
 
@@ -557,7 +566,7 @@ func TestGrpcClient_DropSnapshot(t *testing.T) {
 			Run(func(_ context.Context, _ *milvuspb.DropSnapshotRequest, _ ...grpc.CallOption) { cancel() }).
 			Return(&commonpb.Status{Code: 1, Reason: "snapshot is pinned"}, nil)
 
-		err := cli.DropSnapshot(ctx, "db", "coll", "snap")
+		err := cli.DropSnapshot(ctx, collref.New("db", "coll"), "snap")
 		assert.ErrorContains(t, err, "snapshot is pinned")
 	})
 }

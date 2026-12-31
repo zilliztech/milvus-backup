@@ -52,9 +52,9 @@ func TestDiscover(t *testing.T) {
 		mockGrpc.EXPECT().ListCollections(ctx, "db2").Return(&milvuspb.ShowCollectionsResponse{
 			CollectionNames: []string{"coll2"},
 		}, nil).Once()
-		mockGrpc.EXPECT().DescribeCollection(ctx, "db1", "coll1").Return(normalResp, nil).Once()
-		mockGrpc.EXPECT().DescribeCollection(ctx, "db1", "ext1").Return(externalResp, nil).Once()
-		mockGrpc.EXPECT().DescribeCollection(ctx, "db2", "coll2").Return(normalResp, nil).Once()
+		mockGrpc.EXPECT().DescribeCollection(ctx, collref.New("db1", "coll1")).Return(normalResp, nil).Once()
+		mockGrpc.EXPECT().DescribeCollection(ctx, collref.New("db1", "ext1")).Return(externalResp, nil).Once()
+		mockGrpc.EXPECT().DescribeCollection(ctx, collref.New("db2", "coll2")).Return(normalResp, nil).Once()
 		mockGrpc.EXPECT().HasFeature(milvus.ReplicateMessage).Return(false).Once()
 
 		got, err := discoverWithGrpc(ctx, mockGrpc, Option{Filter: filter.Spec{}}, zap.NewNop())

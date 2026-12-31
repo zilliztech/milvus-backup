@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
+	"github.com/zilliztech/milvus-backup/internal/collref"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/retry"
 )
@@ -28,8 +29,7 @@ const (
 )
 
 type BulkInsertV2Input struct {
-	DB             string
-	CollectionName string
+	CollRef        collref.Name
 	PartitionName  string
 	Paths          [][]string // offset 0 is path to insertLog file, offset 1 is path to deleteLog file
 	BackupTS       uint64
@@ -228,8 +228,8 @@ type RestfulClient struct {
 
 func (r *RestfulClient) BulkInsert(ctx context.Context, input BulkInsertV2Input) (string, error) {
 	createReq := createImportReq{
-		DbName:         input.DB,
-		CollectionName: input.CollectionName,
+		DbName:         input.CollRef.DBName(),
+		CollectionName: input.CollRef.CollName(),
 		PartitionName:  input.PartitionName,
 		Files:          input.Paths,
 		Options:        input.opts(),

@@ -93,7 +93,7 @@ func (ddlt *collDDLTask) Execute(ctx context.Context) error {
 }
 
 func (ddlt *collDDLTask) checkOrBind(ctx context.Context) (*milvuspb.DescribeCollectionResponse, error) {
-	info, err := ddlt.grpcCli.DescribeCollection(ctx, ddlt.target.DBName(), ddlt.target.CollName())
+	info, err := ddlt.grpcCli.DescribeCollection(ctx, ddlt.target)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func sameFieldDefinition(a, b *schemapb.FieldSchema) bool {
 func (ddlt *collDDLTask) addFields(ctx context.Context, fields []*schemapb.FieldSchema) error {
 	// add fields
 	for _, field := range fields {
-		if err := ddlt.grpcCli.AddField(ctx, ddlt.target.DBName(), ddlt.target.CollName(), field); err != nil {
+		if err := ddlt.grpcCli.AddField(ctx, ddlt.target, field); err != nil {
 			return fmt.Errorf("restore: add field %s id %d: %w", field.GetName(), field.GetFieldID(), err)
 		}
 	}
@@ -317,7 +317,7 @@ func (ddlt *collDDLTask) restoreFuncRuntimeCheck(ctx context.Context) error {
 
 	ddlt.logger.Info("restore disable_func_runtime_check to false")
 	props := []*commonpb.KeyValuePair{{Key: common.DisableFuncRuntimeCheck, Value: "false"}}
-	if err := ddlt.grpcCli.AlterCollection(ctx, ddlt.target.DBName(), ddlt.target.CollName(), props); err != nil {
+	if err := ddlt.grpcCli.AlterCollection(ctx, ddlt.target, props); err != nil {
 		return fmt.Errorf("restore: alter collection: %w", err)
 	}
 
@@ -394,7 +394,7 @@ func (ddlt *collDDLTask) createColl(ctx context.Context, opt milvus.CreateCollec
 	var err error
 	var exists bool
 	if ddlt.option.DropExistCollection || ddlt.option.EnableResume {
-		exists, err = ddlt.grpcCli.HasCollection(ctx, ddlt.target.DBName(), ddlt.target.CollName())
+		exists, err = ddlt.grpcCli.HasCollection(ctx, ddlt.target)
 		if err != nil {
 			return fmt.Errorf("restore: check collection exists: %w", err)
 		}
@@ -412,7 +412,7 @@ func (ddlt *collDDLTask) createColl(ctx context.Context, opt milvus.CreateCollec
 	}
 	if ddlt.option.DropExistCollection && exists {
 		ddlt.logger.Info("drop existing collection")
-		if err := ddlt.grpcCli.DropCollection(ctx, ddlt.target.DBName(), ddlt.target.CollName()); err != nil {
+		if err := ddlt.grpcCli.DropCollection(ctx, ddlt.target); err != nil {
 			return fmt.Errorf("restore: drop existing collection: %w", err)
 		}
 	}
@@ -566,14 +566,14 @@ func (ddlt *collDDLTask) dropExistedIndex(ctx context.Context) error {
 	}
 
 	ddlt.logger.Info("start drop existed index")
-	indexes, err := ddlt.grpcCli.ListIndex(ctx, ddlt.target.DBName(), ddlt.target.CollName())
+	indexes, err := ddlt.grpcCli.ListIndex(ctx, ddlt.target)
 	if err != nil {
 		ddlt.logger.Warn("fail in list index", zap.Error(err))
 		return nil
 	}
 
 	for _, index := range indexes {
-		err = ddlt.grpcCli.DropIndex(ctx, ddlt.target.DBName(), ddlt.target.CollName(), index.GetIndexName())
+		err = ddlt.grpcCli.DropIndex(ctx, ddlt.target, index.GetIndexName())
 		if err != nil {
 			return fmt.Errorf("restore: drop index %s: %w", index.IndexName, err)
 		}
@@ -656,11 +656,10 @@ func (ddlt *collDDLTask) restoreScalarFieldIdx(ctx context.Context, indexes []*b
 		}
 
 		opt := milvus.CreateIndexInput{
-			DB:             ddlt.target.DBName(),
-			CollectionName: ddlt.target.CollName(),
-			FieldName:      index.GetFieldName(),
-			IndexName:      indexName,
-			Params:         index.GetParams(),
+			CollRef:   ddlt.target,
+			FieldName: index.GetFieldName(),
+			IndexName: indexName,
+			Params:    index.GetParams(),
 		}
 		if err := ddlt.grpcCli.CreateIndex(ctx, opt); err != nil {
 			return fmt.Errorf("restore: restore scalar idx %s: %w", index.GetIndexName(), err)
@@ -690,11 +689,10 @@ func (ddlt *collDDLTask) restoreVectorFieldIdx(ctx context.Context, indexes []*b
 		}
 
 		opt := milvus.CreateIndexInput{
-			DB:             ddlt.target.DBName(),
-			CollectionName: ddlt.target.CollName(),
-			FieldName:      index.GetFieldName(),
-			IndexName:      index.GetIndexName(),
-			Params:         params,
+			CollRef:   ddlt.target,
+			FieldName: index.GetFieldName(),
+			IndexName: index.GetIndexName(),
+			Params:    params,
 		}
 		if err := ddlt.grpcCli.CreateIndex(ctx, opt); err != nil {
 			return fmt.Errorf("restore: restore vec idx %s: %w", index.GetIndexName(), err)
@@ -717,7 +715,7 @@ func (ddlt *collDDLTask) createPartitions(ctx context.Context) error {
 func (ddlt *collDDLTask) createPartition(ctx context.Context, partitionName string) error {
 	// pre-check whether partition exist, if not create it
 	ddlt.logger.Debug("check partition exist", zap.String("partition_name", partitionName))
-	exist, err := ddlt.grpcCli.HasPartition(ctx, ddlt.target.DBName(), ddlt.target.CollName(), partitionName)
+	exist, err := ddlt.grpcCli.HasPartition(ctx, ddlt.target, partitionName)
 	if err != nil {
 		return fmt.Errorf("restore: failed to check partition exist: %w", err)
 	}
@@ -726,7 +724,7 @@ func (ddlt *collDDLTask) createPartition(ctx context.Context, partitionName stri
 		return nil
 	}
 
-	err = ddlt.grpcCli.CreatePartition(ctx, ddlt.target.DBName(), ddlt.target.CollName(), partitionName)
+	err = ddlt.grpcCli.CreatePartition(ctx, ddlt.target, partitionName)
 	if err != nil {
 		return fmt.Errorf("restore: create partition %s: %w", partitionName, err)
 	}

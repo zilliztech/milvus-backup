@@ -184,7 +184,7 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 
 	// Compaction protection is left off: the snapshot holds its files against GC for
 	// as long as it exists, and it exists only for this export.
-	if err := st.grpc.CreateSnapshot(ctx, st.collRef.DBName(), st.collRef.CollName(), st.snapshotName, 0); err != nil {
+	if err := st.grpc.CreateSnapshot(ctx, st.collRef, st.snapshotName, 0); err != nil {
 		return fmt.Errorf("backup: create snapshot: %w", err)
 	}
 	// A snapshot pins its collection's files in Milvus until dropped, so both ends of
@@ -197,7 +197,7 @@ func (st *collSnapshotTask) execute(ctx context.Context) error {
 	// leaves nothing behind to interpret. S3Location points at the snapshot's
 	// metadata JSON in the milvus bucket, which names every file the snapshot
 	// references.
-	desc, err := st.grpc.DescribeSnapshot(ctx, st.collRef.DBName(), st.collRef.CollName(), st.snapshotName)
+	desc, err := st.grpc.DescribeSnapshot(ctx, st.collRef, st.snapshotName)
 	if err != nil {
 		return fmt.Errorf("backup: describe snapshot: %w", err)
 	}
@@ -293,7 +293,7 @@ func (st *collSnapshotTask) dropSnapshot(ctx context.Context) {
 	// here, and the snapshot still has to go.
 	ctx = context.WithoutCancel(ctx)
 
-	if err := st.grpc.DropSnapshot(ctx, st.collRef.DBName(), st.collRef.CollName(), st.snapshotName); err != nil {
+	if err := st.grpc.DropSnapshot(ctx, st.collRef, st.snapshotName); err != nil {
 		// Nothing else can clean this up: the backup meta does not record snapshot names.
 		st.logger.Error("could not drop snapshot, it holds its collection's files against gc until removed by hand",
 			zap.String("snapshot_name", st.snapshotName),

@@ -181,10 +181,10 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	t.Run("Success", func(t *testing.T) {
 		f := newSnapshotTaskFixture(t)
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+		cli.EXPECT().CreateSnapshot(mock.Anything, collRef, "mbk_mybackup", time.Duration(0)).Return(nil)
+		cli.EXPECT().DescribeSnapshot(mock.Anything, collRef, "mbk_mybackup").
 			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+		cli.EXPECT().DropSnapshot(mock.Anything, collRef, "mbk_mybackup").Return(nil).Once()
 
 		st, builder := f.newTask(t, cli)
 		assert.Equal(t, "snapshot=mbk_mybackup", st.Describe())
@@ -267,10 +267,10 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 		require.NoError(t, newLocalTestClient(t).DeleteObject(context.Background(), f.statsPath))
 
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+		cli.EXPECT().CreateSnapshot(mock.Anything, collRef, "mbk_mybackup", time.Duration(0)).Return(nil)
+		cli.EXPECT().DescribeSnapshot(mock.Anything, collRef, "mbk_mybackup").
 			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+		cli.EXPECT().DropSnapshot(mock.Anything, collRef, "mbk_mybackup").Return(nil).Once()
 
 		st, builder := f.newTask(t, cli)
 		err := st.Execute(context.Background())
@@ -283,9 +283,9 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	// even when the create reports failure.
 	t.Run("CreateFailureStillDropsSnapshot", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).
+		cli.EXPECT().CreateSnapshot(mock.Anything, collRef, "mbk_mybackup", time.Duration(0)).
 			Return(context.Canceled)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+		cli.EXPECT().DropSnapshot(mock.Anything, collRef, "mbk_mybackup").Return(nil).Once()
 
 		builder := newMetaBuilder("task-1", "mybackup")
 		require.NoError(t, builder.addCollection(collRef, &backuppb.CollectionBackupInfo{
@@ -313,13 +313,13 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 
 		var calls []string
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
-			Run(func(context.Context, string, string, string) { calls = append(calls, "drop") }).
+		cli.EXPECT().DropSnapshot(mock.Anything, collRef, "mbk_mybackup").
+			Run(func(context.Context, collref.Name, string) { calls = append(calls, "drop") }).
 			Return(nil).Twice()
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).
-			Run(func(context.Context, string, string, string, time.Duration) { calls = append(calls, "create") }).
+		cli.EXPECT().CreateSnapshot(mock.Anything, collRef, "mbk_mybackup", time.Duration(0)).
+			Run(func(context.Context, collref.Name, string, time.Duration) { calls = append(calls, "create") }).
 			Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+		cli.EXPECT().DescribeSnapshot(mock.Anything, collRef, "mbk_mybackup").
 			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
 
 		st, _ := f.newTask(t, cli)
@@ -334,10 +334,10 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	t.Run("CopyFailureDropsSnapshot", func(t *testing.T) {
 		f := newSnapshotTaskFixture(t)
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().CreateSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup", time.Duration(0)).Return(nil)
-		cli.EXPECT().DescribeSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").
+		cli.EXPECT().CreateSnapshot(mock.Anything, collRef, "mbk_mybackup", time.Duration(0)).Return(nil)
+		cli.EXPECT().DescribeSnapshot(mock.Anything, collRef, "mbk_mybackup").
 			Return(&milvuspb.DescribeSnapshotResponse{CreateTs: 456, S3Location: f.sourceS3}, nil)
-		cli.EXPECT().DropSnapshot(mock.Anything, "db1", "coll1", "mbk_mybackup").Return(nil).Once()
+		cli.EXPECT().DropSnapshot(mock.Anything, collRef, "mbk_mybackup").Return(nil).Once()
 
 		st, builder := f.newTask(t, cli)
 		var gotAttrs []storage.CopyAttr

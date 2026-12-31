@@ -183,14 +183,13 @@ func TestCollDDLTask_restoreFuncRuntimeCheck(t *testing.T) {
 				grpcCli.EXPECT().HasFeature(milvus.FuncRuntimeCheck).Return(tc.hasFeature).Once()
 				if tc.wantAlter {
 					grpcCli.EXPECT().
-						AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+						AlterCollection(mock.Anything, mock.Anything, mock.Anything).
 						Return(nil).
-						Run(func(_ context.Context, db, collName string, properties []*commonpb.KeyValuePair) {
+						Run(func(_ context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair) {
 							require.Len(t, properties, 1)
 							assert.Equal(t, "disable_func_runtime_check", properties[0].GetKey())
 							assert.Equal(t, "false", properties[0].GetValue())
-							assert.Equal(t, "db1", db)
-							assert.Equal(t, "coll1", collName)
+							assert.Equal(t, collref.New("db1", "coll1"), collRef)
 						}).
 						Once()
 				}
@@ -306,7 +305,7 @@ func TestCollDDLTask_checkFieldIDs(t *testing.T) {
 	t.Run("MatchingIDs", func(t *testing.T) {
 		ddlt := newTask()
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{
+		cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: common.StartOfUserFieldID, Name: "id"}}},
 		}, nil).Once()
 		ddlt.grpcCli = cli
@@ -316,7 +315,7 @@ func TestCollDDLTask_checkFieldIDs(t *testing.T) {
 	t.Run("MismatchedIDs", func(t *testing.T) {
 		ddlt := newTask()
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{
+		cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{
 			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: common.StartOfUserFieldID + 1, Name: "id"}}},
 		}, nil).Once()
 		ddlt.grpcCli = cli
@@ -342,11 +341,11 @@ func TestDDLResumeAtFailedIndex(t *testing.T) {
 		DropExistCollection: true,
 		DropExistIndex:      true,
 	}, nil)
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(false, nil).Once()
 	cli.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(nil).Once()
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
-	cli.EXPECT().ListIndex(mock.Anything, "db", "coll").Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
-	cli.EXPECT().DropIndex(mock.Anything, "db", "coll", "idx").Return(assert.AnError).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, collref.New("db", "coll")).Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
+	cli.EXPECT().DropIndex(mock.Anything, collref.New("db", "coll"), "idx").Return(assert.AnError).Once()
 	require.ErrorIs(t, ddl.Execute(t.Context()), assert.AnError)
 	assert.Equal(t, jobstate.RestoreDDLFail, tracker.State())
 	step, id := tracker.DDLProgress()
@@ -354,11 +353,11 @@ func TestDDLResumeAtFailedIndex(t *testing.T) {
 	assert.Equal(t, int64(100), id)
 	assert.True(t, tracker.CreateTargetPrepared())
 
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 101}, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 101}, nil).Once()
 	require.ErrorContains(t, ddl.Execute(t.Context()), "identity changed")
 
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
-	cli.EXPECT().ListIndex(mock.Anything, "db", "coll").Return(nil, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, collref.New("db", "coll")).Return(nil, nil).Once()
 	require.NoError(t, ddl.Execute(t.Context()))
 	require.NoError(t, ddl.Execute(t.Context()))
 	assert.Equal(t, jobstate.RestoreDDLSuccess, tracker.State())
@@ -383,10 +382,10 @@ func TestDDLResumeCreateWithoutRecordedID(t *testing.T) {
 			newDDL := func() *collDDLTask {
 				return newCollDDLTask("restore", &Option{EnableResume: true}, CollOverride{}, backup, ddl.target, cli, tracker)
 			}
-			cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, nil).Once()
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(false, nil).Once()
 			if tc.createAcked {
 				cli.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(nil).Once()
-				cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(nil, assert.AnError).Once()
+				cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(nil, assert.AnError).Once()
 			} else {
 				cli.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(assert.AnError).Once()
 			}
@@ -396,13 +395,13 @@ func TestDDLResumeCreateWithoutRecordedID(t *testing.T) {
 			assert.True(t, tracker.CreateTargetPrepared())
 			assert.Zero(t, id)
 
-			cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(tc.createApplied, nil).Once()
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(tc.createApplied, nil).Once()
 			if !tc.createApplied {
 				cli.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(nil).Once()
 			}
 			info := &milvuspb.DescribeCollectionResponse{CollectionID: 200, Schema: &schemapb.CollectionSchema{}}
-			cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(info, nil).Once()
-			cli.EXPECT().AddField(mock.Anything, "db", "coll", mock.MatchedBy(func(f *schemapb.FieldSchema) bool {
+			cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(info, nil).Once()
+			cli.EXPECT().AddField(mock.Anything, collref.New("db", "coll"), mock.MatchedBy(func(f *schemapb.FieldSchema) bool {
 				return f.GetName() == "extra"
 			})).Return(nil).Once()
 			require.NoError(t, newDDL().Execute(t.Context()))
@@ -416,7 +415,7 @@ func TestDDLResumeCreateWithoutRecordedID(t *testing.T) {
 func TestDDLResumeRejectsTargetBeforeCreateAttempt(t *testing.T) {
 	ddl, cli, tracker := newResumeDDLTask(t, &Option{EnableResume: true}, nil)
 	tracker.SetFail(assert.AnError)
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Once()
 	assert.ErrorContains(t, ddl.Execute(t.Context()), "collection already exists")
 }
 
@@ -425,19 +424,19 @@ func TestDDLResumeDropBeforeCreate(t *testing.T) {
 	newDDL := func() *collDDLTask {
 		return newCollDDLTask("restore", &Option{EnableResume: true, DropExistCollection: true}, CollOverride{}, ddl.collBackup, ddl.target, cli, tracker)
 	}
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, assert.AnError).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(false, assert.AnError).Once()
 	require.ErrorIs(t, newDDL().Execute(t.Context()), assert.AnError)
 	step, _ := tracker.DDLProgress()
 	assert.Equal(t, int(ddlSchema), step)
 	assert.False(t, tracker.CreateTargetPrepared())
 
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Once()
-	cli.EXPECT().DropCollection(mock.Anything, "db", "coll").Return(assert.AnError).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Once()
+	cli.EXPECT().DropCollection(mock.Anything, collref.New("db", "coll")).Return(assert.AnError).Once()
 	require.ErrorIs(t, newDDL().Execute(t.Context()), assert.AnError)
 	assert.False(t, tracker.CreateTargetPrepared())
 
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Once()
-	cli.EXPECT().DropCollection(mock.Anything, "db", "coll").Return(nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Once()
+	cli.EXPECT().DropCollection(mock.Anything, collref.New("db", "coll")).Return(nil).Once()
 	cli.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(assert.AnError).Once().Run(func(mock.Arguments) {
 		step, id := tracker.DDLProgress()
 		assert.Equal(t, int(ddlSchema), step)
@@ -447,13 +446,13 @@ func TestDDLResumeDropBeforeCreate(t *testing.T) {
 	require.ErrorIs(t, newDDL().Execute(t.Context()), assert.AnError)
 
 	// A failed existence check or a disappearance before Describe must stop this attempt.
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, assert.AnError).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(false, assert.AnError).Once()
 	require.ErrorIs(t, newDDL().Execute(t.Context()), assert.AnError)
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Twice()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Twice()
 	gone := errors.New("collection not found")
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(nil, gone).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(nil, gone).Once()
 	require.ErrorIs(t, newDDL().Execute(t.Context()), gone)
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 200}, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 200}, nil).Once()
 	require.NoError(t, newDDL().Execute(t.Context()))
 	step, id := tracker.DDLProgress()
 	assert.Equal(t, int(ddlDone), step)
@@ -463,7 +462,7 @@ func TestDDLResumeDropBeforeCreate(t *testing.T) {
 func TestDDLResumeDoesNotRecreateBoundCollection(t *testing.T) {
 	ddl, cli, tracker := newResumeDDLTask(t, &Option{EnableResume: true, DropExistCollection: true}, nil)
 	tracker.SetDDLProgress(int(ddlSchema), 100)
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(false, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(false, nil).Once()
 	assert.ErrorContains(t, ddl.Execute(t.Context()), "bound collection db.coll (ID 100) no longer exists")
 	step, id := tracker.DDLProgress()
 	assert.Equal(t, int(ddlSchema), step)
@@ -481,9 +480,9 @@ func TestResumeAddsOnlyMissingFields(t *testing.T) {
 	info := &milvuspb.DescribeCollectionResponse{CollectionID: 200, Schema: &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{{Name: "a", FieldID: 102}},
 	}}
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Twice()
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(info, nil).Twice()
-	cli.EXPECT().AddField(mock.Anything, "db", "coll", mock.MatchedBy(func(f *schemapb.FieldSchema) bool {
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Twice()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(info, nil).Twice()
+	cli.EXPECT().AddField(mock.Anything, collref.New("db", "coll"), mock.MatchedBy(func(f *schemapb.FieldSchema) bool {
 		return f.GetName() == "b" && f.GetFieldID() == 103
 	})).Return(assert.AnError).Once()
 	require.ErrorIs(t, ddl.Execute(t.Context()), assert.AnError)
@@ -521,7 +520,7 @@ func TestDDLContinuesAfterListIndexError(t *testing.T) {
 		SkipCreateCollection: true,
 		DropExistIndex:       true,
 	}, nil)
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
-	cli.EXPECT().ListIndex(mock.Anything, "db", "coll").Return(nil, assert.AnError).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, collref.New("db", "coll")).Return(nil, assert.AnError).Once()
 	assert.NoError(t, ddl.Execute(t.Context()))
 }

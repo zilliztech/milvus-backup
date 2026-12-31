@@ -167,7 +167,7 @@ func convSchema(schema *schemapb.CollectionSchema) (*backuppb.CollectionSchema, 
 
 func (ddlt *collDDLTask) backupIndexes(ctx context.Context) ([]*backuppb.IndexInfo, error) {
 	ddlt.logger.Info("start backup indexes of collection")
-	indexes, err := ddlt.grpc.ListIndex(ctx, ddlt.collRef.DBName(), ddlt.collRef.CollName())
+	indexes, err := ddlt.grpc.ListIndex(ctx, ddlt.collRef)
 	if err != nil && !strings.Contains(err.Error(), "index not found") {
 		return nil, fmt.Errorf("backup: list index %w", err)
 	}
@@ -202,8 +202,7 @@ func (ddlt *collDDLTask) getPartLoadState(ctx context.Context, collLoadState str
 
 	for _, partName := range partitionNames {
 		progress, err := ddlt.grpc.GetLoadingProgress(ctx, milvus.GetLoadingProgressInput{
-			DB:             ddlt.collRef.DBName(),
-			CollectionName: ddlt.collRef.CollName(),
+			CollRef:        ddlt.collRef,
 			PartitionNames: []string{partName},
 		})
 		if err != nil {
@@ -225,8 +224,7 @@ func (ddlt *collDDLTask) getPartLoadState(ctx context.Context, collLoadState str
 
 func (ddlt *collDDLTask) getCollLoadState(ctx context.Context) (string, error) {
 	progress, err := ddlt.grpc.GetLoadingProgress(ctx, milvus.GetLoadingProgressInput{
-		DB:             ddlt.collRef.DBName(),
-		CollectionName: ddlt.collRef.CollName(),
+		CollRef: ddlt.collRef,
 	})
 	if err != nil {
 		return "", fmt.Errorf("backup: get loading progress %w", err)
@@ -245,7 +243,7 @@ func (ddlt *collDDLTask) getCollLoadState(ctx context.Context) (string, error) {
 func (ddlt *collDDLTask) backupPartitionDDL(ctx context.Context, collID int64, collLoadState string) ([]*backuppb.PartitionBackupInfo, error) {
 	ddlt.logger.Info("start backup partition ddl of collection")
 
-	resp, err := ddlt.grpc.ShowPartitions(ctx, ddlt.collRef.DBName(), ddlt.collRef.CollName())
+	resp, err := ddlt.grpc.ShowPartitions(ctx, ddlt.collRef)
 	if err != nil {
 		return nil, fmt.Errorf("backup: show partitions %w", err)
 	}
@@ -294,7 +292,7 @@ func (ddlt *collDDLTask) Execute(ctx context.Context) error {
 }
 
 func (ddlt *collDDLTask) execute(ctx context.Context) error {
-	descResp, err := ddlt.grpc.DescribeCollection(ctx, ddlt.collRef.DBName(), ddlt.collRef.CollName())
+	descResp, err := ddlt.grpc.DescribeCollection(ctx, ddlt.collRef)
 	if err != nil {
 		return fmt.Errorf("backup: describe collection %w", err)
 	}

@@ -478,7 +478,7 @@ func (t *Task) checkCollsExist(ctx context.Context, collTargets []collTarget) er
 }
 
 func (t *Task) checkCollExist(ctx context.Context, target collref.Name) error {
-	has, err := t.grpc.HasCollection(ctx, target.DBName(), target.CollName())
+	has, err := t.grpc.HasCollection(ctx, target)
 	if err != nil {
 		return fmt.Errorf("restore: check collection %w", err)
 	}

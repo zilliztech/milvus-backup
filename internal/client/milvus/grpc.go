@@ -154,38 +154,38 @@ type Grpc interface {
 	CreateDatabase(ctx context.Context, dbName string) error
 	ListDatabases(ctx context.Context) ([]string, error)
 	DescribeDatabase(ctx context.Context, dbName string) (*milvuspb.DescribeDatabaseResponse, error)
-	DescribeCollection(ctx context.Context, db, collName string) (*milvuspb.DescribeCollectionResponse, error)
-	DropCollection(ctx context.Context, db, collectionName string) error
-	ListIndex(ctx context.Context, db, collName string) ([]*milvuspb.IndexDescription, error)
-	ShowPartitions(ctx context.Context, db, collName string) (*milvuspb.ShowPartitionsResponse, error)
+	DescribeCollection(ctx context.Context, collRef collref.Name) (*milvuspb.DescribeCollectionResponse, error)
+	DropCollection(ctx context.Context, collRef collref.Name) error
+	ListIndex(ctx context.Context, collRef collref.Name) ([]*milvuspb.IndexDescription, error)
+	ShowPartitions(ctx context.Context, collRef collref.Name) (*milvuspb.ShowPartitionsResponse, error)
 	GetLoadingProgress(ctx context.Context, input GetLoadingProgressInput) (int64, error)
-	GetPersistentSegmentInfo(ctx context.Context, db, collName string) ([]*milvuspb.PersistentSegmentInfo, error)
-	Flush(ctx context.Context, db, collName string) (*milvuspb.FlushResponse, error)
+	GetPersistentSegmentInfo(ctx context.Context, collRef collref.Name) ([]*milvuspb.PersistentSegmentInfo, error)
+	Flush(ctx context.Context, collRef collref.Name) (*milvuspb.FlushResponse, error)
 	FlushAll(ctx context.Context) (*milvuspb.FlushAllResponse, error)
 	ListCollections(ctx context.Context, db string) (*milvuspb.ShowCollectionsResponse, error)
-	HasCollection(ctx context.Context, db, collName string) (bool, error)
+	HasCollection(ctx context.Context, collRef collref.Name) (bool, error)
 	HasCollectionByID(ctx context.Context, collectionID int64) (bool, error)
 	BulkInsert(ctx context.Context, input GrpcBulkInsertInput) (int64, error)
 	GetBulkInsertState(ctx context.Context, taskID int64) (*milvuspb.GetImportStateResponse, error)
 	CreateCollection(ctx context.Context, input CreateCollectionInput) error
-	AlterCollection(ctx context.Context, db, collName string, properties []*commonpb.KeyValuePair) error
-	DropCollectionProperties(ctx context.Context, db, collName string, keys []string) error
-	DropCollectionFieldProperties(ctx context.Context, db, collName, fieldName string, keys []string) error
-	CreatePartition(ctx context.Context, db, collName, partitionName string) error
-	HasPartition(ctx context.Context, db, collName, partitionName string) (bool, error)
-	AddField(ctx context.Context, db, collName string, field *schemapb.FieldSchema) error
+	AlterCollection(ctx context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair) error
+	DropCollectionProperties(ctx context.Context, collRef collref.Name, keys []string) error
+	DropCollectionFieldProperties(ctx context.Context, collRef collref.Name, fieldName string, keys []string) error
+	CreatePartition(ctx context.Context, collRef collref.Name, partitionName string) error
+	HasPartition(ctx context.Context, collRef collref.Name, partitionName string) (bool, error)
+	AddField(ctx context.Context, collRef collref.Name, field *schemapb.FieldSchema) error
 	CreateIndex(ctx context.Context, input CreateIndexInput) error
-	DropIndex(ctx context.Context, db, collName, indexName string) error
-	DropIndexProperties(ctx context.Context, db, collName, indexName string, keys []string) error
+	DropIndex(ctx context.Context, collRef collref.Name, indexName string) error
+	DropIndexProperties(ctx context.Context, collRef collref.Name, indexName string, keys []string) error
 	GetReplicateConfiguration(ctx context.Context) (*commonpb.ReplicateConfiguration, error)
 	GetReplicateInfo(ctx context.Context, sourceClusterID, targetPchannel string) (*milvuspb.GetReplicateInfoResponse, error)
 	BackupRBAC(ctx context.Context) (*milvuspb.BackupRBACMetaResponse, error)
 	RestoreRBAC(ctx context.Context, rbacMeta *milvuspb.RBACMeta) error
 	ReplicateMessage(ctx context.Context, channelName string) (string, error)
 	CreateReplicateStream(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)
-	CreateSnapshot(ctx context.Context, db, collName, snapshotName string, compactionProtection time.Duration) error
-	DropSnapshot(ctx context.Context, db, collName, snapshotName string) error
-	DescribeSnapshot(ctx context.Context, db, collName, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error)
+	CreateSnapshot(ctx context.Context, collRef collref.Name, snapshotName string, compactionProtection time.Duration) error
+	DropSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) error
+	DescribeSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error)
 	RestoreExternalSnapshot(ctx context.Context, input RestoreExternalSnapshotInput) (int64, error)
 	GetRestoreSnapshotState(ctx context.Context, jobID int64) (*milvuspb.RestoreSnapshotInfo, error)
 }
@@ -660,9 +660,9 @@ func (g *GrpcClient) ListDatabases(ctx context.Context) ([]string, error) {
 	return resp.GetDbNames(), nil
 }
 
-func (g *GrpcClient) DescribeCollection(ctx context.Context, db, collName string) (*milvuspb.DescribeCollectionResponse, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	resp, err := g.srv.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: collName})
+func (g *GrpcClient) DescribeCollection(ctx context.Context, collRef collref.Name) (*milvuspb.DescribeCollectionResponse, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	resp, err := g.srv.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: collRef.CollName()})
 	if err := checkResponse(resp, err); err != nil {
 		return nil, fmt.Errorf("client: describe collection failed: %w", err)
 	}
@@ -684,9 +684,9 @@ func (g *GrpcClient) DescribeDatabase(ctx context.Context, dbName string) (*milv
 	return resp, nil
 }
 
-func (g *GrpcClient) ListIndex(ctx context.Context, db, collName string) ([]*milvuspb.IndexDescription, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	resp, err := g.srv.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: collName})
+func (g *GrpcClient) ListIndex(ctx context.Context, collRef collref.Name) ([]*milvuspb.IndexDescription, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	resp, err := g.srv.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: collRef.CollName()})
 	if err != nil {
 		return nil, fmt.Errorf("client: describe index failed: %w", err)
 	}
@@ -702,9 +702,9 @@ func (g *GrpcClient) ListIndex(ctx context.Context, db, collName string) ([]*mil
 	return resp.IndexDescriptions, nil
 }
 
-func (g *GrpcClient) ShowPartitions(ctx context.Context, db, collName string) (*milvuspb.ShowPartitionsResponse, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	resp, err := g.srv.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{CollectionName: collName})
+func (g *GrpcClient) ShowPartitions(ctx context.Context, collRef collref.Name) (*milvuspb.ShowPartitionsResponse, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	resp, err := g.srv.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{CollectionName: collRef.CollName()})
 	if err := checkResponse(resp, err); err != nil {
 		return nil, fmt.Errorf("client: show partitions failed: %w", err)
 	}
@@ -712,19 +712,18 @@ func (g *GrpcClient) ShowPartitions(ctx context.Context, db, collName string) (*
 }
 
 type GetLoadingProgressInput struct {
-	DB             string
-	CollectionName string
+	CollRef        collref.Name
 	PartitionNames []string
 }
 
 func (g *GrpcClient) GetLoadingProgress(ctx context.Context, input GetLoadingProgressInput) (int64, error) {
-	ctx = g.newCtxWithDB(ctx, input.DB)
+	ctx = g.newCtxWithDB(ctx, input.CollRef.DBName())
 	var resp *milvuspb.GetLoadingProgressResponse
 
 	err := retry.Do(ctx, func() error {
 		var err error
 		req := &milvuspb.GetLoadingProgressRequest{
-			CollectionName: input.CollectionName,
+			CollectionName: input.CollRef.CollName(),
 			PartitionNames: input.PartitionNames,
 		}
 		resp, err = g.srv.GetLoadingProgress(ctx, req)
@@ -742,15 +741,15 @@ func (g *GrpcClient) GetLoadingProgress(ctx context.Context, input GetLoadingPro
 	return resp.GetProgress(), nil
 }
 
-func (g *GrpcClient) GetPersistentSegmentInfo(ctx context.Context, db, collName string) ([]*milvuspb.PersistentSegmentInfo, error) {
-	ctx = g.newCtxWithDB(ctx, db)
+func (g *GrpcClient) GetPersistentSegmentInfo(ctx context.Context, collRef collref.Name) ([]*milvuspb.PersistentSegmentInfo, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
 	var resp *milvuspb.GetPersistentSegmentInfoResponse
 	// The GetPersistentSegmentInfo interface may return a Segment not found error
 	// when compaction/stats is in progress.
 	// So retry several times.
 	err := retry.Do(ctx, func() error {
 		var err error
-		resp, err = g.srv.GetPersistentSegmentInfo(ctx, &milvuspb.GetPersistentSegmentInfoRequest{CollectionName: collName})
+		resp, err = g.srv.GetPersistentSegmentInfo(ctx, &milvuspb.GetPersistentSegmentInfoRequest{CollectionName: collRef.CollName()})
 		if err := checkResponse(resp, err); err != nil {
 			return fmt.Errorf("client: get persistent segment info: %w", err)
 		}
@@ -765,9 +764,8 @@ func (g *GrpcClient) GetPersistentSegmentInfo(ctx context.Context, db, collName 
 	return resp.GetInfos(), nil
 }
 
-func (g *GrpcClient) Flush(ctx context.Context, db, collName string) (*milvuspb.FlushResponse, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	collRef := collref.New(db, collName)
+func (g *GrpcClient) Flush(ctx context.Context, collRef collref.Name) (*milvuspb.FlushResponse, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
 
 	var resp *milvuspb.FlushResponse
 	waitStart := time.Now()
@@ -904,9 +902,9 @@ func (g *GrpcClient) ListCollections(ctx context.Context, db string) (*milvuspb.
 	return resp, nil
 }
 
-func (g *GrpcClient) HasCollection(ctx context.Context, db, collName string) (bool, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	resp, err := g.srv.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: collName})
+func (g *GrpcClient) HasCollection(ctx context.Context, collRef collref.Name) (bool, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	resp, err := g.srv.HasCollection(ctx, &milvuspb.HasCollectionRequest{CollectionName: collRef.CollName()})
 	if err := checkResponse(resp, err); err != nil {
 		return false, fmt.Errorf("client: has collection failed: %w", err)
 	}
@@ -947,8 +945,7 @@ func submitCallOptions(disableRetry bool) []grpc.CallOption {
 
 type GrpcBulkInsertInput struct {
 	DisableRetry   bool
-	DB             string
-	CollectionName string
+	CollRef        collref.Name
 	PartitionName  string
 	Paths          []string // offset 0 is path to insertLog file, offset 1 is path to deleteLog file
 	BackupTS       uint64
@@ -983,10 +980,10 @@ func (in *GrpcBulkInsertInput) opts() []*commonpb.KeyValuePair {
 }
 
 func (g *GrpcClient) BulkInsert(ctx context.Context, input GrpcBulkInsertInput) (int64, error) {
-	ctx = g.newCtxWithDB(ctx, input.DB)
+	ctx = g.newCtxWithDB(ctx, input.CollRef.DBName())
 
 	in := &milvuspb.ImportRequest{
-		CollectionName: input.CollectionName,
+		CollectionName: input.CollRef.CollName(),
 		PartitionName:  input.PartitionName,
 		Files:          input.Paths,
 		Options:        input.opts(),
@@ -1074,9 +1071,9 @@ func (g *GrpcClient) CreateCollection(ctx context.Context, input CreateCollectio
 	return nil
 }
 
-func (g *GrpcClient) AlterCollection(ctx context.Context, db, collName string, properties []*commonpb.KeyValuePair) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.AlterCollectionRequest{CollectionName: collName, Properties: properties}
+func (g *GrpcClient) AlterCollection(ctx context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.AlterCollectionRequest{CollectionName: collRef.CollName(), Properties: properties}
 	resp, err := g.srv.AlterCollection(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: alter collection failed: %w", err)
@@ -1087,9 +1084,9 @@ func (g *GrpcClient) AlterCollection(ctx context.Context, db, collName string, p
 
 // DropCollectionProperties removes collection-level property overrides, letting each key
 // fall back to the target cluster's own default.
-func (g *GrpcClient) DropCollectionProperties(ctx context.Context, db, collName string, keys []string) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.AlterCollectionRequest{CollectionName: collName, DeleteKeys: keys}
+func (g *GrpcClient) DropCollectionProperties(ctx context.Context, collRef collref.Name, keys []string) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.AlterCollectionRequest{CollectionName: collRef.CollName(), DeleteKeys: keys}
 	resp, err := g.srv.AlterCollection(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: drop collection properties failed: %w", err)
@@ -1100,9 +1097,9 @@ func (g *GrpcClient) DropCollectionProperties(ctx context.Context, db, collName 
 
 // DropCollectionFieldProperties removes field-level property overrides, letting each key
 // fall back to the target cluster's own default.
-func (g *GrpcClient) DropCollectionFieldProperties(ctx context.Context, db, collName, fieldName string, keys []string) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.AlterCollectionFieldRequest{CollectionName: collName, FieldName: fieldName, DeleteKeys: keys}
+func (g *GrpcClient) DropCollectionFieldProperties(ctx context.Context, collRef collref.Name, fieldName string, keys []string) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.AlterCollectionFieldRequest{CollectionName: collRef.CollName(), FieldName: fieldName, DeleteKeys: keys}
 	resp, err := g.srv.AlterCollectionField(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: drop collection field properties failed: %w", err)
@@ -1111,9 +1108,9 @@ func (g *GrpcClient) DropCollectionFieldProperties(ctx context.Context, db, coll
 	return nil
 }
 
-func (g *GrpcClient) DropCollection(ctx context.Context, db, collectionName string) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	resp, err := g.srv.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: collectionName})
+func (g *GrpcClient) DropCollection(ctx context.Context, collRef collref.Name) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	resp, err := g.srv.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: collRef.CollName()})
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: drop collection failed: %w", err)
 	}
@@ -1121,10 +1118,10 @@ func (g *GrpcClient) DropCollection(ctx context.Context, db, collectionName stri
 	return nil
 }
 
-func (g *GrpcClient) CreatePartition(ctx context.Context, db, collName, partitionName string) error {
-	ctx = g.newCtxWithDB(ctx, db)
+func (g *GrpcClient) CreatePartition(ctx context.Context, collRef collref.Name, partitionName string) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
 
-	in := &milvuspb.CreatePartitionRequest{CollectionName: collName, PartitionName: partitionName}
+	in := &milvuspb.CreatePartitionRequest{CollectionName: collRef.CollName(), PartitionName: partitionName}
 	err := g.limiters.createPartition.Do(ctx, func() error {
 		resp, err := g.srv.CreatePartition(ctx, in)
 		return checkResponse(resp, err)
@@ -1136,9 +1133,9 @@ func (g *GrpcClient) CreatePartition(ctx context.Context, db, collName, partitio
 	return nil
 }
 
-func (g *GrpcClient) HasPartition(ctx context.Context, db, collName, partitionName string) (bool, error) {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.HasPartitionRequest{CollectionName: collName, PartitionName: partitionName}
+func (g *GrpcClient) HasPartition(ctx context.Context, collRef collref.Name, partitionName string) (bool, error) {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.HasPartitionRequest{CollectionName: collRef.CollName(), PartitionName: partitionName}
 	resp, err := g.srv.HasPartition(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return false, fmt.Errorf("client: has partition failed: %w", err)
@@ -1146,15 +1143,15 @@ func (g *GrpcClient) HasPartition(ctx context.Context, db, collName, partitionNa
 	return resp.GetValue(), nil
 }
 
-func (g *GrpcClient) AddField(ctx context.Context, db, collName string, field *schemapb.FieldSchema) error {
-	ctx = g.newCtxWithDB(ctx, db)
+func (g *GrpcClient) AddField(ctx context.Context, collRef collref.Name, field *schemapb.FieldSchema) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
 
 	bytes, err := proto.Marshal(field)
 	if err != nil {
 		return fmt.Errorf("client: add field marshal proto: %w", err)
 	}
 
-	in := &milvuspb.AddCollectionFieldRequest{CollectionName: collName, Schema: bytes}
+	in := &milvuspb.AddCollectionFieldRequest{CollectionName: collRef.CollName(), Schema: bytes}
 	resp, err := g.srv.AddCollectionField(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: add field failed: %w", err)
@@ -1173,18 +1170,17 @@ func mapKvPairs(m map[string]string) []*commonpb.KeyValuePair {
 }
 
 type CreateIndexInput struct {
-	DB             string
-	CollectionName string
-	FieldName      string
-	IndexName      string
-	Params         map[string]string
+	CollRef   collref.Name
+	FieldName string
+	IndexName string
+	Params    map[string]string
 }
 
 func (g *GrpcClient) CreateIndex(ctx context.Context, input CreateIndexInput) error {
-	ctx = g.newCtxWithDB(ctx, input.DB)
+	ctx = g.newCtxWithDB(ctx, input.CollRef.DBName())
 
 	in := &milvuspb.CreateIndexRequest{
-		CollectionName: input.CollectionName,
+		CollectionName: input.CollRef.CollName(),
 		FieldName:      input.FieldName,
 		IndexName:      input.IndexName,
 		ExtraParams:    mapKvPairs(input.Params),
@@ -1201,9 +1197,9 @@ func (g *GrpcClient) CreateIndex(ctx context.Context, input CreateIndexInput) er
 	return nil
 }
 
-func (g *GrpcClient) DropIndex(ctx context.Context, db, collName, indexName string) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.DropIndexRequest{CollectionName: collName, IndexName: indexName}
+func (g *GrpcClient) DropIndex(ctx context.Context, collRef collref.Name, indexName string) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.DropIndexRequest{CollectionName: collRef.CollName(), IndexName: indexName}
 	resp, err := g.srv.DropIndex(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: drop index failed: %w", err)
@@ -1213,9 +1209,9 @@ func (g *GrpcClient) DropIndex(ctx context.Context, db, collName, indexName stri
 
 // DropIndexProperties removes index-level param overrides, letting each key fall back to
 // the target cluster's own default.
-func (g *GrpcClient) DropIndexProperties(ctx context.Context, db, collName, indexName string, keys []string) error {
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.AlterIndexRequest{CollectionName: collName, IndexName: indexName, DeleteKeys: keys}
+func (g *GrpcClient) DropIndexProperties(ctx context.Context, collRef collref.Name, indexName string, keys []string) error {
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.AlterIndexRequest{CollectionName: collRef.CollName(), IndexName: indexName, DeleteKeys: keys}
 	resp, err := g.srv.AlterIndex(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return fmt.Errorf("client: drop index properties failed: %w", err)
@@ -1338,14 +1334,14 @@ var errSnapshotUnsupported = errors.New("client: the server does not support sna
 // binlog is copied. compactionProtection additionally holds off compaction of the referenced
 // segments for that long — pass 0 to leave compaction alone. Protection against GC needs no
 // duration: it lasts as long as the snapshot exists.
-func (g *GrpcClient) CreateSnapshot(ctx context.Context, db, collName, snapshotName string, compactionProtection time.Duration) error {
+func (g *GrpcClient) CreateSnapshot(ctx context.Context, collRef collref.Name, snapshotName string, compactionProtection time.Duration) error {
 	if !g.HasFeature(Snapshot) {
 		return errSnapshotUnsupported
 	}
 
-	ctx = g.newCtxWithDB(ctx, db)
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
 	in := &milvuspb.CreateSnapshotRequest{
-		CollectionName:              collName,
+		CollectionName:              collRef.CollName(),
 		Name:                        snapshotName,
 		CompactionProtectionSeconds: int64(compactionProtection.Seconds()),
 	}
@@ -1368,13 +1364,13 @@ const (
 // DropSnapshot deletes a snapshot, retrying while the server refuses it. An export job
 // holds a pin on the snapshot until it reaches a terminal state, so a drop issued right
 // after an export waits for DataCoord to release that pin.
-func (g *GrpcClient) DropSnapshot(ctx context.Context, db, collName, snapshotName string) error {
+func (g *GrpcClient) DropSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) error {
 	if !g.HasFeature(Snapshot) {
 		return errSnapshotUnsupported
 	}
 
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.DropSnapshotRequest{CollectionName: collName, Name: snapshotName}
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.DropSnapshotRequest{CollectionName: collRef.CollName(), Name: snapshotName}
 	err := retry.Do(ctx, func() error {
 		resp, err := g.srv.DropSnapshot(ctx, in)
 		return checkResponse(resp, err)
@@ -1389,13 +1385,13 @@ func (g *GrpcClient) DropSnapshot(ctx context.Context, db, collName, snapshotNam
 // DescribeSnapshot returns the snapshot metadata. The response carries no segment list, but its
 // S3Location points at the metadata file that does — the server writes that path for every
 // snapshot, not only exported ones.
-func (g *GrpcClient) DescribeSnapshot(ctx context.Context, db, collName, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error) {
+func (g *GrpcClient) DescribeSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error) {
 	if !g.HasFeature(Snapshot) {
 		return nil, errSnapshotUnsupported
 	}
 
-	ctx = g.newCtxWithDB(ctx, db)
-	in := &milvuspb.DescribeSnapshotRequest{CollectionName: collName, Name: snapshotName}
+	ctx = g.newCtxWithDB(ctx, collRef.DBName())
+	in := &milvuspb.DescribeSnapshotRequest{CollectionName: collRef.CollName(), Name: snapshotName}
 	resp, err := g.srv.DescribeSnapshot(ctx, in)
 	if err := checkResponse(resp, err); err != nil {
 		return nil, fmt.Errorf("client: describe snapshot failed: %w", err)
@@ -1406,7 +1402,7 @@ func (g *GrpcClient) DescribeSnapshot(ctx context.Context, db, collName, snapsho
 
 // RestoreExternalSnapshotInput describes one restore from an exported bundle.
 //
-// TargetCollectionName must not already exist in the target db — the restore creates it.
+// CollRef must not already exist on the target — the restore creates it.
 //
 // SnapshotMetadataURI must be a complete URI with a scheme and a host; an object key is rejected
 // before the server reads anything. Query parameters and fragments are rejected too, so presigned
@@ -1416,11 +1412,10 @@ func (g *GrpcClient) DescribeSnapshot(ctx context.Context, db, collName, snapsho
 //
 // ExternalSpec carries the source credentials under the same rules as the export side.
 type RestoreExternalSnapshotInput struct {
-	DisableRetry         bool
-	DB                   string
-	TargetCollectionName string
-	SnapshotMetadataURI  string
-	ExternalSpec         string
+	DisableRetry        bool
+	CollRef             collref.Name
+	SnapshotMetadataURI string
+	ExternalSpec        string
 }
 
 // RestoreExternalSnapshot restores a collection from a bundle in object storage instead of from
@@ -1431,9 +1426,9 @@ func (g *GrpcClient) RestoreExternalSnapshot(ctx context.Context, input RestoreE
 		return 0, errSnapshotUnsupported
 	}
 
-	ctx = g.newCtxWithDB(ctx, input.DB)
+	ctx = g.newCtxWithDB(ctx, input.CollRef.DBName())
 	in := &milvuspb.RestoreExternalSnapshotRequest{
-		TargetCollectionName: input.TargetCollectionName,
+		TargetCollectionName: input.CollRef.CollName(),
 		SnapshotMetadataUri:  input.SnapshotMetadataURI,
 		ExternalSpec:         input.ExternalSpec,
 	}

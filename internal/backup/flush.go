@@ -46,7 +46,7 @@ func (t *flushCollTask) Execute(ctx context.Context) error {
 
 	t.logger.Info("start flush collection")
 	start := time.Now()
-	resp, err := c.grpc.Flush(ctx, t.collRef.DBName(), t.collRef.CollName())
+	resp, err := c.grpc.Flush(ctx, t.collRef)
 	if err != nil {
 		return fmt.Errorf("backup: flush collection %w", err)
 	}

@@ -44,11 +44,11 @@ func (*resumeMilvusServer) Connect(context.Context, *milvuspb.ConnectRequest) (*
 }
 
 func (s *resumeMilvusServer) DescribeCollection(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-	return s.client.DescribeCollection(ctx, "db", req.GetCollectionName())
+	return s.client.DescribeCollection(ctx, collref.New("db", req.GetCollectionName()))
 }
 
 func (s *resumeMilvusServer) DescribeIndex(ctx context.Context, req *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
-	indexes, err := s.client.ListIndex(ctx, "db", req.GetCollectionName())
+	indexes, err := s.client.ListIndex(ctx, collref.New("db", req.GetCollectionName()))
 	return &milvuspb.DescribeIndexResponse{Status: &commonpb.Status{}, IndexDescriptions: indexes}, err
 }
 
@@ -89,18 +89,18 @@ func TestResumeMetaOnlyAfterIndexFailure(t *testing.T) {
 	second := collref.New("db", "second")
 	for _, name := range []collref.Name{first, second} {
 		task.collTargets = append(task.collTargets, collTarget{target: name, collBackup: &backuppb.CollectionBackupInfo{CollectionName: name.CollName()}})
-		cli.EXPECT().HasCollection(mock.Anything, "db", name.CollName()).Return(true, nil).Once()
+		cli.EXPECT().HasCollection(mock.Anything, name).Return(true, nil).Once()
 	}
 	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
 	require.True(t, task.tracker.Start())
 	require.NoError(t, task.prepare(t.Context()))
 
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "first").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
-	cli.EXPECT().ListIndex(mock.Anything, "db", "first").Return(nil, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, first).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100}, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, first).Return(nil, nil).Once()
 	secondInfo := &milvuspb.DescribeCollectionResponse{CollectionID: 200, Status: &commonpb.Status{}}
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "second").Return(secondInfo, nil).Twice()
-	cli.EXPECT().ListIndex(mock.Anything, "db", "second").Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
-	cli.EXPECT().DropIndex(mock.Anything, "db", "second", "idx").Return(assert.AnError).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, second).Return(secondInfo, nil).Twice()
+	cli.EXPECT().ListIndex(mock.Anything, second).Return([]*milvuspb.IndexDescription{{IndexName: "idx"}}, nil).Once()
+	cli.EXPECT().DropIndex(mock.Anything, second, "idx").Return(assert.AnError).Once()
 	err := task.plan.Execute(t.Context())
 	require.ErrorIs(t, err, assert.AnError)
 	failed := task.tracker.Finish(err)
@@ -108,7 +108,7 @@ func TestResumeMetaOnlyAfterIndexFailure(t *testing.T) {
 	assert.Equal(t, jobstate.RestoreDDLSuccess, failed.Colls[first].DDL.State)
 	assert.Equal(t, jobstate.RestoreDDLFail, failed.Colls[second].DDL.State)
 
-	cli.EXPECT().ListIndex(mock.Anything, "db", "second").Return(nil, nil).Once()
+	cli.EXPECT().ListIndex(mock.Anything, second).Return(nil, nil).Once()
 	require.NoError(t, Resume(t.Context(), task.args.Store, task.args.TaskID))
 	done := waitForResumedTask(t, task.args.Store, task.args.TaskID)
 	require.Equal(t, jobstate.RestoreStateSuccess, done.State, done.ErrorMessage)
@@ -130,7 +130,7 @@ func TestResumeCollectionAtImportBoundary(t *testing.T) {
 	coll := tr.NewCollTracker(target, 3)
 	ddl := newCollDDLTask("job", &Option{SkipCreateCollection: true, EnableResume: true}, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, client, coll.DDL())
 	identity := &milvuspb.DescribeCollectionResponse{CollectionID: 100, Status: &commonpb.Status{}}
-	mockClient.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(identity, nil).Once()
+	mockClient.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(identity, nil).Once()
 	for i, path := range []string{"a", "b", "c"} {
 		mockClient.EXPECT().BulkInsert(mock.Anything, mock.MatchedBy(func(in milvus.GrpcBulkInsertInput) bool { return len(in.Paths) > 0 && in.Paths[0] == path })).Return(int64(i+1), nil).Once()
 	}
@@ -207,7 +207,7 @@ func TestRebuiltSnapshotRunsOnlyPostprocessing(t *testing.T) {
 	tracker.SavePlan(original.savedPlan(plan))
 	cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(123), nil).Once()
 	cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(123)).Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotCompleted}, nil).Once()
-	cli.EXPECT().AlterCollection(mock.Anything, "db", "target", mock.Anything).Return(assert.AnError).Once()
+	cli.EXPECT().AlterCollection(mock.Anything, target, mock.Anything).Return(assert.AnError).Once()
 	err = plan.Execute(t.Context())
 	require.ErrorIs(t, err, assert.AnError)
 	tracker.SetFail(err)
@@ -218,7 +218,7 @@ func TestRebuiltSnapshotRunsOnlyPostprocessing(t *testing.T) {
 	require.NoError(t, err)
 	fresh := &Task{args: TaskArgs{TaskID: "job", Params: cfg.New(), Option: &saved.Option}, tracker: owner, grpc: cli, logger: zap.NewNop(), snapshotSource: saved.SnapshotSource}
 	require.NoError(t, fresh.rebuild(t.Context(), saved))
-	cli.EXPECT().AlterCollection(mock.Anything, "db", "target", mock.Anything).Return(nil).Once()
+	cli.EXPECT().AlterCollection(mock.Anything, target, mock.Anything).Return(nil).Once()
 	require.NoError(t, fresh.plan.Execute(t.Context()))
 	got := owner.Finish(nil)
 	assert.Equal(t, jobstate.RestoreStateSuccess, got.State)
@@ -326,7 +326,7 @@ func TestRebuiltBinlogDDLVerifiesFieldIDsAfterSegmentsAreOmitted(t *testing.T) {
 	task.grpc = cli
 	require.NoError(t, task.rebuild(t.Context(), saved))
 	ddl := task.plan.(*binlogPlan).colls[0].ddl.(*collDDLTask)
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{}, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{}, nil).Once()
 	assert.ErrorContains(t, ddl.checkFieldIDs(t.Context()), "missing from the target")
 }
 
@@ -394,9 +394,9 @@ func TestResumeTwoPhaseImportFromStore(t *testing.T) {
 		Clusters: []*commonpb.MilvusCluster{{ClusterId: "primary"}, {ClusterId: "secondary"}},
 	}, nil)
 	cli.EXPECT().ListDatabases(mock.Anything).Return([]string{"db"}, nil).Twice()
-	cli.EXPECT().HasCollection(mock.Anything, "db", "coll").Return(true, nil).Once()
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{CollectionID: 123}, nil).Twice()
-	cli.EXPECT().HasPartition(mock.Anything, "db", "coll", "p1").Return(true, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db", "coll")).Return(true, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{CollectionID: 123}, nil).Twice()
+	cli.EXPECT().HasPartition(mock.Anything, collref.New("db", "coll"), "p1").Return(true, nil).Once()
 	original.grpc = cli
 
 	require.True(t, original.tracker.Start())
@@ -644,7 +644,7 @@ func TestResumeStagedBinlogRestore(t *testing.T) {
 	opt := &Option{SkipCreateCollection: true, EnableResume: true}
 	ddl := newCollDDLTask("job", opt, CollOverride{}, &backuppb.CollectionBackupInfo{}, target, mockClient, coll.DDL())
 
-	mockClient.EXPECT().DescribeCollection(mock.Anything, "db", "coll").
+	mockClient.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).
 		Return(&milvuspb.DescribeCollectionResponse{CollectionID: 100, Status: &commonpb.Status{}}, nil).Once()
 	// First leveled batch submits and fails during poll; L0 batch has not staged or submitted yet.
 	mockClient.EXPECT().BulkInsert(mock.Anything, mock.MatchedBy(func(in milvus.GrpcBulkInsertInput) bool {

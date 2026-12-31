@@ -29,6 +29,7 @@ import (
 
 	"github.com/zilliztech/milvus-backup/internal/cfg"
 	"github.com/zilliztech/milvus-backup/internal/cfg/param"
+	"github.com/zilliztech/milvus-backup/internal/collref"
 )
 
 func TestRestfulAuth(t *testing.T) {
@@ -130,6 +131,29 @@ func TestGetBulkInsertStateQueryRetries(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRestfulClient_BulkInsertSendsCollRef(t *testing.T) {
+	var got createImportReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v2/vectordb/jobs/import/create", r.URL.Path)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"jobId":"job-1"}}`))
+	}))
+	defer srv.Close()
+
+	cli := &RestfulClient{cli: req.C().SetBaseURL(srv.URL)}
+	jobID, err := cli.BulkInsert(t.Context(), BulkInsertV2Input{
+		CollRef:       collref.New("db1", "coll1"),
+		PartitionName: "p1",
+		Paths:         [][]string{{"a"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "job-1", jobID)
+	assert.Equal(t, "db1", got.DbName)
+	assert.Equal(t, "coll1", got.CollectionName)
+	assert.Equal(t, "p1", got.PartitionName)
 }
 
 func TestBulkInsertV2InputOpts(t *testing.T) {

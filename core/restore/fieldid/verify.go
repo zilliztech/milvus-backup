@@ -18,7 +18,7 @@ import (
 // outside restore alike, and it proves a server-side preserve request actually
 // took effect instead of trusting a capability flag.
 func Verify(ctx context.Context, cli milvus.Grpc, target collref.Name, schema *backuppb.CollectionSchema) error {
-	resp, err := cli.DescribeCollection(ctx, target.DBName(), target.CollName())
+	resp, err := cli.DescribeCollection(ctx, target)
 	if err != nil {
 		return fmt.Errorf("describe target collection: %w", err)
 	}

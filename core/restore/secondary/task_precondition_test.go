@@ -69,15 +69,15 @@ func TestCheckTargetIsUnused(t *testing.T) {
 
 	t.Run("EmptyTargetAccepted", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "invoices").Return(false, nil)
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(false, nil)
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "invoices")).Return(false, nil)
 		assert.NoError(t, taskWithBackup(cli, orders, invoices).checkTargetIsUnused(context.Background()))
 	})
 
 	t.Run("ExistingCollectionRefused", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "invoices").Return(false, nil)
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(true, nil)
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "invoices")).Return(false, nil)
 		err := taskWithBackup(cli, orders, invoices).checkTargetIsUnused(context.Background())
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "default.orders")
@@ -87,14 +87,14 @@ func TestCheckTargetIsUnused(t *testing.T) {
 
 	t.Run("MissingDatabaseAccepted", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "other", "orders").
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("other", "orders")).
 			Return(false, errors.New("database not found"))
 		assert.NoError(t, taskWithBackup(cli, coll("other", "orders")).checkTargetIsUnused(context.Background()))
 	})
 
 	t.Run("OtherLookupErrorAccepted", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).
 			Return(false, errors.New("rpc error: connection reset"))
 		assert.NoError(t, taskWithBackup(cli, orders).checkTargetIsUnused(context.Background()))
 	})
@@ -109,7 +109,7 @@ func TestCheckTargetIsUnused(t *testing.T) {
 func TestVerifyRestored(t *testing.T) {
 	t.Run("PresentCollectionsPass", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(true, nil)
 		assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background()))
 	})
 
@@ -117,7 +117,7 @@ func TestVerifyRestored(t *testing.T) {
 	t.Run("MissingCollectionFails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cli := milvus.NewMockGrpc(t)
-			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil)
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(false, nil)
 			err := taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background())
 			require.Error(t, err)
 			assert.ErrorContains(t, err, "default.orders")
@@ -129,15 +129,15 @@ func TestVerifyRestored(t *testing.T) {
 	t.Run("CollectionAppearingLaterPasses", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cli := milvus.NewMockGrpc(t)
-			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(false, nil).Once()
-			cli.EXPECT().HasCollection(mock.Anything, "default", "orders").Return(true, nil)
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(false, nil).Once()
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).Return(true, nil)
 			assert.NoError(t, taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background()))
 		})
 	})
 
 	t.Run("LookupErrorReported", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "default", "orders").
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("default", "orders")).
 			Return(false, errors.New("connection refused"))
 		err := taskWithBackup(cli, coll("default", "orders")).verifyRestored(context.Background())
 		require.Error(t, err)
