@@ -73,7 +73,10 @@ func TestPlan(t *testing.T) {
 			ShardsNum:      1,
 		}, nil).Once()
 		cli.EXPECT().ListIndex(mock.Anything, "default", "c1").Return(nil, nil).Once()
-		cli.EXPECT().GetLoadingProgress(mock.Anything, "default", "c1").Return(int64(100), nil).Once()
+		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
+			DB:             "default",
+			CollectionName: "c1",
+		}).Return(int64(100), nil).Once()
 		cli.EXPECT().ShowPartitions(mock.Anything, "default", "c1").Return(&milvuspb.ShowPartitionsResponse{
 			PartitionNames: []string{"_default"}, PartitionIDs: []int64{100},
 		}, nil).Once()
@@ -354,7 +357,10 @@ func TestBuildCollectionNode(t *testing.T) {
 					ShardsNum:      1,
 				}, nil).Maybe()
 			cli.EXPECT().ListIndex(mock.Anything, ref.DBName(), ref.CollName()).Return(nil, nil).Maybe()
-			cli.EXPECT().GetLoadingProgress(mock.Anything, ref.DBName(), ref.CollName()).Return(int64(100), nil).Maybe()
+			cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
+				DB:             ref.DBName(),
+				CollectionName: ref.CollName(),
+			}).Return(int64(100), nil).Maybe()
 			cli.EXPECT().ShowPartitions(mock.Anything, ref.DBName(), ref.CollName()).
 				Return(&milvuspb.ShowPartitionsResponse{PartitionNames: []string{"_default"}, PartitionIDs: []int64{10}}, nil).Maybe()
 		}

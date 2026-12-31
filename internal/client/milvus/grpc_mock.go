@@ -601,8 +601,8 @@ func (_c *MockGrpc_CreatePartition_Call) RunAndReturn(run func(ctx context.Conte
 }
 
 // CreateReplicateStream provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) CreateReplicateStream(ctx context.Context, sourceClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
-	ret := _mock.Called(ctx, sourceClusterID)
+func (_mock *MockGrpc) CreateReplicateStream(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error) {
+	ret := _mock.Called(ctx, targetClusterID)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CreateReplicateStream")
@@ -611,17 +611,17 @@ func (_mock *MockGrpc) CreateReplicateStream(ctx context.Context, sourceClusterI
 	var r0 milvuspb.MilvusService_CreateReplicateStreamClient
 	var r1 error
 	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)); ok {
-		return returnFunc(ctx, sourceClusterID)
+		return returnFunc(ctx, targetClusterID)
 	}
 	if returnFunc, ok := ret.Get(0).(func(context.Context, string) milvuspb.MilvusService_CreateReplicateStreamClient); ok {
-		r0 = returnFunc(ctx, sourceClusterID)
+		r0 = returnFunc(ctx, targetClusterID)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(milvuspb.MilvusService_CreateReplicateStreamClient)
 		}
 	}
 	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = returnFunc(ctx, sourceClusterID)
+		r1 = returnFunc(ctx, targetClusterID)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -635,12 +635,12 @@ type MockGrpc_CreateReplicateStream_Call struct {
 
 // CreateReplicateStream is a helper method to define mock.On call
 //   - ctx context.Context
-//   - sourceClusterID string
-func (_e *MockGrpc_Expecter) CreateReplicateStream(ctx any, sourceClusterID any) *MockGrpc_CreateReplicateStream_Call {
-	return &MockGrpc_CreateReplicateStream_Call{Call: _e.mock.On("CreateReplicateStream", ctx, sourceClusterID)}
+//   - targetClusterID string
+func (_e *MockGrpc_Expecter) CreateReplicateStream(ctx any, targetClusterID any) *MockGrpc_CreateReplicateStream_Call {
+	return &MockGrpc_CreateReplicateStream_Call{Call: _e.mock.On("CreateReplicateStream", ctx, targetClusterID)}
 }
 
-func (_c *MockGrpc_CreateReplicateStream_Call) Run(run func(ctx context.Context, sourceClusterID string)) *MockGrpc_CreateReplicateStream_Call {
+func (_c *MockGrpc_CreateReplicateStream_Call) Run(run func(ctx context.Context, targetClusterID string)) *MockGrpc_CreateReplicateStream_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -663,7 +663,7 @@ func (_c *MockGrpc_CreateReplicateStream_Call) Return(milvusService_CreateReplic
 	return _c
 }
 
-func (_c *MockGrpc_CreateReplicateStream_Call) RunAndReturn(run func(ctx context.Context, sourceClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)) *MockGrpc_CreateReplicateStream_Call {
+func (_c *MockGrpc_CreateReplicateStream_Call) RunAndReturn(run func(ctx context.Context, targetClusterID string) (milvuspb.MilvusService_CreateReplicateStreamClient, error)) *MockGrpc_CreateReplicateStream_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1590,14 +1590,8 @@ func (_c *MockGrpc_GetBulkInsertState_Call) RunAndReturn(run func(ctx context.Co
 }
 
 // GetLoadingProgress provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) GetLoadingProgress(ctx context.Context, db string, collName string, partitionNames ...string) (int64, error) {
-	var tmpRet mock.Arguments
-	if len(partitionNames) > 0 {
-		tmpRet = _mock.Called(ctx, db, collName, partitionNames)
-	} else {
-		tmpRet = _mock.Called(ctx, db, collName)
-	}
-	ret := tmpRet
+func (_mock *MockGrpc) GetLoadingProgress(ctx context.Context, input GetLoadingProgressInput) (int64, error) {
+	ret := _mock.Called(ctx, input)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetLoadingProgress")
@@ -1605,16 +1599,16 @@ func (_mock *MockGrpc) GetLoadingProgress(ctx context.Context, db string, collNa
 
 	var r0 int64
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, ...string) (int64, error)); ok {
-		return returnFunc(ctx, db, collName, partitionNames...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, GetLoadingProgressInput) (int64, error)); ok {
+		return returnFunc(ctx, input)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, ...string) int64); ok {
-		r0 = returnFunc(ctx, db, collName, partitionNames...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, GetLoadingProgressInput) int64); ok {
+		r0 = returnFunc(ctx, input)
 	} else {
 		r0 = ret.Get(0).(int64)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, ...string) error); ok {
-		r1 = returnFunc(ctx, db, collName, partitionNames...)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, GetLoadingProgressInput) error); ok {
+		r1 = returnFunc(ctx, input)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1628,39 +1622,24 @@ type MockGrpc_GetLoadingProgress_Call struct {
 
 // GetLoadingProgress is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-//   - partitionNames ...string
-func (_e *MockGrpc_Expecter) GetLoadingProgress(ctx any, db any, collName any, partitionNames ...any) *MockGrpc_GetLoadingProgress_Call {
-	return &MockGrpc_GetLoadingProgress_Call{Call: _e.mock.On("GetLoadingProgress",
-		append([]any{ctx, db, collName}, partitionNames...)...)}
+//   - input GetLoadingProgressInput
+func (_e *MockGrpc_Expecter) GetLoadingProgress(ctx any, input any) *MockGrpc_GetLoadingProgress_Call {
+	return &MockGrpc_GetLoadingProgress_Call{Call: _e.mock.On("GetLoadingProgress", ctx, input)}
 }
 
-func (_c *MockGrpc_GetLoadingProgress_Call) Run(run func(ctx context.Context, db string, collName string, partitionNames ...string)) *MockGrpc_GetLoadingProgress_Call {
+func (_c *MockGrpc_GetLoadingProgress_Call) Run(run func(ctx context.Context, input GetLoadingProgressInput)) *MockGrpc_GetLoadingProgress_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 GetLoadingProgressInput
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(GetLoadingProgressInput)
 		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
-		}
-		var arg3 []string
-		var variadicArgs []string
-		if len(args) > 3 {
-			variadicArgs = args[3].([]string)
-		}
-		arg3 = variadicArgs
 		run(
 			arg0,
 			arg1,
-			arg2,
-			arg3...,
 		)
 	})
 	return _c
@@ -1671,7 +1650,7 @@ func (_c *MockGrpc_GetLoadingProgress_Call) Return(n int64, err error) *MockGrpc
 	return _c
 }
 
-func (_c *MockGrpc_GetLoadingProgress_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, partitionNames ...string) (int64, error)) *MockGrpc_GetLoadingProgress_Call {
+func (_c *MockGrpc_GetLoadingProgress_Call) RunAndReturn(run func(ctx context.Context, input GetLoadingProgressInput) (int64, error)) *MockGrpc_GetLoadingProgress_Call {
 	_c.Call.Return(run)
 	return _c
 }
