@@ -158,7 +158,7 @@ type Grpc interface {
 	DropCollection(ctx context.Context, db, collectionName string) error
 	ListIndex(ctx context.Context, db, collName string) ([]*milvuspb.IndexDescription, error)
 	ShowPartitions(ctx context.Context, db, collName string) (*milvuspb.ShowPartitionsResponse, error)
-	GetLoadingProgress(ctx context.Context, db, collName string, partitionNames ...string) (int64, error)
+	GetLoadingProgress(ctx context.Context, input GetLoadingProgressInput) (int64, error)
 	GetPersistentSegmentInfo(ctx context.Context, db, collName string) ([]*milvuspb.PersistentSegmentInfo, error)
 	Flush(ctx context.Context, db, collName string) (*milvuspb.FlushResponse, error)
 	FlushAll(ctx context.Context) (*milvuspb.FlushAllResponse, error)
@@ -711,13 +711,22 @@ func (g *GrpcClient) ShowPartitions(ctx context.Context, db, collName string) (*
 	return resp, nil
 }
 
-func (g *GrpcClient) GetLoadingProgress(ctx context.Context, db, collName string, partitionNames ...string) (int64, error) {
-	ctx = g.newCtxWithDB(ctx, db)
+type GetLoadingProgressInput struct {
+	DB             string
+	CollectionName string
+	PartitionNames []string
+}
+
+func (g *GrpcClient) GetLoadingProgress(ctx context.Context, input GetLoadingProgressInput) (int64, error) {
+	ctx = g.newCtxWithDB(ctx, input.DB)
 	var resp *milvuspb.GetLoadingProgressResponse
 
 	err := retry.Do(ctx, func() error {
 		var err error
-		req := &milvuspb.GetLoadingProgressRequest{CollectionName: collName, PartitionNames: partitionNames}
+		req := &milvuspb.GetLoadingProgressRequest{
+			CollectionName: input.CollectionName,
+			PartitionNames: input.PartitionNames,
+		}
 		resp, err = g.srv.GetLoadingProgress(ctx, req)
 		if err != nil {
 			return fmt.Errorf("client: get loading progress: %w", err)

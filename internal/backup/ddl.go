@@ -201,7 +201,11 @@ func (ddlt *collDDLTask) getPartLoadState(ctx context.Context, collLoadState str
 	}
 
 	for _, partName := range partitionNames {
-		progress, err := ddlt.grpc.GetLoadingProgress(ctx, ddlt.collRef.DBName(), partName)
+		progress, err := ddlt.grpc.GetLoadingProgress(ctx, milvus.GetLoadingProgressInput{
+			DB:             ddlt.collRef.DBName(),
+			CollectionName: ddlt.collRef.CollName(),
+			PartitionNames: []string{partName},
+		})
 		if err != nil {
 			return nil, fmt.Errorf("backup: get loading progress %w", err)
 		}
@@ -220,7 +224,10 @@ func (ddlt *collDDLTask) getPartLoadState(ctx context.Context, collLoadState str
 }
 
 func (ddlt *collDDLTask) getCollLoadState(ctx context.Context) (string, error) {
-	progress, err := ddlt.grpc.GetLoadingProgress(ctx, ddlt.collRef.DBName(), ddlt.collRef.CollName())
+	progress, err := ddlt.grpc.GetLoadingProgress(ctx, milvus.GetLoadingProgressInput{
+		DB:             ddlt.collRef.DBName(),
+		CollectionName: ddlt.collRef.CollName(),
+	})
 	if err != nil {
 		return "", fmt.Errorf("backup: get loading progress %w", err)
 	}
