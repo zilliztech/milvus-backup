@@ -17,6 +17,8 @@ Download a binary from the [release page](https://github.com/zilliztech/milvus-b
 brew install zilliztech/tap/milvus-backup
 ```
 
+Release checksums and Docker images are signed with Sigstore Cosign; see [Verifying release artifacts](docs/user_guide/verifying_releases.md).
+
 To build from source instead, run `make all`; the executable is written to `./milvus-backup`.
 
 ## Command-line usage
