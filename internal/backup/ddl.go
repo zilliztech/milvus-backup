@@ -39,48 +39,55 @@ func newCollDDLTask(collRef collref.Name, args collTaskArgs) *collDDLTask {
 		collRef:     collRef,
 		clients:     args.Clients,
 		metaBuilder: args.MetaBuilder,
-		logger:      log.L().With(zap.String("task_id", args.TaskID), zap.String("coll", collRef.String())),
+		logger:      log.With(zap.String("task_id", args.TaskID), zap.String("coll", collRef.String())),
 	}
 }
 
-func (ddlt *collDDLTask) convFields(fields []*schemapb.FieldSchema) ([]*backuppb.FieldSchema, error) {
+func convField(field *schemapb.FieldSchema) (*backuppb.FieldSchema, error) {
+	var defaultValueBase64 string
+	if field.GetDefaultValue() != nil {
+		bytes, err := proto.Marshal(field.GetDefaultValue())
+		if err != nil {
+			return nil, fmt.Errorf("backup: marshal default value of field %q: %w", field.GetName(), err)
+		}
+		defaultValueBase64 = base64.StdEncoding.EncodeToString(bytes)
+	}
+
+	var typeSchema []byte
+	if field.GetTypeSchema() != nil {
+		var err error
+		typeSchema, err = proto.Marshal(field.GetTypeSchema())
+		if err != nil {
+			return nil, fmt.Errorf("backup: marshal type schema of field %q: %w", field.GetName(), err)
+		}
+	}
+
+	return &backuppb.FieldSchema{
+		FieldID:            field.GetFieldID(),
+		Name:               field.GetName(),
+		IsPrimaryKey:       field.GetIsPrimaryKey(),
+		Description:        field.GetDescription(),
+		AutoID:             field.GetAutoID(),
+		DataType:           backuppb.DataType(field.GetDataType()),
+		TypeParams:         pbconv.MilvusKVToBakKV(field.GetTypeParams()),
+		IndexParams:        pbconv.MilvusKVToBakKV(field.GetIndexParams()),
+		IsDynamic:          field.GetIsDynamic(),
+		IsPartitionKey:     field.GetIsPartitionKey(),
+		Nullable:           field.GetNullable(),
+		ElementType:        backuppb.DataType(field.GetElementType()),
+		IsFunctionOutput:   field.GetIsFunctionOutput(),
+		DefaultValueBase64: defaultValueBase64,
+		ElementNullable:    field.GetElementNullable(),
+		TypeSchema:         typeSchema,
+	}, nil
+}
+
+func convFields(fields []*schemapb.FieldSchema) ([]*backuppb.FieldSchema, error) {
 	bakFields := make([]*backuppb.FieldSchema, 0, len(fields))
 	for _, field := range fields {
-		var defaultValueBase64 string
-		if field.GetDefaultValue() != nil {
-			bytes, err := proto.Marshal(field.GetDefaultValue())
-			if err != nil {
-				return nil, fmt.Errorf("backup: marshal default value")
-			}
-			defaultValueBase64 = base64.StdEncoding.EncodeToString(bytes)
-		}
-
-		var typeSchema []byte
-		if field.GetTypeSchema() != nil {
-			var err error
-			typeSchema, err = proto.Marshal(field.GetTypeSchema())
-			if err != nil {
-				return nil, fmt.Errorf("backup: marshal type schema of field %q: %w", field.GetName(), err)
-			}
-		}
-
-		f := &backuppb.FieldSchema{
-			FieldID:            field.GetFieldID(),
-			Name:               field.GetName(),
-			IsPrimaryKey:       field.GetIsPrimaryKey(),
-			Description:        field.GetDescription(),
-			AutoID:             field.GetAutoID(),
-			DataType:           backuppb.DataType(field.GetDataType()),
-			TypeParams:         pbconv.MilvusKVToBakKV(field.GetTypeParams()),
-			IndexParams:        pbconv.MilvusKVToBakKV(field.GetIndexParams()),
-			IsDynamic:          field.GetIsDynamic(),
-			IsPartitionKey:     field.GetIsPartitionKey(),
-			Nullable:           field.GetNullable(),
-			ElementType:        backuppb.DataType(field.GetElementType()),
-			IsFunctionOutput:   field.GetIsFunctionOutput(),
-			DefaultValueBase64: defaultValueBase64,
-			ElementNullable:    field.GetElementNullable(),
-			TypeSchema:         typeSchema,
+		f, err := convField(field)
+		if err != nil {
+			return nil, err
 		}
 		bakFields = append(bakFields, f)
 	}
@@ -88,7 +95,7 @@ func (ddlt *collDDLTask) convFields(fields []*schemapb.FieldSchema) ([]*backuppb
 	return bakFields, nil
 }
 
-func (ddlt *collDDLTask) convFunctions(funs []*schemapb.FunctionSchema) []*backuppb.FunctionSchema {
+func convFunctions(funs []*schemapb.FunctionSchema) []*backuppb.FunctionSchema {
 	bakFuns := make([]*backuppb.FunctionSchema, 0, len(funs))
 	for _, function := range funs {
 		functionBak := &backuppb.FunctionSchema{
@@ -108,10 +115,10 @@ func (ddlt *collDDLTask) convFunctions(funs []*schemapb.FunctionSchema) []*backu
 	return bakFuns
 }
 
-func (ddlt *collDDLTask) convStructArrayFields(fieldSchemas []*schemapb.StructArrayFieldSchema) ([]*backuppb.StructArrayFieldSchema, error) {
+func convStructArrayFields(fieldSchemas []*schemapb.StructArrayFieldSchema) ([]*backuppb.StructArrayFieldSchema, error) {
 	bakFields := make([]*backuppb.StructArrayFieldSchema, 0, len(fieldSchemas))
 	for _, fieldSchema := range fieldSchemas {
-		fields, err := ddlt.convFields(fieldSchema.GetFields())
+		fields, err := convFields(fieldSchema.GetFields())
 		if err != nil {
 			return nil, fmt.Errorf("backup: convert struct array fields %w", err)
 		}
@@ -130,15 +137,15 @@ func (ddlt *collDDLTask) convStructArrayFields(fieldSchemas []*schemapb.StructAr
 	return bakFields, nil
 }
 
-func (ddlt *collDDLTask) convSchema(schema *schemapb.CollectionSchema) (*backuppb.CollectionSchema, error) {
-	fields, err := ddlt.convFields(schema.Fields)
+func convSchema(schema *schemapb.CollectionSchema) (*backuppb.CollectionSchema, error) {
+	fields, err := convFields(schema.Fields)
 	if err != nil {
 		return nil, fmt.Errorf("backup: convert fields %w", err)
 	}
 
-	functions := ddlt.convFunctions(schema.Functions)
+	functions := convFunctions(schema.Functions)
 
-	structArrayFields, err := ddlt.convStructArrayFields(schema.StructArrayFields)
+	structArrayFields, err := convStructArrayFields(schema.StructArrayFields)
 	if err != nil {
 		return nil, fmt.Errorf("backup: convert struct array fields %w", err)
 	}
@@ -286,7 +293,7 @@ func (ddlt *collDDLTask) execute(ctx context.Context) error {
 	}
 	ddlt.logger.Info("describe collection", zap.Any("resp", descResp))
 
-	schema, err := ddlt.convSchema(descResp.GetSchema())
+	schema, err := convSchema(descResp.GetSchema())
 	if err != nil {
 		return fmt.Errorf("backup: convert schema %w", err)
 	}

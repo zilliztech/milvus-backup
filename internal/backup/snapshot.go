@@ -75,8 +75,6 @@ func (s snapshotStage) phase() string {
 }
 
 type collSnapshotTask struct {
-	taskID string
-
 	collRef      collref.Name
 	snapshotName string
 	target       snapshotTarget
@@ -113,7 +111,6 @@ func newCollSnapshotTask(collRef collref.Name, snapshotName string, target snaps
 
 func newCollSnapshotTaskWithNamespace(collRef collref.Name, snapshotName string, target snapshotTarget, args collTaskArgs, dropSnapshotIfExists bool, namespace string) *collSnapshotTask {
 	return &collSnapshotTask{
-		taskID:               args.TaskID,
 		collRef:              collRef,
 		snapshotName:         snapshotName,
 		target:               target,
@@ -128,7 +125,7 @@ func newCollSnapshotTaskWithNamespace(collRef collref.Name, snapshotName string,
 		headSem:              args.Throttling.HeadSem,
 		clients:              args.Clients,
 		metaBuilder:          args.MetaBuilder,
-		logger: log.L().With(
+		logger: log.With(
 			zap.String("task_id", args.TaskID),
 			zap.String("coll", collRef.String()),
 			zap.String("snapshot_name", snapshotName)),

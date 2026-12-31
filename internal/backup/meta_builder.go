@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"encoding/base64"
 	"fmt"
 	"slices"
 	"sync"
@@ -9,7 +8,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/collref"
@@ -315,7 +313,7 @@ func bundleDynField(schema *schemapb.CollectionSchema) (*backuppb.FieldSchema, e
 		if !field.GetIsDynamic() {
 			continue
 		}
-		converted, err := convDynField(field)
+		converted, err := convField(field)
 		if err != nil {
 			return nil, err
 		}
@@ -569,7 +567,7 @@ func (builder *metaBuilder) addDynamicFields(dynFields map[int64]*schemapb.Field
 			return fmt.Errorf("backup: %q missing dynamic field in etcd", coll.GetCollectionName())
 		}
 
-		bakField, err := convDynField(dynField)
+		bakField, err := convField(dynField)
 		if err != nil {
 			return fmt.Errorf("backup: convert dynamic field of %q: %w", coll.GetCollectionName(), err)
 		}
@@ -577,37 +575,6 @@ func (builder *metaBuilder) addDynamicFields(dynFields map[int64]*schemapb.Field
 	}
 
 	return nil
-}
-
-// convDynField converts a milvus schemapb.FieldSchema (read from etcd) into
-// the backup proto FieldSchema. It only fills the subset of attributes that
-// matter for the dynamic field ($meta).
-func convDynField(field *schemapb.FieldSchema) (*backuppb.FieldSchema, error) {
-	var defaultValueBase64 string
-	if field.GetDefaultValue() != nil {
-		bytes, err := proto.Marshal(field.GetDefaultValue())
-		if err != nil {
-			return nil, fmt.Errorf("backup: marshal dynamic field default value: %w", err)
-		}
-		defaultValueBase64 = base64.StdEncoding.EncodeToString(bytes)
-	}
-
-	return &backuppb.FieldSchema{
-		FieldID:            field.GetFieldID(),
-		Name:               field.GetName(),
-		IsPrimaryKey:       field.GetIsPrimaryKey(),
-		Description:        field.GetDescription(),
-		AutoID:             field.GetAutoID(),
-		DataType:           backuppb.DataType(field.GetDataType()),
-		TypeParams:         pbconv.MilvusKVToBakKV(field.GetTypeParams()),
-		IndexParams:        pbconv.MilvusKVToBakKV(field.GetIndexParams()),
-		IsDynamic:          field.GetIsDynamic(),
-		IsPartitionKey:     field.GetIsPartitionKey(),
-		Nullable:           field.GetNullable(),
-		ElementType:        backuppb.DataType(field.GetElementType()),
-		IsFunctionOutput:   field.GetIsFunctionOutput(),
-		DefaultValueBase64: defaultValueBase64,
-	}, nil
 }
 
 func (builder *metaBuilder) setRBACMeta(rbacMeta *backuppb.RBACMeta) {
