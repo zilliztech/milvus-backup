@@ -7,10 +7,84 @@ import (
 	"slices"
 	"time"
 
+	"github.com/zilliztech/milvus-backup/internal/filter"
+	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/validate"
 )
 
 const _maxNameLength = 128
+
+type Option struct {
+	BackupName string
+
+	PauseGC    bool
+	ManageAddr string
+
+	Strategy Strategy
+	Format   Format
+
+	BackupRBAC bool
+
+	BackupIndexExtra bool
+
+	// DropSnapshotIfExists drops a same-name snapshot before the backup's own
+	// snapshot is created, clearing a leftover from an earlier run that died
+	// mid-flight; without it that leftover refuses the create. Snapshot format
+	// only.
+	DropSnapshotIfExists bool
+
+	Filter filter.Spec
+}
+
+// Strategy decides when the backup's point-in-time boundary is established: when,
+// if at all, data is flushed before it is captured. What carries the captured
+// data is the format, a separate axis the task resolves at start.
+//
+//go:generate stringer -type=Strategy
+type Strategy int
+
+const (
+	StrategyAuto Strategy = iota
+	StrategyMetaOnly
+	StrategySkipFlush
+	StrategyBulkFlush
+	StrategySerialFlush
+)
+
+func strategyName(s Strategy) string {
+	switch s {
+	case StrategyMetaOnly:
+		return "meta_only"
+	case StrategySkipFlush:
+		return "skip_flush"
+	case StrategyBulkFlush:
+		return "bulk_flush"
+	case StrategySerialFlush:
+		return "serial_flush"
+	default:
+		return "auto"
+	}
+}
+
+// Format is what artifact carries the backup's data: binlog files copied by
+// milvus-backup, or a bundle Milvus exports from a snapshot. Both default to auto
+// and resolve against the server at task start.
+//
+//go:generate stringer -type=Format
+type Format int
+
+const (
+	FormatAuto Format = iota
+	FormatBinlog
+	FormatSnapshot
+)
+
+func formatName(format string) string {
+	if format == meta.FormatSnapshot {
+		return "snapshot"
+	}
+	return "binlog"
+}
 
 func DefaultName(t time.Time) string {
 	datetime := t.UTC().Format("2006_01_02_15_04_05")
