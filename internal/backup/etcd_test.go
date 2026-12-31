@@ -3,15 +3,23 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
+	"github.com/zilliztech/milvus-backup/internal/collref"
 )
 
 // fakeKV implements etcdReader with an in-memory map for exact and prefix Get
@@ -195,4 +203,298 @@ func TestEtcdMeta_ProbeWithRealClient(t *testing.T) {
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Contains(t, err.Error(), endpoint)
+}
+
+func mustMarshalFieldIndex(t *testing.T, idx *indexpb.FieldIndex) []byte {
+	data, err := proto.Marshal(idx)
+	require.NoError(t, err)
+	return data
+}
+
+func TestCollIndexExtraTaskExecute(t *testing.T) {
+	const rootPath = "by-dev"
+
+	newBuilder := func() *metaBuilder {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("db1", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbName:         "db1",
+			CollectionName: "coll1",
+			IndexInfos:     []*backuppb.IndexInfo{{IndexId: 100, FieldName: "vec", IndexName: "vec_idx"}},
+		}))
+
+		return builder
+	}
+
+	t.Run("ScopesToBackupCollections", func(t *testing.T) {
+		builder := newBuilder()
+		kv := &fakeKV{data: map[string][]byte{
+			// backed-up collection, matching index -> merged
+			fmt.Sprintf("%s/meta/field-index/1/100", rootPath): mustMarshalFieldIndex(t, &indexpb.FieldIndex{
+				IndexInfo:  &indexpb.IndexInfo{CollectionID: 1, IndexID: 100, FieldID: 5},
+				CreateTime: 123,
+			}),
+			// deleted index of the backed-up collection -> skipped
+			fmt.Sprintf("%s/meta/field-index/1/101", rootPath): mustMarshalFieldIndex(t, &indexpb.FieldIndex{
+				IndexInfo: &indexpb.IndexInfo{CollectionID: 1, IndexID: 101},
+				Deleted:   true,
+			}),
+			// index of a collection NOT in this backup -> must not be fetched,
+			// otherwise it would have no matching IndexInfo and fail.
+			fmt.Sprintf("%s/meta/field-index/999/200", rootPath): mustMarshalFieldIndex(t, &indexpb.FieldIndex{
+				IndexInfo: &indexpb.IndexInfo{CollectionID: 999, IndexID: 200},
+			}),
+		}}
+
+		task := newCollIndexExtraTask("task1", newEtcdMeta(kv, []string{"localhost:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+
+		indexes := builder.collectionBackups[1].GetIndexInfos()
+		require.Len(t, indexes, 1)
+		assert.Equal(t, int64(5), indexes[0].GetFieldId())
+		assert.Equal(t, uint64(123), indexes[0].GetCreateTime())
+	})
+
+	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
+		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
+
+		task := newCollIndexExtraTask("task1", etcd, rootPath, newBuilder())
+		err := task.Execute(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "127.0.0.1:2379")
+	})
+}
+
+func mustMarshalFieldSchema(t *testing.T, field *schemapb.FieldSchema) []byte {
+	data, err := proto.Marshal(field)
+	require.NoError(t, err)
+	return data
+}
+
+func TestCollDynFieldTaskExecute(t *testing.T) {
+	const rootPath = "by-dev"
+
+	newBuilder := func() *metaBuilder {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("db1", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbName:         "db1",
+			CollectionName: "coll1",
+			Schema:         &backuppb.CollectionSchema{EnableDynamicField: true},
+		}))
+
+		return builder
+	}
+
+	// The field key is "root-coord/fields/{collectionID}/{fieldID}", so the scan
+	// is one read per backed-up collection. A collection outside the backup must
+	// not be read at all: its fields would be fetched and discarded, and on a
+	// large instance that is most of what comes back.
+	t.Run("ScopesToBackupCollections", func(t *testing.T) {
+		builder := newBuilder()
+		kv := &fakeKV{data: map[string][]byte{
+			fmt.Sprintf("%s/meta/root-coord/fields/1/100", rootPath): mustMarshalFieldSchema(t, &schemapb.FieldSchema{
+				FieldID: 100, Name: "id",
+			}),
+			fmt.Sprintf("%s/meta/root-coord/fields/1/101", rootPath): mustMarshalFieldSchema(t, &schemapb.FieldSchema{
+				FieldID: 101, Name: "$meta", IsDynamic: true, Nullable: true,
+			}),
+			// Not in this backup. Reading it would be waste, and its dynamic
+			// field must not reach the meta builder.
+			fmt.Sprintf("%s/meta/root-coord/fields/2/101", rootPath): mustMarshalFieldSchema(t, &schemapb.FieldSchema{
+				FieldID: 101, Name: "$meta", IsDynamic: true,
+			}),
+		}}
+
+		task := newCollDynFieldTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+
+		require.Len(t, kv.gotKeys, 1)
+		assert.Equal(t, fmt.Sprintf("%s/meta/root-coord/fields/1/", rootPath), kv.gotKeys[0])
+
+		colls := builder.data.GetCollectionBackups()
+		require.Len(t, colls, 1)
+		fields := colls[0].GetSchema().GetFields()
+		require.Len(t, fields, 1)
+		assert.Equal(t, "$meta", fields[0].GetName())
+		assert.True(t, fields[0].GetNullable())
+	})
+
+	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
+		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
+
+		task := newCollDynFieldTask("task1", etcd, rootPath, newBuilder())
+		err := task.Execute(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "127.0.0.1:2379")
+	})
+}
+
+func mustMarshalCollectionInfo(t *testing.T, info *etcdpb.CollectionInfo) []byte {
+	t.Helper()
+	data, err := proto.Marshal(info)
+	require.NoError(t, err)
+	return data
+}
+
+func TestCollSchemaVersionTaskExecute(t *testing.T) {
+	const rootPath = "by-dev"
+
+	t.Run("BackfillsZeroVersionAndSkipsNonzero", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "coll_zero"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll_zero",
+			Schema:         &backuppb.CollectionSchema{Name: "coll_zero", Version: 0},
+		}))
+		require.NoError(t, builder.addCollection(collref.New("default", "coll_already_set"), &backuppb.CollectionBackupInfo{
+			CollectionId:   2,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll_already_set",
+			Schema:         &backuppb.CollectionSchema{Name: "coll_already_set", Version: 5},
+		}))
+		require.NoError(t, builder.addCollection(collref.New("db2", "coll_custom_db"), &backuppb.CollectionBackupInfo{
+			CollectionId:   10,
+			DbId:           2,
+			DbName:         "db2",
+			CollectionName: "coll_custom_db",
+			Schema:         &backuppb.CollectionSchema{Name: "coll_custom_db", Version: 0},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/1", rootPath): mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     1,
+				DbId:   1,
+				Schema: &schemapb.CollectionSchema{Name: "coll_zero", Version: 3},
+			}),
+			// Must not be queried because coll 2 already has Version=5.
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/2", rootPath): mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     2,
+				DbId:   1,
+				Schema: &schemapb.CollectionSchema{Name: "coll_already_set", Version: 99},
+			}),
+			// Exact-key check: coll 10 in db 1 must not collide with coll 1 in db 1.
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/10", rootPath): mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     10,
+				DbId:   1,
+				Schema: &schemapb.CollectionSchema{Name: "other_coll", Version: 88},
+			}),
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/2/10", rootPath): mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     10,
+				DbId:   2,
+				Schema: &schemapb.CollectionSchema{Name: "coll_custom_db", Version: 7},
+			}),
+		}}
+
+		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+
+		assert.Equal(t, []string{
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/1", rootPath),
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/2/10", rootPath),
+		}, kv.gotKeys)
+		assert.Equal(t, int32(3), builder.collectionBackups[1].GetSchema().GetVersion())
+		assert.Equal(t, int32(5), builder.collectionBackups[2].GetSchema().GetVersion())
+		assert.Equal(t, int32(7), builder.collectionBackups[10].GetSchema().GetVersion())
+	})
+
+	t.Run("FallbackToLegacyCollectionKeyForDefaultDB", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "legacy_coll"), &backuppb.CollectionBackupInfo{
+			CollectionId:   100,
+			DbId:           0,
+			DbName:         "default",
+			CollectionName: "legacy_coll",
+			Schema:         &backuppb.CollectionSchema{Name: "legacy_coll", Version: 0},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{
+			// Default db key holds a legacy tombstone; must fall back to root-coord/collection/{id}.
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/100", rootPath): _etcdTombstone,
+			fmt.Sprintf("%s/meta/root-coord/collection/100", rootPath): mustMarshalCollectionInfo(t, &etcdpb.CollectionInfo{
+				ID:     100,
+				Schema: &schemapb.CollectionSchema{Name: "legacy_coll", Version: 4},
+			}),
+		}}
+
+		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+
+		assert.Equal(t, []string{
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/1/100", rootPath),
+			fmt.Sprintf("%s/meta/root-coord/collection/100", rootPath),
+		}, kv.gotKeys)
+		assert.Equal(t, int32(4), builder.collectionBackups[100].GetSchema().GetVersion())
+	})
+
+	t.Run("MissingCollectionInfoKeepsZero", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("db2", "missing"), &backuppb.CollectionBackupInfo{
+			CollectionId:   200,
+			DbId:           2,
+			DbName:         "db2",
+			CollectionName: "missing",
+			Schema:         &backuppb.CollectionSchema{Name: "missing", Version: 0},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{}}
+		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+
+		assert.Equal(t, int32(0), builder.collectionBackups[200].GetSchema().GetVersion())
+	})
+
+	t.Run("SkipsEtcdWhenAllVersionsAlreadyPopulated", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll1",
+			Schema:         &backuppb.CollectionSchema{Name: "coll1", Version: 2},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{}}
+		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		require.NoError(t, task.Execute(context.Background()))
+		assert.Empty(t, kv.gotKeys)
+	})
+
+	t.Run("InvalidProtoReturnsError", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("db2", "corrupt"), &backuppb.CollectionBackupInfo{
+			CollectionId:   300,
+			DbId:           2,
+			DbName:         "db2",
+			CollectionName: "corrupt",
+			Schema:         &backuppb.CollectionSchema{Name: "corrupt", Version: 0},
+		}))
+
+		kv := &fakeKV{data: map[string][]byte{
+			fmt.Sprintf("%s/meta/root-coord/database/collection-info/2/300", rootPath): []byte("not-a-valid-proto"),
+		}}
+		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		err := task.Execute(context.Background())
+		assert.ErrorContains(t, err, "unmarshal collection info")
+	})
+
+	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
+		builder := newMetaBuilder("task1", "backup1")
+		require.NoError(t, builder.addCollection(collref.New("default", "coll1"), &backuppb.CollectionBackupInfo{
+			CollectionId:   1,
+			DbId:           1,
+			DbName:         "default",
+			CollectionName: "coll1",
+			Schema:         &backuppb.CollectionSchema{Name: "coll1", Version: 0},
+		}))
+
+		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
+		task := newCollSchemaVersionTask("task1", etcd, rootPath, builder)
+		err := task.Execute(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "127.0.0.1:2379")
+	})
 }

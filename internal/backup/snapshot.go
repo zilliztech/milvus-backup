@@ -8,10 +8,9 @@ import (
 	"sync/atomic"
 
 	"github.com/google/uuid"
-	"golang.org/x/sync/semaphore"
-
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/zilliztech/milvus-backup/core/proto/backuppb"
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
@@ -22,6 +21,28 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/storage/mpath"
 	"github.com/zilliztech/milvus-backup/internal/task"
 )
+
+// snapshotTarget says where a collection's bundle is written. Backup copies
+// the snapshot files itself, so the target is just the bundle root: one key
+// prefix in the backup storage, plus the same prefix as a URI on the storage
+// service the server can reach — the identity the recorded metadata path is
+// resolved against on restore.
+type snapshotTarget struct {
+	// dir is the bundle root as an object key prefix in the backup storage.
+	dir string
+
+	// rootURI is dir as a complete storage URI, reachable by the server.
+	rootURI string
+}
+
+func newSnapshotTarget(milvusCfg, backupCfg storage.Config, backupDir string) (snapshotTarget, error) {
+	dir := mpath.BackupBundleDir(backupDir)
+	rootURI, err := storage.SnapshotStoreURI(milvusCfg, backupCfg, dir)
+	if err != nil {
+		return snapshotTarget{}, err
+	}
+	return snapshotTarget{dir: dir, rootURI: rootURI}, nil
+}
 
 var (
 	_ task.Executor  = (*collSnapshotTask)(nil)
