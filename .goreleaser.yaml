@@ -33,6 +33,17 @@ archives:
       {{- if .Arm }}v{{ .Arm }}{{ end }}
 checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+signs:
+  - id: cosign
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    artifacts: checksum
+    output: true
+    args:
+      - "sign-blob"
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 

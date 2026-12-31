@@ -19,6 +19,32 @@ brew install zilliztech/tap/milvus-backup
 
 To build from source instead, run `make all`; the executable is written to `./milvus-backup`.
 
+### Verifying release artifacts
+
+Release checksums and Docker images are signed keyless with [Sigstore Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) using GitHub Actions OIDC.
+
+To verify a downloaded release archive (replace `<version>` with the release version without the leading `v`, for example `0.6.5`):
+
+```shell
+cosign verify-blob milvus-backup_<version>_checksums.txt \
+  --bundle milvus-backup_<version>_checksums.txt.sigstore.json \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity-regexp "^https://github\.com/zilliztech/milvus-backup/\.github/workflows/release\.yaml@refs/tags/v.+$"
+
+# Linux
+sha256sum --check --ignore-missing milvus-backup_<version>_checksums.txt
+# macOS
+shasum -a 256 --check --ignore-missing milvus-backup_<version>_checksums.txt
+```
+
+To verify a Docker image (replace `<tag>` with a release tag such as `v0.6.5`):
+
+```shell
+cosign verify milvusdb/milvus-backup:<tag> \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  --certificate-identity-regexp "^https://github\.com/zilliztech/milvus-backup/\.github/workflows/release\.yaml@refs/tags/v.+$"
+```
+
 ## Command-line usage
 
 Milvus Backup reads its connection settings from a configuration file. Copy the example and update it for your deployment — [Configuration](#configuration) explains what to change:
