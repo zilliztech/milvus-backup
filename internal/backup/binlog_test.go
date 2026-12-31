@@ -207,9 +207,9 @@ func TestCollDMLTask_Execute(t *testing.T) {
 
 	t.Run("EmptyCollectionCompletesWithZeroBytes", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).
 			Return(&milvuspb.DescribeCollectionResponse{CollectionID: 1}, nil)
-		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").Return(nil, nil)
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, collRef).Return(nil, nil)
 
 		// No segments means nothing to copy, and the verify step short-circuits
 		// on an empty expectation set without listing.
@@ -225,7 +225,7 @@ func TestCollDMLTask_Execute(t *testing.T) {
 
 	t.Run("PropagatesDescribeFailure", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").Return(nil, errors.New("boom"))
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).Return(nil, errors.New("boom"))
 
 		err := newCollDMLTask(collRef, newArgs(cli, storagetest.NewMockClient(t))).Execute(context.Background())
 		assert.ErrorContains(t, err, "boom")
@@ -242,9 +242,9 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		)
 
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).
 			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
-		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, collRef).
 			Return([]*milvuspb.PersistentSegmentInfo{
 				{CollectionID: collID, PartitionID: partID, SegmentID: seg1ID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
 				{CollectionID: collID, PartitionID: _allPartitionID, SegmentID: seg2ID, NumRows: 10, Level: commonpb.SegmentLevel_L0},
@@ -353,9 +353,9 @@ func TestCollDMLTask_Execute(t *testing.T) {
 		)
 
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).
 			Return(&milvuspb.DescribeCollectionResponse{CollectionID: collID}, nil)
-		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, "db1", "coll1").
+		cli.EXPECT().GetPersistentSegmentInfo(mock.Anything, collRef).
 			Return([]*milvuspb.PersistentSegmentInfo{
 				{CollectionID: collID, PartitionID: partID, SegmentID: segID, NumRows: 100, Level: commonpb.SegmentLevel_L1},
 			}, nil)

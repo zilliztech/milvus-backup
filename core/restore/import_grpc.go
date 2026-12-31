@@ -113,8 +113,7 @@ func (gt *importViaGRPCTask) sendImportReq(ctx context.Context, dir partitionDir
 	gt.args.logger.Info("start bulk insert via grpc", zap.Strings("paths", paths), zap.String("partition", gt.partitionName))
 	in := milvus.GrpcBulkInsertInput{
 		DisableRetry:   gt.args.jobs.ResumeEnabled(),
-		DB:             gt.args.target.DBName(),
-		CollectionName: gt.args.target.CollName(),
+		CollRef:        gt.args.target,
 		PartitionName:  gt.partitionName,
 		Paths:          paths,
 		BackupTS:       gt.timestamp,

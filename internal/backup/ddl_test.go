@@ -30,7 +30,7 @@ func TestCollDDLTask_Execute(t *testing.T) {
 
 	t.Run("RecordsCollectionMetadata", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).
 			Return(&milvuspb.DescribeCollectionResponse{
 				CollectionID:   1,
 				DbName:         "db1",
@@ -38,12 +38,11 @@ func TestCollDDLTask_Execute(t *testing.T) {
 				Schema:         &schemapb.CollectionSchema{Name: "coll1"},
 				ShardsNum:      1,
 			}, nil)
-		cli.EXPECT().ListIndex(mock.Anything, "db1", "coll1").Return(nil, nil)
+		cli.EXPECT().ListIndex(mock.Anything, collRef).Return(nil, nil)
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "db1",
-			CollectionName: "coll1",
+			CollRef: collRef,
 		}).Return(int64(100), nil)
-		cli.EXPECT().ShowPartitions(mock.Anything, "db1", "coll1").
+		cli.EXPECT().ShowPartitions(mock.Anything, collRef).
 			Return(&milvuspb.ShowPartitionsResponse{PartitionNames: []string{"_default"}, PartitionIDs: []int64{10}}, nil)
 
 		args, builder := newArgs(cli)
@@ -53,7 +52,7 @@ func TestCollDDLTask_Execute(t *testing.T) {
 
 	t.Run("PartiallyLoadedCollectionQueriesEachPartition", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).
 			Return(&milvuspb.DescribeCollectionResponse{
 				CollectionID:   1,
 				DbName:         "db1",
@@ -61,29 +60,25 @@ func TestCollDDLTask_Execute(t *testing.T) {
 				Schema:         &schemapb.CollectionSchema{Name: "coll1"},
 				ShardsNum:      1,
 			}, nil)
-		cli.EXPECT().ListIndex(mock.Anything, "db1", "coll1").Return(nil, nil)
+		cli.EXPECT().ListIndex(mock.Anything, collRef).Return(nil, nil)
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "db1",
-			CollectionName: "coll1",
+			CollRef: collRef,
 		}).Return(int64(50), nil)
-		cli.EXPECT().ShowPartitions(mock.Anything, "db1", "coll1").
+		cli.EXPECT().ShowPartitions(mock.Anything, collRef).
 			Return(&milvuspb.ShowPartitionsResponse{
 				PartitionNames: []string{"_default", "p1", "p2"},
 				PartitionIDs:   []int64{10, 11, 12},
 			}, nil)
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "db1",
-			CollectionName: "coll1",
+			CollRef:        collRef,
 			PartitionNames: []string{"_default"},
 		}).Return(int64(100), nil)
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "db1",
-			CollectionName: "coll1",
+			CollRef:        collRef,
 			PartitionNames: []string{"p1"},
 		}).Return(int64(0), nil)
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "db1",
-			CollectionName: "coll1",
+			CollRef:        collRef,
 			PartitionNames: []string{"p2"},
 		}).Return(int64(40), nil)
 
@@ -101,7 +96,7 @@ func TestCollDDLTask_Execute(t *testing.T) {
 
 	t.Run("PropagatesDescribeFailure", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db1", "coll1").Return(nil, errors.New("boom"))
+		cli.EXPECT().DescribeCollection(mock.Anything, collRef).Return(nil, errors.New("boom"))
 
 		args, _ := newArgs(cli)
 		err := newCollDDLTask(collRef, args).Execute(context.Background())

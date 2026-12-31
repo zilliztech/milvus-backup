@@ -99,8 +99,7 @@ func TestSnapshotImportTaskExecute(t *testing.T) {
 			require.NoError(t, task.Execute(t.Context()))
 
 			in := endpoint.gotBulkInsert
-			assert.Equal(t, "db", in.DB)
-			assert.Equal(t, "coll", in.CollectionName)
+			assert.Equal(t, collref.New("db", "coll"), in.CollRef)
 			assert.Equal(t, [][]string{{"s3://backup-bucket/backup/mybackup/bundle/snapshots/1/metadata/2.json"}}, in.Paths)
 			assert.Equal(t, milvus.SourceTypeSnapshot, in.SourceType)
 			assert.Equal(t, `{"extfs":{"access_key_id":"ak"}}`, in.ExternalSpec)
@@ -146,8 +145,7 @@ func TestSnapshotImportTaskExecute(t *testing.T) {
 			require.NoError(t, task.Execute(t.Context()))
 
 			in := local.gotBulkInsert
-			assert.Equal(t, "db", in.DB)
-			assert.Equal(t, "coll", in.CollectionName)
+			assert.Equal(t, collref.New("db", "coll"), in.CollRef)
 			assert.Equal(t, [][]string{{"s3://backup-bucket/backup/mybackup/bundle/snapshots/1/metadata/2.json"}}, in.Paths)
 			assert.Equal(t, milvus.SourceTypeSnapshot, in.SourceType)
 			assert.Equal(t, `{"extfs":{"access_key_id":"ak"}}`, in.ExternalSpec)

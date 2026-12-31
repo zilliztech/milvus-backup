@@ -154,7 +154,7 @@ func excludeExternalColl(ctx context.Context, grpcCli milvus.Grpc, collRefs []co
 	var external []collref.Name
 
 	for _, collRef := range collRefs {
-		resp, err := grpcCli.DescribeCollection(ctx, collRef.DBName(), collRef.CollName())
+		resp, err := grpcCli.DescribeCollection(ctx, collRef)
 		if err != nil {
 			return nil, fmt.Errorf("backup: describe collection %s: %w", collRef, err)
 		}

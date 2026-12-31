@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	mock "github.com/stretchr/testify/mock"
+	"github.com/zilliztech/milvus-backup/internal/collref"
 )
 
 // NewMockGrpc creates a new instance of MockGrpc. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -51,16 +52,16 @@ func (_m *MockGrpc) EXPECT() *MockGrpc_Expecter {
 }
 
 // AddField provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) AddField(ctx context.Context, db string, collName string, field *schemapb.FieldSchema) error {
-	ret := _mock.Called(ctx, db, collName, field)
+func (_mock *MockGrpc) AddField(ctx context.Context, collRef collref.Name, field *schemapb.FieldSchema) error {
+	ret := _mock.Called(ctx, collRef, field)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AddField")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, *schemapb.FieldSchema) error); ok {
-		r0 = returnFunc(ctx, db, collName, field)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, *schemapb.FieldSchema) error); ok {
+		r0 = returnFunc(ctx, collRef, field)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -74,36 +75,30 @@ type MockGrpc_AddField_Call struct {
 
 // AddField is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - field *schemapb.FieldSchema
-func (_e *MockGrpc_Expecter) AddField(ctx any, db any, collName any, field any) *MockGrpc_AddField_Call {
-	return &MockGrpc_AddField_Call{Call: _e.mock.On("AddField", ctx, db, collName, field)}
+func (_e *MockGrpc_Expecter) AddField(ctx any, collRef any, field any) *MockGrpc_AddField_Call {
+	return &MockGrpc_AddField_Call{Call: _e.mock.On("AddField", ctx, collRef, field)}
 }
 
-func (_c *MockGrpc_AddField_Call) Run(run func(ctx context.Context, db string, collName string, field *schemapb.FieldSchema)) *MockGrpc_AddField_Call {
+func (_c *MockGrpc_AddField_Call) Run(run func(ctx context.Context, collRef collref.Name, field *schemapb.FieldSchema)) *MockGrpc_AddField_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
-		var arg2 string
+		var arg2 *schemapb.FieldSchema
 		if args[2] != nil {
-			arg2 = args[2].(string)
-		}
-		var arg3 *schemapb.FieldSchema
-		if args[3] != nil {
-			arg3 = args[3].(*schemapb.FieldSchema)
+			arg2 = args[2].(*schemapb.FieldSchema)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -114,22 +109,22 @@ func (_c *MockGrpc_AddField_Call) Return(err error) *MockGrpc_AddField_Call {
 	return _c
 }
 
-func (_c *MockGrpc_AddField_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, field *schemapb.FieldSchema) error) *MockGrpc_AddField_Call {
+func (_c *MockGrpc_AddField_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, field *schemapb.FieldSchema) error) *MockGrpc_AddField_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // AlterCollection provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) AlterCollection(ctx context.Context, db string, collName string, properties []*commonpb.KeyValuePair) error {
-	ret := _mock.Called(ctx, db, collName, properties)
+func (_mock *MockGrpc) AlterCollection(ctx context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair) error {
+	ret := _mock.Called(ctx, collRef, properties)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AlterCollection")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []*commonpb.KeyValuePair) error); ok {
-		r0 = returnFunc(ctx, db, collName, properties)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, []*commonpb.KeyValuePair) error); ok {
+		r0 = returnFunc(ctx, collRef, properties)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -143,36 +138,30 @@ type MockGrpc_AlterCollection_Call struct {
 
 // AlterCollection is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - properties []*commonpb.KeyValuePair
-func (_e *MockGrpc_Expecter) AlterCollection(ctx any, db any, collName any, properties any) *MockGrpc_AlterCollection_Call {
-	return &MockGrpc_AlterCollection_Call{Call: _e.mock.On("AlterCollection", ctx, db, collName, properties)}
+func (_e *MockGrpc_Expecter) AlterCollection(ctx any, collRef any, properties any) *MockGrpc_AlterCollection_Call {
+	return &MockGrpc_AlterCollection_Call{Call: _e.mock.On("AlterCollection", ctx, collRef, properties)}
 }
 
-func (_c *MockGrpc_AlterCollection_Call) Run(run func(ctx context.Context, db string, collName string, properties []*commonpb.KeyValuePair)) *MockGrpc_AlterCollection_Call {
+func (_c *MockGrpc_AlterCollection_Call) Run(run func(ctx context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair)) *MockGrpc_AlterCollection_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
-		var arg2 string
+		var arg2 []*commonpb.KeyValuePair
 		if args[2] != nil {
-			arg2 = args[2].(string)
-		}
-		var arg3 []*commonpb.KeyValuePair
-		if args[3] != nil {
-			arg3 = args[3].([]*commonpb.KeyValuePair)
+			arg2 = args[2].([]*commonpb.KeyValuePair)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -183,7 +172,7 @@ func (_c *MockGrpc_AlterCollection_Call) Return(err error) *MockGrpc_AlterCollec
 	return _c
 }
 
-func (_c *MockGrpc_AlterCollection_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, properties []*commonpb.KeyValuePair) error) *MockGrpc_AlterCollection_Call {
+func (_c *MockGrpc_AlterCollection_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, properties []*commonpb.KeyValuePair) error) *MockGrpc_AlterCollection_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -532,16 +521,16 @@ func (_c *MockGrpc_CreateIndex_Call) RunAndReturn(run func(ctx context.Context, 
 }
 
 // CreatePartition provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) CreatePartition(ctx context.Context, db string, collName string, partitionName string) error {
-	ret := _mock.Called(ctx, db, collName, partitionName)
+func (_mock *MockGrpc) CreatePartition(ctx context.Context, collRef collref.Name, partitionName string) error {
+	ret := _mock.Called(ctx, collRef, partitionName)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CreatePartition")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) error); ok {
-		r0 = returnFunc(ctx, db, collName, partitionName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) error); ok {
+		r0 = returnFunc(ctx, collRef, partitionName)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -555,36 +544,30 @@ type MockGrpc_CreatePartition_Call struct {
 
 // CreatePartition is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - partitionName string
-func (_e *MockGrpc_Expecter) CreatePartition(ctx any, db any, collName any, partitionName any) *MockGrpc_CreatePartition_Call {
-	return &MockGrpc_CreatePartition_Call{Call: _e.mock.On("CreatePartition", ctx, db, collName, partitionName)}
+func (_e *MockGrpc_Expecter) CreatePartition(ctx any, collRef any, partitionName any) *MockGrpc_CreatePartition_Call {
+	return &MockGrpc_CreatePartition_Call{Call: _e.mock.On("CreatePartition", ctx, collRef, partitionName)}
 }
 
-func (_c *MockGrpc_CreatePartition_Call) Run(run func(ctx context.Context, db string, collName string, partitionName string)) *MockGrpc_CreatePartition_Call {
+func (_c *MockGrpc_CreatePartition_Call) Run(run func(ctx context.Context, collRef collref.Name, partitionName string)) *MockGrpc_CreatePartition_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -595,7 +578,7 @@ func (_c *MockGrpc_CreatePartition_Call) Return(err error) *MockGrpc_CreateParti
 	return _c
 }
 
-func (_c *MockGrpc_CreatePartition_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, partitionName string) error) *MockGrpc_CreatePartition_Call {
+func (_c *MockGrpc_CreatePartition_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, partitionName string) error) *MockGrpc_CreatePartition_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -669,16 +652,16 @@ func (_c *MockGrpc_CreateReplicateStream_Call) RunAndReturn(run func(ctx context
 }
 
 // CreateSnapshot provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) CreateSnapshot(ctx context.Context, db string, collName string, snapshotName string, compactionProtection time.Duration) error {
-	ret := _mock.Called(ctx, db, collName, snapshotName, compactionProtection)
+func (_mock *MockGrpc) CreateSnapshot(ctx context.Context, collRef collref.Name, snapshotName string, compactionProtection time.Duration) error {
+	ret := _mock.Called(ctx, collRef, snapshotName, compactionProtection)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CreateSnapshot")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, time.Duration) error); ok {
-		r0 = returnFunc(ctx, db, collName, snapshotName, compactionProtection)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string, time.Duration) error); ok {
+		r0 = returnFunc(ctx, collRef, snapshotName, compactionProtection)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -692,42 +675,36 @@ type MockGrpc_CreateSnapshot_Call struct {
 
 // CreateSnapshot is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - snapshotName string
 //   - compactionProtection time.Duration
-func (_e *MockGrpc_Expecter) CreateSnapshot(ctx any, db any, collName any, snapshotName any, compactionProtection any) *MockGrpc_CreateSnapshot_Call {
-	return &MockGrpc_CreateSnapshot_Call{Call: _e.mock.On("CreateSnapshot", ctx, db, collName, snapshotName, compactionProtection)}
+func (_e *MockGrpc_Expecter) CreateSnapshot(ctx any, collRef any, snapshotName any, compactionProtection any) *MockGrpc_CreateSnapshot_Call {
+	return &MockGrpc_CreateSnapshot_Call{Call: _e.mock.On("CreateSnapshot", ctx, collRef, snapshotName, compactionProtection)}
 }
 
-func (_c *MockGrpc_CreateSnapshot_Call) Run(run func(ctx context.Context, db string, collName string, snapshotName string, compactionProtection time.Duration)) *MockGrpc_CreateSnapshot_Call {
+func (_c *MockGrpc_CreateSnapshot_Call) Run(run func(ctx context.Context, collRef collref.Name, snapshotName string, compactionProtection time.Duration)) *MockGrpc_CreateSnapshot_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
+		var arg3 time.Duration
 		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
-		var arg4 time.Duration
-		if args[4] != nil {
-			arg4 = args[4].(time.Duration)
+			arg3 = args[3].(time.Duration)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
-			arg4,
 		)
 	})
 	return _c
@@ -738,14 +715,14 @@ func (_c *MockGrpc_CreateSnapshot_Call) Return(err error) *MockGrpc_CreateSnapsh
 	return _c
 }
 
-func (_c *MockGrpc_CreateSnapshot_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, snapshotName string, compactionProtection time.Duration) error) *MockGrpc_CreateSnapshot_Call {
+func (_c *MockGrpc_CreateSnapshot_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, snapshotName string, compactionProtection time.Duration) error) *MockGrpc_CreateSnapshot_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DescribeCollection provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DescribeCollection(ctx context.Context, db string, collName string) (*milvuspb.DescribeCollectionResponse, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) DescribeCollection(ctx context.Context, collRef collref.Name) (*milvuspb.DescribeCollectionResponse, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DescribeCollection")
@@ -753,18 +730,18 @@ func (_mock *MockGrpc) DescribeCollection(ctx context.Context, db string, collNa
 
 	var r0 *milvuspb.DescribeCollectionResponse
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (*milvuspb.DescribeCollectionResponse, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) (*milvuspb.DescribeCollectionResponse, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) *milvuspb.DescribeCollectionResponse); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) *milvuspb.DescribeCollectionResponse); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*milvuspb.DescribeCollectionResponse)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -778,30 +755,24 @@ type MockGrpc_DescribeCollection_Call struct {
 
 // DescribeCollection is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) DescribeCollection(ctx any, db any, collName any) *MockGrpc_DescribeCollection_Call {
-	return &MockGrpc_DescribeCollection_Call{Call: _e.mock.On("DescribeCollection", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) DescribeCollection(ctx any, collRef any) *MockGrpc_DescribeCollection_Call {
+	return &MockGrpc_DescribeCollection_Call{Call: _e.mock.On("DescribeCollection", ctx, collRef)}
 }
 
-func (_c *MockGrpc_DescribeCollection_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_DescribeCollection_Call {
+func (_c *MockGrpc_DescribeCollection_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_DescribeCollection_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -812,7 +783,7 @@ func (_c *MockGrpc_DescribeCollection_Call) Return(describeCollectionResponse *m
 	return _c
 }
 
-func (_c *MockGrpc_DescribeCollection_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) (*milvuspb.DescribeCollectionResponse, error)) *MockGrpc_DescribeCollection_Call {
+func (_c *MockGrpc_DescribeCollection_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) (*milvuspb.DescribeCollectionResponse, error)) *MockGrpc_DescribeCollection_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -886,8 +857,8 @@ func (_c *MockGrpc_DescribeDatabase_Call) RunAndReturn(run func(ctx context.Cont
 }
 
 // DescribeSnapshot provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DescribeSnapshot(ctx context.Context, db string, collName string, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error) {
-	ret := _mock.Called(ctx, db, collName, snapshotName)
+func (_mock *MockGrpc) DescribeSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error) {
+	ret := _mock.Called(ctx, collRef, snapshotName)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DescribeSnapshot")
@@ -895,18 +866,18 @@ func (_mock *MockGrpc) DescribeSnapshot(ctx context.Context, db string, collName
 
 	var r0 *milvuspb.DescribeSnapshotResponse
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (*milvuspb.DescribeSnapshotResponse, error)); ok {
-		return returnFunc(ctx, db, collName, snapshotName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) (*milvuspb.DescribeSnapshotResponse, error)); ok {
+		return returnFunc(ctx, collRef, snapshotName)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) *milvuspb.DescribeSnapshotResponse); ok {
-		r0 = returnFunc(ctx, db, collName, snapshotName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) *milvuspb.DescribeSnapshotResponse); ok {
+		r0 = returnFunc(ctx, collRef, snapshotName)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*milvuspb.DescribeSnapshotResponse)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName, snapshotName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name, string) error); ok {
+		r1 = returnFunc(ctx, collRef, snapshotName)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -920,36 +891,30 @@ type MockGrpc_DescribeSnapshot_Call struct {
 
 // DescribeSnapshot is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - snapshotName string
-func (_e *MockGrpc_Expecter) DescribeSnapshot(ctx any, db any, collName any, snapshotName any) *MockGrpc_DescribeSnapshot_Call {
-	return &MockGrpc_DescribeSnapshot_Call{Call: _e.mock.On("DescribeSnapshot", ctx, db, collName, snapshotName)}
+func (_e *MockGrpc_Expecter) DescribeSnapshot(ctx any, collRef any, snapshotName any) *MockGrpc_DescribeSnapshot_Call {
+	return &MockGrpc_DescribeSnapshot_Call{Call: _e.mock.On("DescribeSnapshot", ctx, collRef, snapshotName)}
 }
 
-func (_c *MockGrpc_DescribeSnapshot_Call) Run(run func(ctx context.Context, db string, collName string, snapshotName string)) *MockGrpc_DescribeSnapshot_Call {
+func (_c *MockGrpc_DescribeSnapshot_Call) Run(run func(ctx context.Context, collRef collref.Name, snapshotName string)) *MockGrpc_DescribeSnapshot_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -960,22 +925,22 @@ func (_c *MockGrpc_DescribeSnapshot_Call) Return(describeSnapshotResponse *milvu
 	return _c
 }
 
-func (_c *MockGrpc_DescribeSnapshot_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error)) *MockGrpc_DescribeSnapshot_Call {
+func (_c *MockGrpc_DescribeSnapshot_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, snapshotName string) (*milvuspb.DescribeSnapshotResponse, error)) *MockGrpc_DescribeSnapshot_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DropCollection provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropCollection(ctx context.Context, db string, collectionName string) error {
-	ret := _mock.Called(ctx, db, collectionName)
+func (_mock *MockGrpc) DropCollection(ctx context.Context, collRef collref.Name) error {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DropCollection")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
-		r0 = returnFunc(ctx, db, collectionName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) error); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -989,30 +954,24 @@ type MockGrpc_DropCollection_Call struct {
 
 // DropCollection is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collectionName string
-func (_e *MockGrpc_Expecter) DropCollection(ctx any, db any, collectionName any) *MockGrpc_DropCollection_Call {
-	return &MockGrpc_DropCollection_Call{Call: _e.mock.On("DropCollection", ctx, db, collectionName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) DropCollection(ctx any, collRef any) *MockGrpc_DropCollection_Call {
+	return &MockGrpc_DropCollection_Call{Call: _e.mock.On("DropCollection", ctx, collRef)}
 }
 
-func (_c *MockGrpc_DropCollection_Call) Run(run func(ctx context.Context, db string, collectionName string)) *MockGrpc_DropCollection_Call {
+func (_c *MockGrpc_DropCollection_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_DropCollection_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -1023,22 +982,22 @@ func (_c *MockGrpc_DropCollection_Call) Return(err error) *MockGrpc_DropCollecti
 	return _c
 }
 
-func (_c *MockGrpc_DropCollection_Call) RunAndReturn(run func(ctx context.Context, db string, collectionName string) error) *MockGrpc_DropCollection_Call {
+func (_c *MockGrpc_DropCollection_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) error) *MockGrpc_DropCollection_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DropCollectionFieldProperties provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropCollectionFieldProperties(ctx context.Context, db string, collName string, fieldName string, keys []string) error {
-	ret := _mock.Called(ctx, db, collName, fieldName, keys)
+func (_mock *MockGrpc) DropCollectionFieldProperties(ctx context.Context, collRef collref.Name, fieldName string, keys []string) error {
+	ret := _mock.Called(ctx, collRef, fieldName, keys)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DropCollectionFieldProperties")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, []string) error); ok {
-		r0 = returnFunc(ctx, db, collName, fieldName, keys)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string, []string) error); ok {
+		r0 = returnFunc(ctx, collRef, fieldName, keys)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1052,97 +1011,22 @@ type MockGrpc_DropCollectionFieldProperties_Call struct {
 
 // DropCollectionFieldProperties is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - fieldName string
 //   - keys []string
-func (_e *MockGrpc_Expecter) DropCollectionFieldProperties(ctx any, db any, collName any, fieldName any, keys any) *MockGrpc_DropCollectionFieldProperties_Call {
-	return &MockGrpc_DropCollectionFieldProperties_Call{Call: _e.mock.On("DropCollectionFieldProperties", ctx, db, collName, fieldName, keys)}
+func (_e *MockGrpc_Expecter) DropCollectionFieldProperties(ctx any, collRef any, fieldName any, keys any) *MockGrpc_DropCollectionFieldProperties_Call {
+	return &MockGrpc_DropCollectionFieldProperties_Call{Call: _e.mock.On("DropCollectionFieldProperties", ctx, collRef, fieldName, keys)}
 }
 
-func (_c *MockGrpc_DropCollectionFieldProperties_Call) Run(run func(ctx context.Context, db string, collName string, fieldName string, keys []string)) *MockGrpc_DropCollectionFieldProperties_Call {
+func (_c *MockGrpc_DropCollectionFieldProperties_Call) Run(run func(ctx context.Context, collRef collref.Name, fieldName string, keys []string)) *MockGrpc_DropCollectionFieldProperties_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
-		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
-		var arg4 []string
-		if args[4] != nil {
-			arg4 = args[4].([]string)
-		}
-		run(
-			arg0,
-			arg1,
-			arg2,
-			arg3,
-			arg4,
-		)
-	})
-	return _c
-}
-
-func (_c *MockGrpc_DropCollectionFieldProperties_Call) Return(err error) *MockGrpc_DropCollectionFieldProperties_Call {
-	_c.Call.Return(err)
-	return _c
-}
-
-func (_c *MockGrpc_DropCollectionFieldProperties_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, fieldName string, keys []string) error) *MockGrpc_DropCollectionFieldProperties_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// DropCollectionProperties provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropCollectionProperties(ctx context.Context, db string, collName string, keys []string) error {
-	ret := _mock.Called(ctx, db, collName, keys)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DropCollectionProperties")
-	}
-
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []string) error); ok {
-		r0 = returnFunc(ctx, db, collName, keys)
-	} else {
-		r0 = ret.Error(0)
-	}
-	return r0
-}
-
-// MockGrpc_DropCollectionProperties_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropCollectionProperties'
-type MockGrpc_DropCollectionProperties_Call struct {
-	*mock.Call
-}
-
-// DropCollectionProperties is a helper method to define mock.On call
-//   - ctx context.Context
-//   - db string
-//   - collName string
-//   - keys []string
-func (_e *MockGrpc_Expecter) DropCollectionProperties(ctx any, db any, collName any, keys any) *MockGrpc_DropCollectionProperties_Call {
-	return &MockGrpc_DropCollectionProperties_Call{Call: _e.mock.On("DropCollectionProperties", ctx, db, collName, keys)}
-}
-
-func (_c *MockGrpc_DropCollectionProperties_Call) Run(run func(ctx context.Context, db string, collName string, keys []string)) *MockGrpc_DropCollectionProperties_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 string
-		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
@@ -1162,27 +1046,90 @@ func (_c *MockGrpc_DropCollectionProperties_Call) Run(run func(ctx context.Conte
 	return _c
 }
 
+func (_c *MockGrpc_DropCollectionFieldProperties_Call) Return(err error) *MockGrpc_DropCollectionFieldProperties_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockGrpc_DropCollectionFieldProperties_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, fieldName string, keys []string) error) *MockGrpc_DropCollectionFieldProperties_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropCollectionProperties provides a mock function for the type MockGrpc
+func (_mock *MockGrpc) DropCollectionProperties(ctx context.Context, collRef collref.Name, keys []string) error {
+	ret := _mock.Called(ctx, collRef, keys)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropCollectionProperties")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, []string) error); ok {
+		r0 = returnFunc(ctx, collRef, keys)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockGrpc_DropCollectionProperties_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropCollectionProperties'
+type MockGrpc_DropCollectionProperties_Call struct {
+	*mock.Call
+}
+
+// DropCollectionProperties is a helper method to define mock.On call
+//   - ctx context.Context
+//   - collRef collref.Name
+//   - keys []string
+func (_e *MockGrpc_Expecter) DropCollectionProperties(ctx any, collRef any, keys any) *MockGrpc_DropCollectionProperties_Call {
+	return &MockGrpc_DropCollectionProperties_Call{Call: _e.mock.On("DropCollectionProperties", ctx, collRef, keys)}
+}
+
+func (_c *MockGrpc_DropCollectionProperties_Call) Run(run func(ctx context.Context, collRef collref.Name, keys []string)) *MockGrpc_DropCollectionProperties_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 collref.Name
+		if args[1] != nil {
+			arg1 = args[1].(collref.Name)
+		}
+		var arg2 []string
+		if args[2] != nil {
+			arg2 = args[2].([]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
 func (_c *MockGrpc_DropCollectionProperties_Call) Return(err error) *MockGrpc_DropCollectionProperties_Call {
 	_c.Call.Return(err)
 	return _c
 }
 
-func (_c *MockGrpc_DropCollectionProperties_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, keys []string) error) *MockGrpc_DropCollectionProperties_Call {
+func (_c *MockGrpc_DropCollectionProperties_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, keys []string) error) *MockGrpc_DropCollectionProperties_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DropIndex provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropIndex(ctx context.Context, db string, collName string, indexName string) error {
-	ret := _mock.Called(ctx, db, collName, indexName)
+func (_mock *MockGrpc) DropIndex(ctx context.Context, collRef collref.Name, indexName string) error {
+	ret := _mock.Called(ctx, collRef, indexName)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DropIndex")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) error); ok {
-		r0 = returnFunc(ctx, db, collName, indexName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) error); ok {
+		r0 = returnFunc(ctx, collRef, indexName)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1196,36 +1143,30 @@ type MockGrpc_DropIndex_Call struct {
 
 // DropIndex is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - indexName string
-func (_e *MockGrpc_Expecter) DropIndex(ctx any, db any, collName any, indexName any) *MockGrpc_DropIndex_Call {
-	return &MockGrpc_DropIndex_Call{Call: _e.mock.On("DropIndex", ctx, db, collName, indexName)}
+func (_e *MockGrpc_Expecter) DropIndex(ctx any, collRef any, indexName any) *MockGrpc_DropIndex_Call {
+	return &MockGrpc_DropIndex_Call{Call: _e.mock.On("DropIndex", ctx, collRef, indexName)}
 }
 
-func (_c *MockGrpc_DropIndex_Call) Run(run func(ctx context.Context, db string, collName string, indexName string)) *MockGrpc_DropIndex_Call {
+func (_c *MockGrpc_DropIndex_Call) Run(run func(ctx context.Context, collRef collref.Name, indexName string)) *MockGrpc_DropIndex_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -1236,22 +1177,22 @@ func (_c *MockGrpc_DropIndex_Call) Return(err error) *MockGrpc_DropIndex_Call {
 	return _c
 }
 
-func (_c *MockGrpc_DropIndex_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, indexName string) error) *MockGrpc_DropIndex_Call {
+func (_c *MockGrpc_DropIndex_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, indexName string) error) *MockGrpc_DropIndex_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DropIndexProperties provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropIndexProperties(ctx context.Context, db string, collName string, indexName string, keys []string) error {
-	ret := _mock.Called(ctx, db, collName, indexName, keys)
+func (_mock *MockGrpc) DropIndexProperties(ctx context.Context, collRef collref.Name, indexName string, keys []string) error {
+	ret := _mock.Called(ctx, collRef, indexName, keys)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DropIndexProperties")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, []string) error); ok {
-		r0 = returnFunc(ctx, db, collName, indexName, keys)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string, []string) error); ok {
+		r0 = returnFunc(ctx, collRef, indexName, keys)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1265,42 +1206,36 @@ type MockGrpc_DropIndexProperties_Call struct {
 
 // DropIndexProperties is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - indexName string
 //   - keys []string
-func (_e *MockGrpc_Expecter) DropIndexProperties(ctx any, db any, collName any, indexName any, keys any) *MockGrpc_DropIndexProperties_Call {
-	return &MockGrpc_DropIndexProperties_Call{Call: _e.mock.On("DropIndexProperties", ctx, db, collName, indexName, keys)}
+func (_e *MockGrpc_Expecter) DropIndexProperties(ctx any, collRef any, indexName any, keys any) *MockGrpc_DropIndexProperties_Call {
+	return &MockGrpc_DropIndexProperties_Call{Call: _e.mock.On("DropIndexProperties", ctx, collRef, indexName, keys)}
 }
 
-func (_c *MockGrpc_DropIndexProperties_Call) Run(run func(ctx context.Context, db string, collName string, indexName string, keys []string)) *MockGrpc_DropIndexProperties_Call {
+func (_c *MockGrpc_DropIndexProperties_Call) Run(run func(ctx context.Context, collRef collref.Name, indexName string, keys []string)) *MockGrpc_DropIndexProperties_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
+		var arg3 []string
 		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
-		var arg4 []string
-		if args[4] != nil {
-			arg4 = args[4].([]string)
+			arg3 = args[3].([]string)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
-			arg4,
 		)
 	})
 	return _c
@@ -1311,22 +1246,22 @@ func (_c *MockGrpc_DropIndexProperties_Call) Return(err error) *MockGrpc_DropInd
 	return _c
 }
 
-func (_c *MockGrpc_DropIndexProperties_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, indexName string, keys []string) error) *MockGrpc_DropIndexProperties_Call {
+func (_c *MockGrpc_DropIndexProperties_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, indexName string, keys []string) error) *MockGrpc_DropIndexProperties_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DropSnapshot provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) DropSnapshot(ctx context.Context, db string, collName string, snapshotName string) error {
-	ret := _mock.Called(ctx, db, collName, snapshotName)
+func (_mock *MockGrpc) DropSnapshot(ctx context.Context, collRef collref.Name, snapshotName string) error {
+	ret := _mock.Called(ctx, collRef, snapshotName)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DropSnapshot")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) error); ok {
-		r0 = returnFunc(ctx, db, collName, snapshotName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) error); ok {
+		r0 = returnFunc(ctx, collRef, snapshotName)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1340,36 +1275,30 @@ type MockGrpc_DropSnapshot_Call struct {
 
 // DropSnapshot is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - snapshotName string
-func (_e *MockGrpc_Expecter) DropSnapshot(ctx any, db any, collName any, snapshotName any) *MockGrpc_DropSnapshot_Call {
-	return &MockGrpc_DropSnapshot_Call{Call: _e.mock.On("DropSnapshot", ctx, db, collName, snapshotName)}
+func (_e *MockGrpc_Expecter) DropSnapshot(ctx any, collRef any, snapshotName any) *MockGrpc_DropSnapshot_Call {
+	return &MockGrpc_DropSnapshot_Call{Call: _e.mock.On("DropSnapshot", ctx, collRef, snapshotName)}
 }
 
-func (_c *MockGrpc_DropSnapshot_Call) Run(run func(ctx context.Context, db string, collName string, snapshotName string)) *MockGrpc_DropSnapshot_Call {
+func (_c *MockGrpc_DropSnapshot_Call) Run(run func(ctx context.Context, collRef collref.Name, snapshotName string)) *MockGrpc_DropSnapshot_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -1380,14 +1309,14 @@ func (_c *MockGrpc_DropSnapshot_Call) Return(err error) *MockGrpc_DropSnapshot_C
 	return _c
 }
 
-func (_c *MockGrpc_DropSnapshot_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, snapshotName string) error) *MockGrpc_DropSnapshot_Call {
+func (_c *MockGrpc_DropSnapshot_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, snapshotName string) error) *MockGrpc_DropSnapshot_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // Flush provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) Flush(ctx context.Context, db string, collName string) (*milvuspb.FlushResponse, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) Flush(ctx context.Context, collRef collref.Name) (*milvuspb.FlushResponse, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Flush")
@@ -1395,18 +1324,18 @@ func (_mock *MockGrpc) Flush(ctx context.Context, db string, collName string) (*
 
 	var r0 *milvuspb.FlushResponse
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (*milvuspb.FlushResponse, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) (*milvuspb.FlushResponse, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) *milvuspb.FlushResponse); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) *milvuspb.FlushResponse); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*milvuspb.FlushResponse)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1420,30 +1349,24 @@ type MockGrpc_Flush_Call struct {
 
 // Flush is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) Flush(ctx any, db any, collName any) *MockGrpc_Flush_Call {
-	return &MockGrpc_Flush_Call{Call: _e.mock.On("Flush", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) Flush(ctx any, collRef any) *MockGrpc_Flush_Call {
+	return &MockGrpc_Flush_Call{Call: _e.mock.On("Flush", ctx, collRef)}
 }
 
-func (_c *MockGrpc_Flush_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_Flush_Call {
+func (_c *MockGrpc_Flush_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_Flush_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -1454,7 +1377,7 @@ func (_c *MockGrpc_Flush_Call) Return(flushResponse *milvuspb.FlushResponse, err
 	return _c
 }
 
-func (_c *MockGrpc_Flush_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) (*milvuspb.FlushResponse, error)) *MockGrpc_Flush_Call {
+func (_c *MockGrpc_Flush_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) (*milvuspb.FlushResponse, error)) *MockGrpc_Flush_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1656,8 +1579,8 @@ func (_c *MockGrpc_GetLoadingProgress_Call) RunAndReturn(run func(ctx context.Co
 }
 
 // GetPersistentSegmentInfo provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) GetPersistentSegmentInfo(ctx context.Context, db string, collName string) ([]*milvuspb.PersistentSegmentInfo, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) GetPersistentSegmentInfo(ctx context.Context, collRef collref.Name) ([]*milvuspb.PersistentSegmentInfo, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetPersistentSegmentInfo")
@@ -1665,18 +1588,18 @@ func (_mock *MockGrpc) GetPersistentSegmentInfo(ctx context.Context, db string, 
 
 	var r0 []*milvuspb.PersistentSegmentInfo
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) ([]*milvuspb.PersistentSegmentInfo, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) ([]*milvuspb.PersistentSegmentInfo, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) []*milvuspb.PersistentSegmentInfo); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) []*milvuspb.PersistentSegmentInfo); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*milvuspb.PersistentSegmentInfo)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1690,30 +1613,24 @@ type MockGrpc_GetPersistentSegmentInfo_Call struct {
 
 // GetPersistentSegmentInfo is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) GetPersistentSegmentInfo(ctx any, db any, collName any) *MockGrpc_GetPersistentSegmentInfo_Call {
-	return &MockGrpc_GetPersistentSegmentInfo_Call{Call: _e.mock.On("GetPersistentSegmentInfo", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) GetPersistentSegmentInfo(ctx any, collRef any) *MockGrpc_GetPersistentSegmentInfo_Call {
+	return &MockGrpc_GetPersistentSegmentInfo_Call{Call: _e.mock.On("GetPersistentSegmentInfo", ctx, collRef)}
 }
 
-func (_c *MockGrpc_GetPersistentSegmentInfo_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_GetPersistentSegmentInfo_Call {
+func (_c *MockGrpc_GetPersistentSegmentInfo_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_GetPersistentSegmentInfo_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -1724,7 +1641,7 @@ func (_c *MockGrpc_GetPersistentSegmentInfo_Call) Return(persistentSegmentInfos 
 	return _c
 }
 
-func (_c *MockGrpc_GetPersistentSegmentInfo_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) ([]*milvuspb.PersistentSegmentInfo, error)) *MockGrpc_GetPersistentSegmentInfo_Call {
+func (_c *MockGrpc_GetPersistentSegmentInfo_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) ([]*milvuspb.PersistentSegmentInfo, error)) *MockGrpc_GetPersistentSegmentInfo_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1994,8 +1911,8 @@ func (_c *MockGrpc_GetVersion_Call) RunAndReturn(run func(ctx context.Context) (
 }
 
 // HasCollection provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) HasCollection(ctx context.Context, db string, collName string) (bool, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) HasCollection(ctx context.Context, collRef collref.Name) (bool, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for HasCollection")
@@ -2003,16 +1920,16 @@ func (_mock *MockGrpc) HasCollection(ctx context.Context, db string, collName st
 
 	var r0 bool
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (bool, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) (bool, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) bool); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) bool); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		r0 = ret.Get(0).(bool)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -2026,30 +1943,24 @@ type MockGrpc_HasCollection_Call struct {
 
 // HasCollection is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) HasCollection(ctx any, db any, collName any) *MockGrpc_HasCollection_Call {
-	return &MockGrpc_HasCollection_Call{Call: _e.mock.On("HasCollection", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) HasCollection(ctx any, collRef any) *MockGrpc_HasCollection_Call {
+	return &MockGrpc_HasCollection_Call{Call: _e.mock.On("HasCollection", ctx, collRef)}
 }
 
-func (_c *MockGrpc_HasCollection_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_HasCollection_Call {
+func (_c *MockGrpc_HasCollection_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_HasCollection_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -2060,7 +1971,7 @@ func (_c *MockGrpc_HasCollection_Call) Return(b bool, err error) *MockGrpc_HasCo
 	return _c
 }
 
-func (_c *MockGrpc_HasCollection_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) (bool, error)) *MockGrpc_HasCollection_Call {
+func (_c *MockGrpc_HasCollection_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) (bool, error)) *MockGrpc_HasCollection_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2183,8 +2094,8 @@ func (_c *MockGrpc_HasFeature_Call) RunAndReturn(run func(flag FeatureFlag) bool
 }
 
 // HasPartition provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) HasPartition(ctx context.Context, db string, collName string, partitionName string) (bool, error) {
-	ret := _mock.Called(ctx, db, collName, partitionName)
+func (_mock *MockGrpc) HasPartition(ctx context.Context, collRef collref.Name, partitionName string) (bool, error) {
+	ret := _mock.Called(ctx, collRef, partitionName)
 
 	if len(ret) == 0 {
 		panic("no return value specified for HasPartition")
@@ -2192,16 +2103,16 @@ func (_mock *MockGrpc) HasPartition(ctx context.Context, db string, collName str
 
 	var r0 bool
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (bool, error)); ok {
-		return returnFunc(ctx, db, collName, partitionName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) (bool, error)); ok {
+		return returnFunc(ctx, collRef, partitionName)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) bool); ok {
-		r0 = returnFunc(ctx, db, collName, partitionName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name, string) bool); ok {
+		r0 = returnFunc(ctx, collRef, partitionName)
 	} else {
 		r0 = ret.Get(0).(bool)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName, partitionName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name, string) error); ok {
+		r1 = returnFunc(ctx, collRef, partitionName)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -2215,36 +2126,30 @@ type MockGrpc_HasPartition_Call struct {
 
 // HasPartition is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
+//   - collRef collref.Name
 //   - partitionName string
-func (_e *MockGrpc_Expecter) HasPartition(ctx any, db any, collName any, partitionName any) *MockGrpc_HasPartition_Call {
-	return &MockGrpc_HasPartition_Call{Call: _e.mock.On("HasPartition", ctx, db, collName, partitionName)}
+func (_e *MockGrpc_Expecter) HasPartition(ctx any, collRef any, partitionName any) *MockGrpc_HasPartition_Call {
+	return &MockGrpc_HasPartition_Call{Call: _e.mock.On("HasPartition", ctx, collRef, partitionName)}
 }
 
-func (_c *MockGrpc_HasPartition_Call) Run(run func(ctx context.Context, db string, collName string, partitionName string)) *MockGrpc_HasPartition_Call {
+func (_c *MockGrpc_HasPartition_Call) Run(run func(ctx context.Context, collRef collref.Name, partitionName string)) *MockGrpc_HasPartition_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		var arg2 string
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
-		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
 		run(
 			arg0,
 			arg1,
 			arg2,
-			arg3,
 		)
 	})
 	return _c
@@ -2255,7 +2160,7 @@ func (_c *MockGrpc_HasPartition_Call) Return(b bool, err error) *MockGrpc_HasPar
 	return _c
 }
 
-func (_c *MockGrpc_HasPartition_Call) RunAndReturn(run func(ctx context.Context, db string, collName string, partitionName string) (bool, error)) *MockGrpc_HasPartition_Call {
+func (_c *MockGrpc_HasPartition_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name, partitionName string) (bool, error)) *MockGrpc_HasPartition_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2391,8 +2296,8 @@ func (_c *MockGrpc_ListDatabases_Call) RunAndReturn(run func(ctx context.Context
 }
 
 // ListIndex provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) ListIndex(ctx context.Context, db string, collName string) ([]*milvuspb.IndexDescription, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) ListIndex(ctx context.Context, collRef collref.Name) ([]*milvuspb.IndexDescription, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ListIndex")
@@ -2400,18 +2305,18 @@ func (_mock *MockGrpc) ListIndex(ctx context.Context, db string, collName string
 
 	var r0 []*milvuspb.IndexDescription
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) ([]*milvuspb.IndexDescription, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) ([]*milvuspb.IndexDescription, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) []*milvuspb.IndexDescription); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) []*milvuspb.IndexDescription); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*milvuspb.IndexDescription)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -2425,30 +2330,24 @@ type MockGrpc_ListIndex_Call struct {
 
 // ListIndex is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) ListIndex(ctx any, db any, collName any) *MockGrpc_ListIndex_Call {
-	return &MockGrpc_ListIndex_Call{Call: _e.mock.On("ListIndex", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) ListIndex(ctx any, collRef any) *MockGrpc_ListIndex_Call {
+	return &MockGrpc_ListIndex_Call{Call: _e.mock.On("ListIndex", ctx, collRef)}
 }
 
-func (_c *MockGrpc_ListIndex_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_ListIndex_Call {
+func (_c *MockGrpc_ListIndex_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_ListIndex_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -2459,7 +2358,7 @@ func (_c *MockGrpc_ListIndex_Call) Return(indexDescriptions []*milvuspb.IndexDes
 	return _c
 }
 
-func (_c *MockGrpc_ListIndex_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) ([]*milvuspb.IndexDescription, error)) *MockGrpc_ListIndex_Call {
+func (_c *MockGrpc_ListIndex_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) ([]*milvuspb.IndexDescription, error)) *MockGrpc_ListIndex_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2654,8 +2553,8 @@ func (_c *MockGrpc_RestoreRBAC_Call) RunAndReturn(run func(ctx context.Context, 
 }
 
 // ShowPartitions provides a mock function for the type MockGrpc
-func (_mock *MockGrpc) ShowPartitions(ctx context.Context, db string, collName string) (*milvuspb.ShowPartitionsResponse, error) {
-	ret := _mock.Called(ctx, db, collName)
+func (_mock *MockGrpc) ShowPartitions(ctx context.Context, collRef collref.Name) (*milvuspb.ShowPartitionsResponse, error) {
+	ret := _mock.Called(ctx, collRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ShowPartitions")
@@ -2663,18 +2562,18 @@ func (_mock *MockGrpc) ShowPartitions(ctx context.Context, db string, collName s
 
 	var r0 *milvuspb.ShowPartitionsResponse
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (*milvuspb.ShowPartitionsResponse, error)); ok {
-		return returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) (*milvuspb.ShowPartitionsResponse, error)); ok {
+		return returnFunc(ctx, collRef)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) *milvuspb.ShowPartitionsResponse); ok {
-		r0 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, collref.Name) *milvuspb.ShowPartitionsResponse); ok {
+		r0 = returnFunc(ctx, collRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*milvuspb.ShowPartitionsResponse)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, db, collName)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, collref.Name) error); ok {
+		r1 = returnFunc(ctx, collRef)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -2688,30 +2587,24 @@ type MockGrpc_ShowPartitions_Call struct {
 
 // ShowPartitions is a helper method to define mock.On call
 //   - ctx context.Context
-//   - db string
-//   - collName string
-func (_e *MockGrpc_Expecter) ShowPartitions(ctx any, db any, collName any) *MockGrpc_ShowPartitions_Call {
-	return &MockGrpc_ShowPartitions_Call{Call: _e.mock.On("ShowPartitions", ctx, db, collName)}
+//   - collRef collref.Name
+func (_e *MockGrpc_Expecter) ShowPartitions(ctx any, collRef any) *MockGrpc_ShowPartitions_Call {
+	return &MockGrpc_ShowPartitions_Call{Call: _e.mock.On("ShowPartitions", ctx, collRef)}
 }
 
-func (_c *MockGrpc_ShowPartitions_Call) Run(run func(ctx context.Context, db string, collName string)) *MockGrpc_ShowPartitions_Call {
+func (_c *MockGrpc_ShowPartitions_Call) Run(run func(ctx context.Context, collRef collref.Name)) *MockGrpc_ShowPartitions_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 collref.Name
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(collref.Name)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -2722,7 +2615,7 @@ func (_c *MockGrpc_ShowPartitions_Call) Return(showPartitionsResponse *milvuspb.
 	return _c
 }
 
-func (_c *MockGrpc_ShowPartitions_Call) RunAndReturn(run func(ctx context.Context, db string, collName string) (*milvuspb.ShowPartitionsResponse, error)) *MockGrpc_ShowPartitions_Call {
+func (_c *MockGrpc_ShowPartitions_Call) RunAndReturn(run func(ctx context.Context, collRef collref.Name) (*milvuspb.ShowPartitionsResponse, error)) *MockGrpc_ShowPartitions_Call {
 	_c.Call.Return(run)
 	return _c
 }

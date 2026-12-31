@@ -150,8 +150,7 @@ func TestRESTImportResume(t *testing.T) {
 				bulkInsert: func(_ context.Context, in milvus.BulkInsertV2Input) (string, error) {
 					creates.Add(1)
 					assert.Equal(t, milvus.BulkInsertV2Input{
-						DB:             "db",
-						CollectionName: "coll",
+						CollRef:        collref.New("db", "coll"),
 						PartitionName:  "p1",
 						Paths:          [][]string{{"a", "b"}, {"c"}},
 						BackupTS:       7,

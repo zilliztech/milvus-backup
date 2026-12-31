@@ -119,8 +119,7 @@ func (si *snapshotImporter) createJob(ctx context.Context, manualCommit bool) (s
 	// the L0 flag stay unset — the server rejects them as ambiguous next to a
 	// snapshot source.
 	in := milvus.BulkInsertV2Input{
-		DB:               si.target.DBName(),
-		CollectionName:   si.target.CollName(),
+		CollRef:          si.target,
 		Paths:            [][]string{{si.metadataURI}},
 		SourceType:       milvus.SourceTypeSnapshot,
 		ExternalSpec:     si.externalSpec,

@@ -183,8 +183,7 @@ func (im *restfulImporter) createJob(ctx context.Context, manualCommit bool) (st
 		zap.Bool("manual_commit", manualCommit))
 	paths := lo.Map(im.dirs, func(dir partitionDir, _ int) []string { return im.toPaths(dir) })
 	in := milvus.BulkInsertV2Input{
-		DB:             im.args.target.DBName(),
-		CollectionName: im.args.target.CollName(),
+		CollRef:        im.args.target,
 		PartitionName:  im.partitionName,
 		Paths:          paths,
 		BackupTS:       im.timestamp,

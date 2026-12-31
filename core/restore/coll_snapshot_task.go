@@ -197,11 +197,10 @@ func (ct *collSnapshotTask) submit(ctx context.Context) (string, error) {
 	}
 
 	in := milvus.RestoreExternalSnapshotInput{
-		DB:                   ct.target.DBName(),
-		TargetCollectionName: ct.target.CollName(),
-		SnapshotMetadataURI:  metadataURI,
-		ExternalSpec:         ct.source.ExternalSpec,
-		DisableRetry:         ct.enableResume,
+		CollRef:             ct.target,
+		SnapshotMetadataURI: metadataURI,
+		ExternalSpec:        ct.source.ExternalSpec,
+		DisableRetry:        ct.enableResume,
 	}
 	jobID, err := submitImport(ctx, ct.enableResume, func(submitCtx context.Context) (int64, error) {
 		return ct.grpcCli.RestoreExternalSnapshot(submitCtx, in)
@@ -229,7 +228,7 @@ func (ct *collSnapshotTask) submit(ctx context.Context) (string, error) {
 func (ct *collSnapshotTask) applySkipParams(ctx context.Context) error {
 	props := append(ct.collBackup.GetSchema().GetProperties(), ct.collBackup.GetProperties()...)
 	if present := presentKeys(props, ct.skipParams.CollectionProperties); len(present) != 0 {
-		if err := ct.grpcCli.DropCollectionProperties(ctx, ct.target.DBName(), ct.target.CollName(), present); err != nil {
+		if err := ct.grpcCli.DropCollectionProperties(ctx, ct.target, present); err != nil {
 			return fmt.Errorf("restore: drop skipped collection properties: %w", err)
 		}
 		ct.logger.Info("skipped collection properties dropped", zap.Strings("keys", present))
@@ -240,7 +239,7 @@ func (ct *collSnapshotTask) applySkipParams(ctx context.Context) error {
 		if len(present) == 0 {
 			continue
 		}
-		if err := ct.grpcCli.DropCollectionFieldProperties(ctx, ct.target.DBName(), ct.target.CollName(), field.GetName(), present); err != nil {
+		if err := ct.grpcCli.DropCollectionFieldProperties(ctx, ct.target, field.GetName(), present); err != nil {
 			return fmt.Errorf("restore: drop skipped type params of field %s: %w", field.GetName(), err)
 		}
 		ct.logger.Info("skipped field type params dropped",
@@ -257,7 +256,7 @@ func (ct *collSnapshotTask) applySkipParams(ctx context.Context) error {
 			continue
 		}
 		slices.Sort(present)
-		if err := ct.grpcCli.DropIndexProperties(ctx, ct.target.DBName(), ct.target.CollName(), index.GetIndexName(), present); err != nil {
+		if err := ct.grpcCli.DropIndexProperties(ctx, ct.target, index.GetIndexName(), present); err != nil {
 			return fmt.Errorf("restore: drop skipped params of index %s: %w", index.GetIndexName(), err)
 		}
 		ct.logger.Info("skipped index params dropped",
@@ -288,7 +287,7 @@ func (ct *collSnapshotTask) applyDescOverride(ctx context.Context) error {
 	}
 
 	props := []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: ct.descOverride}}
-	if err := ct.grpcCli.AlterCollection(ctx, ct.target.DBName(), ct.target.CollName(), props); err != nil {
+	if err := ct.grpcCli.AlterCollection(ctx, ct.target, props); err != nil {
 		return fmt.Errorf("restore: alter collection description: %w", err)
 	}
 
@@ -305,7 +304,7 @@ func (ct *collSnapshotTask) dropExistedColl(ctx context.Context) error {
 		return nil
 	}
 
-	exist, err := ct.grpcCli.HasCollection(ctx, ct.target.DBName(), ct.target.CollName())
+	exist, err := ct.grpcCli.HasCollection(ctx, ct.target)
 	if err != nil {
 		return fmt.Errorf("restore: check collection exist: %w", err)
 	}
@@ -314,7 +313,7 @@ func (ct *collSnapshotTask) dropExistedColl(ctx context.Context) error {
 	}
 
 	ct.logger.Info("drop existed collection")
-	if err := ct.grpcCli.DropCollection(ctx, ct.target.DBName(), ct.target.CollName()); err != nil {
+	if err := ct.grpcCli.DropCollection(ctx, ct.target); err != nil {
 		return fmt.Errorf("restore: drop existed collection: %w", err)
 	}
 

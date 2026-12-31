@@ -417,19 +417,19 @@ func (t *Task) checkTargetIsUnused(ctx context.Context) error {
 	// failure. Any other error is a real inability to check and is warned.
 	skipped := make(map[string]int)
 	for _, coll := range t.args.Backup.GetCollectionBackups() {
-		name := fmt.Sprintf("%s.%s", coll.GetDbName(), coll.GetCollectionName())
-		has, err := t.grpc.HasCollection(ctx, coll.GetDbName(), coll.GetCollectionName())
+		collRef := collref.New(coll.GetDbName(), coll.GetCollectionName())
+		has, err := t.grpc.HasCollection(ctx, collRef)
 		if err != nil {
 			if isDatabaseNotFound(err) {
-				skipped[coll.GetDbName()]++
+				skipped[collRef.DBName()]++
 				continue
 			}
 			t.logger.Warn("cannot check whether the target already holds a collection, continuing",
-				zap.String("coll", name), zap.Error(err))
+				zap.String("coll", collRef.String()), zap.Error(err))
 			continue
 		}
 		if has {
-			present = append(present, name)
+			present = append(present, collRef.String())
 		}
 	}
 	for _, db := range slices.Sorted(maps.Keys(skipped)) {
@@ -468,14 +468,13 @@ func (t *Task) verifyRestored(ctx context.Context) error {
 	for {
 		missing = missing[:0]
 		for _, coll := range t.args.Backup.GetCollectionBackups() {
-			has, err := t.grpc.HasCollection(ctx, coll.GetDbName(), coll.GetCollectionName())
+			collRef := collref.New(coll.GetDbName(), coll.GetCollectionName())
+			has, err := t.grpc.HasCollection(ctx, collRef)
 			if err != nil {
-				return fmt.Errorf("secondary: verify restored collection %s.%s: %w",
-					coll.GetDbName(), coll.GetCollectionName(), err)
+				return fmt.Errorf("secondary: verify restored collection %s: %w", collRef, err)
 			}
 			if !has {
-				missing = append(missing, fmt.Sprintf("%s.%s",
-					coll.GetDbName(), coll.GetCollectionName()))
+				missing = append(missing, collRef.String())
 			}
 		}
 		if len(missing) == 0 {

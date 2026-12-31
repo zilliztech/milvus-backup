@@ -64,7 +64,7 @@ func TestPlan(t *testing.T) {
 		cli.EXPECT().DescribeDatabase(mock.Anything, "default").
 			Run(func(context.Context, string) { events = append(events, "describe-db") }).
 			Return(&milvuspb.DescribeDatabaseResponse{DbID: 1, DbName: "default"}, nil).Once()
-		cli.EXPECT().DescribeCollection(mock.Anything, "default", "c1").Return(&milvuspb.DescribeCollectionResponse{
+		cli.EXPECT().DescribeCollection(mock.Anything, collref.New("default", "c1")).Return(&milvuspb.DescribeCollectionResponse{
 			CollectionID:   10,
 			DbId:           1,
 			DbName:         "default",
@@ -72,12 +72,11 @@ func TestPlan(t *testing.T) {
 			Schema:         &schemapb.CollectionSchema{Name: "c1"},
 			ShardsNum:      1,
 		}, nil).Once()
-		cli.EXPECT().ListIndex(mock.Anything, "default", "c1").Return(nil, nil).Once()
+		cli.EXPECT().ListIndex(mock.Anything, collref.New("default", "c1")).Return(nil, nil).Once()
 		cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-			DB:             "default",
-			CollectionName: "c1",
+			CollRef: collref.New("default", "c1"),
 		}).Return(int64(100), nil).Once()
-		cli.EXPECT().ShowPartitions(mock.Anything, "default", "c1").Return(&milvuspb.ShowPartitionsResponse{
+		cli.EXPECT().ShowPartitions(mock.Anything, collref.New("default", "c1")).Return(&milvuspb.ShowPartitionsResponse{
 			PartitionNames: []string{"_default"}, PartitionIDs: []int64{100},
 		}, nil).Once()
 		cli.EXPECT().BackupRBAC(mock.Anything).Return(&milvuspb.BackupRBACMetaResponse{}, nil).Once()
@@ -348,7 +347,7 @@ func TestBuildCollectionNode(t *testing.T) {
 
 	succeedDDL := func(cli *milvus.MockGrpc, refs []collref.Name) {
 		for i, ref := range refs {
-			cli.EXPECT().DescribeCollection(mock.Anything, ref.DBName(), ref.CollName()).
+			cli.EXPECT().DescribeCollection(mock.Anything, ref).
 				Return(&milvuspb.DescribeCollectionResponse{
 					CollectionID:   int64(i + 1),
 					DbName:         ref.DBName(),
@@ -356,12 +355,11 @@ func TestBuildCollectionNode(t *testing.T) {
 					Schema:         &schemapb.CollectionSchema{Name: ref.CollName()},
 					ShardsNum:      1,
 				}, nil).Maybe()
-			cli.EXPECT().ListIndex(mock.Anything, ref.DBName(), ref.CollName()).Return(nil, nil).Maybe()
+			cli.EXPECT().ListIndex(mock.Anything, ref).Return(nil, nil).Maybe()
 			cli.EXPECT().GetLoadingProgress(mock.Anything, milvus.GetLoadingProgressInput{
-				DB:             ref.DBName(),
-				CollectionName: ref.CollName(),
+				CollRef: ref,
 			}).Return(int64(100), nil).Maybe()
-			cli.EXPECT().ShowPartitions(mock.Anything, ref.DBName(), ref.CollName()).
+			cli.EXPECT().ShowPartitions(mock.Anything, ref).
 				Return(&milvuspb.ShowPartitionsResponse{PartitionNames: []string{"_default"}, PartitionIDs: []int64{10}}, nil).Maybe()
 		}
 	}
@@ -408,8 +406,8 @@ func TestBuildCollectionNode(t *testing.T) {
 
 		cli := milvus.NewMockGrpc(t)
 		succeedDDL(cli, refs)
-		cli.EXPECT().Flush(mock.Anything, "db1", "coll_a").Return(&milvuspb.FlushResponse{}, nil).Once()
-		cli.EXPECT().Flush(mock.Anything, "db1", "coll_b").RunAndReturn(func(context.Context, string, string) (*milvuspb.FlushResponse, error) {
+		cli.EXPECT().Flush(mock.Anything, refs[0]).Return(&milvuspb.FlushResponse{}, nil).Once()
+		cli.EXPECT().Flush(mock.Anything, refs[1]).RunAndReturn(func(context.Context, collref.Name) (*milvuspb.FlushResponse, error) {
 			<-releaseBFlush
 			return &milvuspb.FlushResponse{}, nil
 		}).Once()

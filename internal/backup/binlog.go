@@ -171,7 +171,7 @@ func (dmlt *collDMLTask) listInsertLogByAPI(ctx context.Context, binlogDir strin
 
 func (dmlt *collDMLTask) getSegments(ctx context.Context) ([]*backuppb.SegmentBackupInfo, error) {
 	dmlt.logger.Info("start get segments of collection")
-	segments, err := dmlt.grpc.GetPersistentSegmentInfo(ctx, dmlt.collRef.DBName(), dmlt.collRef.CollName())
+	segments, err := dmlt.grpc.GetPersistentSegmentInfo(ctx, dmlt.collRef)
 	if err != nil {
 		return nil, fmt.Errorf("backup: get persistent segment info %w", err)
 	}
@@ -395,7 +395,7 @@ func (dmlt *collDMLTask) Execute(ctx context.Context) error {
 }
 
 func (dmlt *collDMLTask) execute(ctx context.Context) error {
-	describe, err := dmlt.grpc.DescribeCollection(ctx, dmlt.collRef.DBName(), dmlt.collRef.CollName())
+	describe, err := dmlt.grpc.DescribeCollection(ctx, dmlt.collRef)
 	if err != nil {
 		return fmt.Errorf("backup: describe collection %w", err)
 	}

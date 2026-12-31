@@ -574,7 +574,7 @@ func TestTask_CheckCollExist(t *testing.T) {
 			cli := milvus.NewMockGrpc(t)
 			opt := &Option{SkipCreateCollection: tc.skipCreate, DropExistCollection: tc.dropExist}
 
-			cli.EXPECT().HasCollection(mock.Anything, "db1", "coll1").Return(tc.has, nil).Once()
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("db1", "coll1")).Return(tc.has, nil).Once()
 
 			rt := &Task{args: TaskArgs{Option: opt}, grpc: cli, logger: zap.NewNop()}
 			err := rt.checkCollExist(t.Context(), collref.New("db1", "coll1"))

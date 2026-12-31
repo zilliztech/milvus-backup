@@ -28,7 +28,7 @@ func expectDescribe(t *testing.T, schema *schemapb.CollectionSchema) *milvus.Moc
 	t.Helper()
 
 	cli := milvus.NewMockGrpc(t)
-	cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(&milvuspb.DescribeCollectionResponse{Schema: schema}, nil).Once()
+	cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(&milvuspb.DescribeCollectionResponse{Schema: schema}, nil).Once()
 	return cli
 }
 
@@ -128,7 +128,7 @@ func TestVerify(t *testing.T) {
 
 	t.Run("DescribeError", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().DescribeCollection(mock.Anything, "db", "coll").Return(nil, assert.AnError).Once()
+		cli.EXPECT().DescribeCollection(mock.Anything, collref.New("db", "coll")).Return(nil, assert.AnError).Once()
 		err := Verify(context.Background(), cli, collref.New("db", "coll"), &backuppb.CollectionSchema{
 			Fields: []*backuppb.FieldSchema{userField(100, "id")},
 		})

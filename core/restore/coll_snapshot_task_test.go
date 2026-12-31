@@ -72,8 +72,7 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 					// The uri is rebuilt from the backup directory, and the collection is
 					// created under its target name rather than the one it was backed up as.
 					assert.Equal(t, "s3://backup-bucket/backup/mybackup/bundle/snapshots/1/metadata/2.json", in.SnapshotMetadataURI)
-					assert.Equal(t, "db2", in.DB)
-					assert.Equal(t, "coll2", in.TargetCollectionName)
+					assert.Equal(t, collref.New("db2", "coll2"), in.CollRef)
 					assert.Equal(t, `{"extfs":{}}`, in.ExternalSpec)
 					return 9001, nil
 				}).Once()
@@ -127,8 +126,8 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	// so drop_exist_collection has to be honored before the job is submitted.
 	t.Run("DropExistCollection", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil).Once()
-		cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil).Once()
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(true, nil).Once()
+		cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(nil).Once()
 		expectSnapshotSuccess(cli)
 
 		task, _ := newTestCollSnapshotTask(t, cli, true)
@@ -137,7 +136,7 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 
 	t.Run("DropExistCollectionWhenAbsent", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
-		cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(false, nil).Once()
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(false, nil).Once()
 		expectSnapshotSuccess(cli)
 
 		task, _ := newTestCollSnapshotTask(t, cli, true)
@@ -186,8 +185,8 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	t.Run("DescOverride", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		expectSnapshotSuccess(cli)
-		cli.EXPECT().AlterCollection(mock.Anything, "db2", "coll2", mock.Anything).
-			RunAndReturn(func(_ context.Context, db, collName string, props []*commonpb.KeyValuePair) error {
+		cli.EXPECT().AlterCollection(mock.Anything, collref.New("db2", "coll2"), mock.Anything).
+			RunAndReturn(func(_ context.Context, _ collref.Name, props []*commonpb.KeyValuePair) error {
 				require.Len(t, props, 1)
 				assert.Equal(t, common.CollectionDescription, props[0].GetKey())
 				assert.Equal(t, "new desc", props[0].GetValue())
@@ -204,12 +203,12 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 	t.Run("SkipParams", func(t *testing.T) {
 		cli := milvus.NewMockGrpc(t)
 		expectSnapshotSuccess(cli)
-		cli.EXPECT().DropCollectionProperties(mock.Anything, "db2", "coll2", []string{"mmap.enabled"}).
+		cli.EXPECT().DropCollectionProperties(mock.Anything, collref.New("db2", "coll2"), []string{"mmap.enabled"}).
 			Return(nil).Once()
 		// Only the vector field carries the skipped key, so only it is altered.
-		cli.EXPECT().DropCollectionFieldProperties(mock.Anything, "db2", "coll2", "vec", []string{"mmap.enabled"}).
+		cli.EXPECT().DropCollectionFieldProperties(mock.Anything, collref.New("db2", "coll2"), "vec", []string{"mmap.enabled"}).
 			Return(nil).Once()
-		cli.EXPECT().DropIndexProperties(mock.Anything, "db2", "coll2", "idx_vec", []string{"mmap.enabled"}).
+		cli.EXPECT().DropIndexProperties(mock.Anything, collref.New("db2", "coll2"), "idx_vec", []string{"mmap.enabled"}).
 			Return(nil).Once()
 
 		task, _ := newTestCollSnapshotTask(t, cli, false)
@@ -256,12 +255,12 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 func TestSnapshotResumeAfterPostprocessingFailure(t *testing.T) {
 	cli := milvus.NewMockGrpc(t)
 	expectSnapshotSuccess(cli)
-	cli.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(assert.AnError).Once()
+	cli.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything).Return(assert.AnError).Once()
 	task, _ := newTestCollSnapshotTask(t, cli, true)
 	task.tracker.MarkSnapshotTargetPrepared()
 	task.descOverride = "description"
 	require.ErrorIs(t, task.Execute(t.Context()), assert.AnError)
-	cli.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	cli.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 	require.NoError(t, task.Execute(t.Context()))
 	require.NoError(t, task.Execute(t.Context()))
 }
@@ -285,8 +284,8 @@ func TestSnapshotResumeWaitFailure(t *testing.T) {
 
 		cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9000)).
 			Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotFailed}, nil).Once()
-		cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil).Once()
-		cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil).Once()
+		cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(true, nil).Once()
+		cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(nil).Once()
 		cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(9001), nil).Once()
 		cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9001)).
 			Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotFailed}, nil).Once()
@@ -324,9 +323,9 @@ func TestSnapshotResumeCleanup(t *testing.T) {
 				calls := []*mock.Call{cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9000)).
 					Return(&milvuspb.RestoreSnapshotInfo{State: tc.state}, tc.queryErr).Once()}
 				if tc.cleanup {
-					calls = append(calls, cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(tc.exists, nil).Once())
+					calls = append(calls, cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(tc.exists, nil).Once())
 					if tc.exists {
-						calls = append(calls, cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil).Once())
+						calls = append(calls, cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(nil).Once())
 					}
 				}
 				id := int64(9000)
@@ -360,16 +359,16 @@ func TestSnapshotResumeCleanupFailureRetainsJob(t *testing.T) {
 	task.tracker.Bind("9000")
 	cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9000)).
 		Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotFailed}, nil).Twice()
-	cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil).Once()
-	cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(assert.AnError).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(true, nil).Once()
+	cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(assert.AnError).Once()
 
 	require.ErrorIs(t, task.Execute(t.Context()), assert.AnError)
 	id, done := task.tracker.Current()
 	assert.Equal(t, "9000", id)
 	assert.False(t, done)
 
-	check := cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil).Once()
-	drop := cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil).Once()
+	check := cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(true, nil).Once()
+	drop := cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(nil).Once()
 	submit := cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(9001), nil).Once()
 	poll := cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9001)).
 		Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotCompleted}, nil).Once()
@@ -380,7 +379,7 @@ func TestSnapshotResumeCleanupFailureRetainsJob(t *testing.T) {
 func TestSnapshotSubmitWithoutIDDoesNotRepeatCleanup(t *testing.T) {
 	cli := milvus.NewMockGrpc(t)
 	task, _ := newTestCollSnapshotTask(t, cli, true)
-	cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(false, nil).Once()
+	cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(false, nil).Once()
 	cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(0), assert.AnError).Once()
 	require.ErrorIs(t, task.Execute(t.Context()), assert.AnError)
 	expectSnapshotSuccess(cli)
@@ -421,8 +420,8 @@ func TestSnapshotReplacementDoesNotRepeatDrop(t *testing.T) {
 			task.tracker.MarkSnapshotTargetPrepared()
 			tr.Finish(assert.AnError)
 			cli.EXPECT().GetRestoreSnapshotState(mock.Anything, int64(9000)).Return(&milvuspb.RestoreSnapshotInfo{State: milvuspb.RestoreSnapshotState_RestoreSnapshotFailed}, nil)
-			cli.EXPECT().HasCollection(mock.Anything, "db2", "coll2").Return(true, nil)
-			cli.EXPECT().DropCollection(mock.Anything, "db2", "coll2").Return(nil)
+			cli.EXPECT().HasCollection(mock.Anything, collref.New("db2", "coll2")).Return(true, nil)
+			cli.EXPECT().DropCollection(mock.Anything, collref.New("db2", "coll2")).Return(nil)
 			cli.EXPECT().RestoreExternalSnapshot(mock.Anything, mock.Anything).Return(int64(0), assert.AnError)
 			for range 2 {
 				tr, _, err := cold().StartResume("job")
