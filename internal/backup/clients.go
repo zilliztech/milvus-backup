@@ -110,29 +110,11 @@ func defaultClientFactory(taskID string, params *cfg.Config, opt Option) clientF
 }
 
 var (
-	_ task.Executor  = (*clientsLeaf)(nil)
-	_ task.Describer = (*clientsLeaf)(nil)
-	_ task.Executor  = (*initClientsTask)(nil)
-	_ task.Executor  = (*pauseGCTask)(nil)
-	_ task.Executor  = (*resumeGCTask)(nil)
-	_ task.Executor  = (*closeClientsTask)(nil)
+	_ task.Executor = (*initClientsTask)(nil)
+	_ task.Executor = (*pauseGCTask)(nil)
+	_ task.Executor = (*resumeGCTask)(nil)
+	_ task.Executor = (*closeClientsTask)(nil)
 )
-
-type clientsLeaf struct {
-	desc    string
-	clients task.SlotReader[*runtimeClients]
-	run     func(ctx context.Context, c *runtimeClients) error
-}
-
-func (l *clientsLeaf) Describe() string { return l.desc }
-
-func (l *clientsLeaf) Execute(ctx context.Context) error {
-	c, err := l.clients.Get()
-	if err != nil {
-		return fmt.Errorf("backup: %w", err)
-	}
-	return l.run(ctx, c)
-}
 
 type initClientsTask struct {
 	factory clientFactory

@@ -10,13 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/collref"
 )
-
-func newTestCollDDLTask() *collDDLTask { return &collDDLTask{logger: zap.NewNop()} }
 
 func TestCollDDLTask_Execute(t *testing.T) {
 	collRef := collref.New("db1", "coll1")

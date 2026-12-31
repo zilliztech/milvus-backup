@@ -44,7 +44,7 @@ func TestStructSchemaRoundTrip(t *testing.T) {
 			}}},
 	}
 
-	bak, err := newTestCollDDLTask().convSchema(source)
+	bak, err := convSchema(source)
 	require.NoError(t, err)
 	builder := newMetaBuilder("task", "backup")
 	require.NoError(t, builder.addCollection(collref.New("default", "source"), &backuppb.CollectionBackupInfo{CollectionId: 1, Schema: bak}))

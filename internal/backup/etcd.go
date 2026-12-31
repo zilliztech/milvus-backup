@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/zilliztech/milvus-backup/internal/log"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 // _etcdRequestTimeout bounds every etcd request the backup makes. Milvus bounds
@@ -111,29 +112,55 @@ func (e *etcdMeta) getPrefix(ctx context.Context, prefix string) (*clientv3.GetR
 	return resp, nil
 }
 
+var (
+	_ task.Executor  = (*collIndexExtraTask)(nil)
+	_ task.Describer = (*collIndexExtraTask)(nil)
+	_ task.Executor  = (*collDynFieldTask)(nil)
+	_ task.Describer = (*collDynFieldTask)(nil)
+	_ task.Executor  = (*collSchemaVersionTask)(nil)
+	_ task.Describer = (*collSchemaVersionTask)(nil)
+)
+
+func getEtcd(clients task.SlotReader[*runtimeClients]) (*etcdMeta, error) {
+	c, err := clients.Get()
+	if err != nil {
+		return nil, fmt.Errorf("backup: %w", err)
+	}
+	if c.etcd == nil {
+		return nil, errors.New("backup: need backup etcd info but etcd client is nil")
+	}
+	return c.etcd, nil
+}
+
 type collIndexExtraTask struct {
-	taskID string
-
-	etcd *etcdMeta
-
+	clients      task.SlotReader[*runtimeClients]
 	etcdRootPath string
-
-	metaBuilder *metaBuilder
+	metaBuilder  *metaBuilder
 
 	logger *zap.Logger
 }
 
-func newCollIndexExtraTask(taskID string, etcd *etcdMeta, etcdRootPath string, metaBuilder *metaBuilder) *collIndexExtraTask {
+func newCollIndexExtraTask(taskID string, clients task.SlotReader[*runtimeClients], etcdRootPath string, metaBuilder *metaBuilder) *collIndexExtraTask {
 	return &collIndexExtraTask{
-		taskID:       taskID,
-		etcd:         etcd,
+		clients:      clients,
 		etcdRootPath: etcdRootPath,
 		metaBuilder:  metaBuilder,
 		logger:       log.With(zap.String("task_id", taskID)),
 	}
 }
 
+func (ciet *collIndexExtraTask) Describe() string {
+	return fmt.Sprintf("root=%s", ciet.etcdRootPath)
+}
+
 func (ciet *collIndexExtraTask) Execute(ctx context.Context) error {
+	etcd, err := getEtcd(ciet.clients)
+	if err != nil {
+		return err
+	}
+
+	ciet.logger.Info("start backup index extra info")
+
 	// The etcd field-index key is "field-index/{collectionID}/{indexID}", so we
 	// scope the scan to the backed-up collections instead of reading the whole
 	// instance. A cluster-wide scan would return indexes of collections that are
@@ -144,7 +171,7 @@ func (ciet *collIndexExtraTask) Execute(ctx context.Context) error {
 	for _, collID := range collIDs {
 		prefix := fmt.Sprintf("%s/meta/field-index/%d/", ciet.etcdRootPath, collID)
 		ciet.logger.Info("start to get index info from etcd", zap.String("prefix", prefix))
-		resp, err := ciet.etcd.getPrefix(ctx, prefix)
+		resp, err := etcd.getPrefix(ctx, prefix)
 		if err != nil {
 			return fmt.Errorf("backup: get indexes: %w", err)
 		}
@@ -178,28 +205,34 @@ func (ciet *collIndexExtraTask) Execute(ctx context.Context) error {
 // (Nullable, DefaultValue, ...). This causes secondary restore to misalign
 // the $meta field schema. See zilliztech/milvus-backup#1013.
 type collDynFieldTask struct {
-	taskID string
-
-	etcd *etcdMeta
-
+	clients      task.SlotReader[*runtimeClients]
 	etcdRootPath string
-
-	metaBuilder *metaBuilder
+	metaBuilder  *metaBuilder
 
 	logger *zap.Logger
 }
 
-func newCollDynFieldTask(taskID string, etcd *etcdMeta, etcdRootPath string, metaBuilder *metaBuilder) *collDynFieldTask {
+func newCollDynFieldTask(taskID string, clients task.SlotReader[*runtimeClients], etcdRootPath string, metaBuilder *metaBuilder) *collDynFieldTask {
 	return &collDynFieldTask{
-		taskID:       taskID,
-		etcd:         etcd,
+		clients:      clients,
 		etcdRootPath: etcdRootPath,
 		metaBuilder:  metaBuilder,
 		logger:       log.With(zap.String("task_id", taskID)),
 	}
 }
 
+func (cdft *collDynFieldTask) Describe() string {
+	return fmt.Sprintf("root=%s", cdft.etcdRootPath)
+}
+
 func (cdft *collDynFieldTask) Execute(ctx context.Context) error {
+	etcd, err := getEtcd(cdft.clients)
+	if err != nil {
+		return err
+	}
+
+	cdft.logger.Info("start backup collection dynamic field")
+
 	// Milvus stores collection field schemas under
 	//   {MetaRootPath}/root-coord/fields/{collectionID}/{fieldID}
 	// where MetaRootPath is "{etcdRootPath}/meta" in milvus-backup config terms.
@@ -216,7 +249,7 @@ func (cdft *collDynFieldTask) Execute(ctx context.Context) error {
 	for _, collID := range collIDs {
 		prefix := fmt.Sprintf("%s/meta/root-coord/fields/%d/", cdft.etcdRootPath, collID)
 		cdft.logger.Info("start to get field schemas from etcd", zap.String("prefix", prefix))
-		resp, err := cdft.etcd.getPrefix(ctx, prefix)
+		resp, err := etcd.getPrefix(ctx, prefix)
 		if err != nil {
 			return fmt.Errorf("backup: get field schemas: %w", err)
 		}
@@ -264,28 +297,34 @@ func (cdft *collDynFieldTask) Execute(ctx context.Context) error {
 // backfill Schema.Version when DescribeCollection did not return a nonzero
 // value. Only collections whose Schema.Version is still 0 are queried.
 type collSchemaVersionTask struct {
-	taskID string
-
-	etcd *etcdMeta
-
+	clients      task.SlotReader[*runtimeClients]
 	etcdRootPath string
-
-	metaBuilder *metaBuilder
+	metaBuilder  *metaBuilder
 
 	logger *zap.Logger
 }
 
-func newCollSchemaVersionTask(taskID string, etcd *etcdMeta, etcdRootPath string, metaBuilder *metaBuilder) *collSchemaVersionTask {
+func newCollSchemaVersionTask(taskID string, clients task.SlotReader[*runtimeClients], etcdRootPath string, metaBuilder *metaBuilder) *collSchemaVersionTask {
 	return &collSchemaVersionTask{
-		taskID:       taskID,
-		etcd:         etcd,
+		clients:      clients,
 		etcdRootPath: etcdRootPath,
 		metaBuilder:  metaBuilder,
 		logger:       log.With(zap.String("task_id", taskID)),
 	}
 }
 
+func (csvt *collSchemaVersionTask) Describe() string {
+	return fmt.Sprintf("root=%s", csvt.etcdRootPath)
+}
+
 func (csvt *collSchemaVersionTask) Execute(ctx context.Context) error {
+	etcd, err := getEtcd(csvt.clients)
+	if err != nil {
+		return err
+	}
+
+	csvt.logger.Info("start backup collection schema version")
+
 	colls := csvt.metaBuilder.collectionsWithoutSchemaVersion()
 	if len(colls) == 0 {
 		csvt.logger.Info("skip get schema versions from etcd, all collections already have schema version")
@@ -294,7 +333,7 @@ func (csvt *collSchemaVersionTask) Execute(ctx context.Context) error {
 
 	versions := make(map[int64]int32, len(colls))
 	for _, coll := range colls {
-		version, found, err := csvt.getSchemaVersion(ctx, coll)
+		version, found, err := csvt.getSchemaVersion(ctx, etcd, coll)
 		if err != nil {
 			return err
 		}
@@ -322,10 +361,10 @@ func (csvt *collSchemaVersionTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-func (csvt *collSchemaVersionTask) getSchemaVersion(ctx context.Context, coll collEtcdRef) (int32, bool, error) {
+func (csvt *collSchemaVersionTask) getSchemaVersion(ctx context.Context, etcd *etcdMeta, coll collEtcdRef) (int32, bool, error) {
 	for _, key := range collectionInfoKeys(csvt.etcdRootPath, coll.dbID, coll.collID) {
 		csvt.logger.Info("start to get collection info from etcd", zap.String("key", key))
-		resp, err := csvt.etcd.get(ctx, key)
+		resp, err := etcd.get(ctx, key)
 		if err != nil {
 			return 0, false, fmt.Errorf("backup: get collection info: %w", err)
 		}

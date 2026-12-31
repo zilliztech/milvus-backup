@@ -246,7 +246,7 @@ func TestCollIndexExtraTaskExecute(t *testing.T) {
 			}),
 		}}
 
-		task := newCollIndexExtraTask("task1", newEtcdMeta(kv, []string{"localhost:2379"}), rootPath, builder)
+		task := newCollIndexExtraTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"localhost:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		indexes := builder.collectionBackups[1].GetIndexInfos()
@@ -258,7 +258,7 @@ func TestCollIndexExtraTaskExecute(t *testing.T) {
 	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
 		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
 
-		task := newCollIndexExtraTask("task1", etcd, rootPath, newBuilder())
+		task := newCollIndexExtraTask("task1", testClientsSlot(&runtimeClients{etcd: etcd}), rootPath, newBuilder())
 		err := task.Execute(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "127.0.0.1:2379")
@@ -306,7 +306,7 @@ func TestCollDynFieldTaskExecute(t *testing.T) {
 			}),
 		}}
 
-		task := newCollDynFieldTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollDynFieldTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		require.Len(t, kv.gotKeys, 1)
@@ -323,7 +323,7 @@ func TestCollDynFieldTaskExecute(t *testing.T) {
 	t.Run("UnreachableEtcdNamesEndpoint", func(t *testing.T) {
 		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
 
-		task := newCollDynFieldTask("task1", etcd, rootPath, newBuilder())
+		task := newCollDynFieldTask("task1", testClientsSlot(&runtimeClients{etcd: etcd}), rootPath, newBuilder())
 		err := task.Execute(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "127.0.0.1:2379")
@@ -389,7 +389,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 			}),
 		}}
 
-		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		assert.Equal(t, []string{
@@ -420,7 +420,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 			}),
 		}}
 
-		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		assert.Equal(t, []string{
@@ -441,7 +441,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 		}))
 
 		kv := &fakeKV{data: map[string][]byte{}}
-		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		assert.Equal(t, int32(0), builder.collectionBackups[200].GetSchema().GetVersion())
@@ -458,7 +458,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 		}))
 
 		kv := &fakeKV{data: map[string][]byte{}}
-		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		require.NoError(t, task.Execute(context.Background()))
 		assert.Empty(t, kv.gotKeys)
 	})
@@ -476,7 +476,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 		kv := &fakeKV{data: map[string][]byte{
 			fmt.Sprintf("%s/meta/root-coord/database/collection-info/2/300", rootPath): []byte("not-a-valid-proto"),
 		}}
-		task := newCollSchemaVersionTask("task1", newEtcdMeta(kv, []string{"127.0.0.1:2379"}), rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: newEtcdMeta(kv, []string{"127.0.0.1:2379"})}), rootPath, builder)
 		err := task.Execute(context.Background())
 		assert.ErrorContains(t, err, "unmarshal collection info")
 	})
@@ -492,7 +492,7 @@ func TestCollSchemaVersionTaskExecute(t *testing.T) {
 		}))
 
 		etcd := newEtcdMeta(&downEtcd{}, []string{"127.0.0.1:2379"})
-		task := newCollSchemaVersionTask("task1", etcd, rootPath, builder)
+		task := newCollSchemaVersionTask("task1", testClientsSlot(&runtimeClients{etcd: etcd}), rootPath, builder)
 		err := task.Execute(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "127.0.0.1:2379")

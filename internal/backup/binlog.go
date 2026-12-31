@@ -49,8 +49,6 @@ func (s dmlStage) phase() string {
 const _allPartitionID = -1
 
 type collDMLTask struct {
-	taskID string
-
 	collRef collref.Name
 
 	milvusStorage  storage.Client
@@ -76,10 +74,8 @@ type collDMLTask struct {
 }
 
 func newCollDMLTask(collRef collref.Name, args collTaskArgs) *collDMLTask {
-	logger := log.L().With(zap.String("task_id", args.TaskID), zap.String("coll", collRef.String()))
+	logger := log.With(zap.String("task_id", args.TaskID), zap.String("coll", collRef.String()))
 	return &collDMLTask{
-		taskID: args.TaskID,
-
 		collRef: collRef,
 
 		milvusStorage:  args.MilvusStorage,

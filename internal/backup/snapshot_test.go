@@ -158,7 +158,6 @@ func (f *snapshotTaskFixture) newTask(t *testing.T, grpc milvus.Grpc) (*collSnap
 	require.NoError(t, err)
 
 	st := &collSnapshotTask{
-		taskID:         "task-1",
 		collRef:        collRef,
 		snapshotName:   "mbk_mybackup",
 		target:         snapshotTarget{dir: f.bundleDir, rootURI: "http://minio:9000/backup/mybackup/bundle"},
@@ -294,7 +293,6 @@ func TestCollSnapshotTask_Execute(t *testing.T) {
 			CollectionName: collRef.CollName(),
 		}))
 		st := &collSnapshotTask{
-			taskID:       "task-1",
 			collRef:      collRef,
 			snapshotName: "mbk_mybackup",
 			clients:      testClientsSlot(&runtimeClients{grpc: cli}),

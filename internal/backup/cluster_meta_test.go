@@ -31,7 +31,7 @@ func TestDatabaseTask_Execute(t *testing.T) {
 
 		builder := newMetaBuilder("task1", "backup1")
 
-		task := newDatabaseTask("backup1", "db1", cli, manage, builder)
+		task := newDatabaseTask("backup1", "db1", testClientsSlot(&runtimeClients{grpc: cli, manage: manage}), builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		require.Len(t, builder.data.DatabaseBackups, 1)
@@ -48,7 +48,7 @@ func TestDatabaseTask_Execute(t *testing.T) {
 
 		builder := newMetaBuilder("task1", "backup1")
 
-		task := newDatabaseTask("backup1", collref.DefaultDBName, cli, manage, builder)
+		task := newDatabaseTask("backup1", collref.DefaultDBName, testClientsSlot(&runtimeClients{grpc: cli, manage: manage}), builder)
 		require.NoError(t, task.Execute(context.Background()))
 
 		require.Len(t, builder.data.DatabaseBackups, 1)

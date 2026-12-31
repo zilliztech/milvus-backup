@@ -1,7 +1,6 @@
 package backup
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -18,9 +17,6 @@ import (
 )
 
 const (
-	_rpcChWarnMessage = "Failed to back up RPC channel position. This won't cause the backup to fail, " +
-		"but may lead to inconsistency when reconnecting to CDC for incremental data replication."
-
 	// Task tree label keys and phase values consumed by apiv1 projections.
 	LabelBackupName = "backup_name"
 	LabelPhase      = "phase"
@@ -96,7 +92,7 @@ func Plan(args PlanArgs) (task.Node, error) {
 		return nil, errors.New("backup: nil config params")
 	}
 
-	logger := log.L().With(zap.String("task_id", args.TaskID))
+	logger := log.With(zap.String("task_id", args.TaskID))
 	mb := newMetaBuilder(args.TaskID, args.Option.BackupName)
 	mb.setVersion(args.Discovery.MilvusVersion)
 	mb.setFormat(args.Discovery.Format)
@@ -149,12 +145,7 @@ func Plan(args PlanArgs) (task.Node, error) {
 	if len(args.Discovery.DBNames) > 0 {
 		dbLeaves := make([]task.Node, 0, len(args.Discovery.DBNames))
 		for _, dbName := range args.Discovery.DBNames {
-			dbLeaves = append(dbLeaves, task.Leaf("db:"+dbName, &clientsLeaf{
-				clients: clientsSlot.Reader(),
-				run: func(ctx context.Context, c *runtimeClients) error {
-					return newDatabaseTask(args.TaskID, dbName, c.grpc, c.manage, mb).Execute(ctx)
-				},
-			}))
+			dbLeaves = append(dbLeaves, task.Leaf("db:"+dbName, newDatabaseTask(args.TaskID, dbName, clientsSlot.Reader(), mb)))
 		}
 		children = append(children, task.Serial("databases", dbLeaves...).
 			WithLabels(task.Labels{LabelPhase: PhaseDatabase}))
@@ -173,73 +164,25 @@ func Plan(args PlanArgs) (task.Node, error) {
 	}
 
 	if args.Option.BackupRBAC {
-		children = append(children, task.Leaf("rbac", &clientsLeaf{
-			clients: clientsSlot.Reader(),
-			run: func(ctx context.Context, c *runtimeClients) error {
-				return newRBACTask(args.TaskID, mb, c.grpc).Execute(ctx)
-			},
-		}))
+		children = append(children, task.Leaf("rbac", newRBACTask(args.TaskID, clientsSlot.Reader(), mb)))
 	}
 
 	if args.Discovery.HasReplicateMessage {
 		rpcChannelName := args.Params.Milvus.Replicate.RPCChannelName.Val
-		children = append(children, task.Leaf("rpc-channel-pos", &clientsLeaf{
-			desc:    fmt.Sprintf("channel=%s", rpcChannelName),
-			clients: clientsSlot.Reader(),
-			run: func(ctx context.Context, c *runtimeClients) error {
-				logger.Info("start backup rpc channel pos")
-				if err := newRPCChannelPOSTask(args.TaskID, rpcChannelName, c.grpc, mb).Execute(ctx); err != nil {
-					logger.Warn(_rpcChWarnMessage, zap.Error(err))
-					return nil
-				}
-				logger.Info("backup rpc channel pos done")
-				return nil
-			},
-		}))
+		children = append(children, task.Leaf("rpc-channel-pos", newRPCChannelPOSTask(args.TaskID, rpcChannelName, clientsSlot.Reader(), mb)))
 	}
 
 	etcdRootPath := args.Params.Milvus.Etcd.RootPath.Val
 	if args.Option.BackupIndexExtra {
-		etcdDesc := fmt.Sprintf("root=%s", etcdRootPath)
-		children = append(children, task.Leaf("index-extra", &clientsLeaf{
-			desc:    etcdDesc,
-			clients: clientsSlot.Reader(),
-			run: func(ctx context.Context, c *runtimeClients) error {
-				if c.etcd == nil {
-					return errors.New("backup: need backup etcd info but etcd client is nil")
-				}
-				logger.Info("start backup index extra info")
-				return newCollIndexExtraTask(args.TaskID, c.etcd, etcdRootPath, mb).Execute(ctx)
-			},
-		}))
+		children = append(children, task.Leaf("index-extra", newCollIndexExtraTask(args.TaskID, clientsSlot.Reader(), etcdRootPath, mb)))
 
 		// Snapshot bundles carry $meta in their internal schema; etcd is only
 		// needed to recover $meta for binlog backups.
 		if args.Discovery.Format != meta.FormatSnapshot {
-			children = append(children, task.Leaf("dynamic-fields", &clientsLeaf{
-				desc:    etcdDesc,
-				clients: clientsSlot.Reader(),
-				run: func(ctx context.Context, c *runtimeClients) error {
-					if c.etcd == nil {
-						return errors.New("backup: need backup etcd info but etcd client is nil")
-					}
-					logger.Info("start backup collection dynamic field")
-					return newCollDynFieldTask(args.TaskID, c.etcd, etcdRootPath, mb).Execute(ctx)
-				},
-			}))
+			children = append(children, task.Leaf("dynamic-fields", newCollDynFieldTask(args.TaskID, clientsSlot.Reader(), etcdRootPath, mb)))
 		}
 
-		children = append(children, task.Leaf("schema-versions", &clientsLeaf{
-			desc:    etcdDesc,
-			clients: clientsSlot.Reader(),
-			run: func(ctx context.Context, c *runtimeClients) error {
-				if c.etcd == nil {
-					return errors.New("backup: need backup etcd info but etcd client is nil")
-				}
-				logger.Info("start backup collection schema version")
-				return newCollSchemaVersionTask(args.TaskID, c.etcd, etcdRootPath, mb).Execute(ctx)
-			},
-		}))
+		children = append(children, task.Leaf("schema-versions", newCollSchemaVersionTask(args.TaskID, clientsSlot.Reader(), etcdRootPath, mb)))
 	}
 
 	children = append(children, task.Leaf("write-meta", &writeMetaTask{

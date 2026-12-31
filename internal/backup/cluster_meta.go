@@ -12,38 +12,39 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/client/milvus"
 	"github.com/zilliztech/milvus-backup/internal/log"
 	"github.com/zilliztech/milvus-backup/internal/pbconv"
+	"github.com/zilliztech/milvus-backup/internal/task"
 )
 
 const (
 	_cipherEzIDKey = "cipher.ezID"
 	_cipherKeyKey  = "cipher.key"
+
+	_rpcChWarnMessage = "Failed to back up RPC channel position. This won't cause the backup to fail, " +
+		"but may lead to inconsistency when reconnecting to CDC for incremental data replication."
+)
+
+var (
+	_ task.Executor  = (*databaseTask)(nil)
+	_ task.Executor  = (*rbacTask)(nil)
+	_ task.Executor  = (*rpcChannelPOSTask)(nil)
+	_ task.Describer = (*rpcChannelPOSTask)(nil)
 )
 
 type databaseTask struct {
-	taskID string
-
 	dbName string
 
+	clients     task.SlotReader[*runtimeClients]
 	metaBuilder *metaBuilder
-
-	grpc   milvus.Grpc
-	manage milvus.Manage
 
 	logger *zap.Logger
 }
 
-func newDatabaseTask(taskID, dbName string, grpc milvus.Grpc, manage milvus.Manage, builder *metaBuilder) *databaseTask {
+func newDatabaseTask(taskID, dbName string, clients task.SlotReader[*runtimeClients], builder *metaBuilder) *databaseTask {
 	return &databaseTask{
-		taskID: taskID,
-
-		dbName: dbName,
-
+		dbName:      dbName,
+		clients:     clients,
 		metaBuilder: builder,
-
-		grpc:   grpc,
-		manage: manage,
-
-		logger: log.With(zap.String("task_id", taskID), zap.String("db_name", dbName)),
+		logger:      log.With(zap.String("task_id", taskID), zap.String("db_name", dbName)),
 	}
 }
 
@@ -62,11 +63,16 @@ func (dt *databaseTask) cipherEnabled(properties []*backuppb.KeyValuePair) bool 
 }
 
 func (dt *databaseTask) Execute(ctx context.Context) error {
+	c, err := dt.clients.Get()
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+
 	var properties []*backuppb.KeyValuePair
 	var dbID int64
 	// if milvus does not support database, skip describe database
-	if dt.grpc.HasFeature(milvus.DescribeDatabase) {
-		resp, err := dt.grpc.DescribeDatabase(ctx, dt.dbName)
+	if c.grpc.HasFeature(milvus.DescribeDatabase) {
+		resp, err := c.grpc.DescribeDatabase(ctx, dt.dbName)
 		if err != nil {
 			return fmt.Errorf("backup: describe database %s: %w", dt.dbName, err)
 		}
@@ -78,7 +84,7 @@ func (dt *databaseTask) Execute(ctx context.Context) error {
 
 	if dt.cipherEnabled(properties) {
 		dt.logger.Info("backup ezk")
-		ezk, err := dt.manage.GetEZK(ctx, dt.dbName)
+		ezk, err := c.manage.GetEZK(ctx, dt.dbName)
 		if err != nil {
 			return fmt.Errorf("backup: get ezk: %w", err)
 		}
@@ -92,29 +98,29 @@ func (dt *databaseTask) Execute(ctx context.Context) error {
 }
 
 type rbacTask struct {
-	taskID string
-
+	clients     task.SlotReader[*runtimeClients]
 	metaBuilder *metaBuilder
-
-	grpcCli milvus.Grpc
 
 	logger *zap.Logger
 }
 
-func newRBACTask(taskID string, metaBuilder *metaBuilder, grpcCli milvus.Grpc) *rbacTask {
-	logger := log.L().With(zap.String("task_id", taskID))
+func newRBACTask(taskID string, clients task.SlotReader[*runtimeClients], metaBuilder *metaBuilder) *rbacTask {
 	return &rbacTask{
-		taskID:      taskID,
+		clients:     clients,
 		metaBuilder: metaBuilder,
-		grpcCli:     grpcCli,
-		logger:      logger,
+		logger:      log.With(zap.String("task_id", taskID)),
 	}
 }
 
 func (rt *rbacTask) Execute(ctx context.Context) error {
+	c, err := rt.clients.Get()
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+
 	rt.logger.Info("start backup RBAC")
 
-	resp, err := rt.grpcCli.BackupRBAC(ctx)
+	resp, err := c.grpc.BackupRBAC(ctx)
 	if err != nil {
 		return fmt.Errorf("backup: get RBAC info: %w", err)
 	}
@@ -204,37 +210,41 @@ func (rt *rbacTask) privilegeGroups(groups []*milvuspb.PrivilegeGroupInfo) []*ba
 }
 
 type rpcChannelPOSTask struct {
-	taskID         string
 	rpcChannelName string
 
-	grpc        milvus.Grpc
+	clients     task.SlotReader[*runtimeClients]
 	metaBuilder *metaBuilder
 
 	logger *zap.Logger
 }
 
-func newRPCChannelPOSTask(taskID, rpcChannelName string, grpc milvus.Grpc, metaBuilder *metaBuilder) *rpcChannelPOSTask {
+func newRPCChannelPOSTask(taskID, rpcChannelName string, clients task.SlotReader[*runtimeClients], metaBuilder *metaBuilder) *rpcChannelPOSTask {
 	return &rpcChannelPOSTask{
-		taskID: taskID,
-
 		rpcChannelName: rpcChannelName,
-
-		grpc:        grpc,
-		logger:      log.L().With(zap.String("task_id", taskID)),
-		metaBuilder: metaBuilder,
+		clients:        clients,
+		metaBuilder:    metaBuilder,
+		logger:         log.With(zap.String("task_id", taskID)),
 	}
 }
 
+func (rt *rpcChannelPOSTask) Describe() string {
+	return fmt.Sprintf("channel=%s", rt.rpcChannelName)
+}
+
 func (rt *rpcChannelPOSTask) Execute(ctx context.Context) error {
-	rt.logger.Info("try to get rpc channel pos", zap.String("rpc_channel", rt.rpcChannelName))
-	pos, err := rt.grpc.ReplicateMessage(ctx, rt.rpcChannelName)
+	c, err := rt.clients.Get()
 	if err != nil {
-		return fmt.Errorf("backup: call replicate message failed: %w", err)
+		return fmt.Errorf("backup: %w", err)
 	}
 
-	rt.logger.Info("get rpc channel pos done", zap.String("pos", pos))
+	rt.logger.Info("start backup rpc channel pos", zap.String("rpc_channel", rt.rpcChannelName))
+	pos, err := c.grpc.ReplicateMessage(ctx, rt.rpcChannelName)
+	if err != nil {
+		rt.logger.Warn(_rpcChWarnMessage, zap.Error(err))
+		return nil
+	}
 
+	rt.logger.Info("backup rpc channel pos done", zap.String("pos", pos))
 	rt.metaBuilder.setRPCChannelInfo(&backuppb.RPCChannelInfo{Name: rt.rpcChannelName, Position: pos})
-
 	return nil
 }
