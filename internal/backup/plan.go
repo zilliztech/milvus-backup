@@ -221,13 +221,20 @@ func Plan(args PlanArgs) (task.Node, error) {
 	}))
 
 	desc := fmt.Sprintf("name=%s, format=%s, strategy=%s",
-		args.Option.BackupName, formatName(args.Discovery.Format), strategyName(args.Discovery.Strategy))
+		args.Option.BackupName, formatName(args.Discovery.Format), args.Discovery.Strategy)
 
 	return task.Serial("backup", children...).
 		WithSetup(setup...).
 		WithTeardown(teardown...).
 		WithLabels(task.Labels{LabelBackupName: args.Option.BackupName}).
 		WithDesc(desc), nil
+}
+
+func formatName(format string) string {
+	if format == meta.FormatSnapshot {
+		return FormatSnapshot.String()
+	}
+	return FormatBinlog.String()
 }
 
 // snapshotName is what the collection is frozen under while it is exported. Backup

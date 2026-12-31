@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/zilliztech/milvus-backup/internal/filter"
-	"github.com/zilliztech/milvus-backup/internal/meta"
 	"github.com/zilliztech/milvus-backup/internal/validate"
 )
 
@@ -40,51 +39,29 @@ type Option struct {
 // if at all, data is flushed before it is captured. What carries the captured
 // data is the format, a separate axis the task resolves at start.
 //
-//go:generate stringer -type=Strategy
+//go:generate stringer -type=Strategy -linecomment
 type Strategy int
 
 const (
-	StrategyAuto Strategy = iota
-	StrategyMetaOnly
-	StrategySkipFlush
-	StrategyBulkFlush
-	StrategySerialFlush
+	StrategyAuto        Strategy = iota // auto
+	StrategyMetaOnly                    // meta_only
+	StrategySkipFlush                   // skip_flush
+	StrategyBulkFlush                   // bulk_flush
+	StrategySerialFlush                 // serial_flush
 )
-
-func strategyName(s Strategy) string {
-	switch s {
-	case StrategyMetaOnly:
-		return "meta_only"
-	case StrategySkipFlush:
-		return "skip_flush"
-	case StrategyBulkFlush:
-		return "bulk_flush"
-	case StrategySerialFlush:
-		return "serial_flush"
-	default:
-		return "auto"
-	}
-}
 
 // Format is what artifact carries the backup's data: binlog files copied by
 // milvus-backup, or a bundle Milvus exports from a snapshot. Both default to auto
 // and resolve against the server at task start.
 //
-//go:generate stringer -type=Format
+//go:generate stringer -type=Format -linecomment
 type Format int
 
 const (
-	FormatAuto Format = iota
-	FormatBinlog
-	FormatSnapshot
+	FormatAuto     Format = iota // auto
+	FormatBinlog                 // binlog
+	FormatSnapshot               // snapshot
 )
-
-func formatName(format string) string {
-	if format == meta.FormatSnapshot {
-		return "snapshot"
-	}
-	return "binlog"
-}
 
 func DefaultName(t time.Time) string {
 	datetime := t.UTC().Format("2006_01_02_15_04_05")
@@ -118,10 +95,10 @@ func ValidateName(name string) error {
 }
 
 var _strategyMap = map[string]Strategy{
-	"meta_only":    StrategyMetaOnly,
-	"skip_flush":   StrategySkipFlush,
-	"bulk_flush":   StrategyBulkFlush,
-	"serial_flush": StrategySerialFlush,
+	StrategyMetaOnly.String():    StrategyMetaOnly,
+	StrategySkipFlush.String():   StrategySkipFlush,
+	StrategyBulkFlush.String():   StrategyBulkFlush,
+	StrategySerialFlush.String(): StrategySerialFlush,
 }
 
 func SupportStrategy() []string { return slices.Sorted(maps.Keys(_strategyMap)) }
@@ -143,9 +120,9 @@ func ParseStrategy(strategy string) (Strategy, error) {
 }
 
 var _formatMap = map[string]Format{
-	"auto":     FormatAuto,
-	"binlog":   FormatBinlog,
-	"snapshot": FormatSnapshot,
+	FormatAuto.String():     FormatAuto,
+	FormatBinlog.String():   FormatBinlog,
+	FormatSnapshot.String(): FormatSnapshot,
 }
 
 func SupportFormat() []string { return slices.Sorted(maps.Keys(_formatMap)) }
