@@ -11,9 +11,7 @@ import (
 	"github.com/zilliztech/milvus-backup/internal/log"
 )
 
-const _gcWarnMessage = "Pause GC failed: backup will continue. " +
-	"This is not a fatal error — if pausing GC fails the backup process will still proceed because Milvus GC runs infrequently and is unlikely to affect the data being backed up." +
-	"Pausing GC is only recommended for very large backups (takes > 1 hour)."
+const _gcWarnMessage = "Failed to pause GC; backup will continue. Pausing GC is only needed for long backups (> 1 hour)."
 
 type gcCtrl interface {
 	PauseGC(ctx context.Context)
@@ -71,11 +69,12 @@ func (c *clusterGCCtrl) renewalGCLease() {
 		case <-time.After(_defaultPauseDuration / 2):
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			resp, err := c.manage.PauseGC(ctx, milvus.WithPauseSeconds(int32(_defaultPauseDuration.Seconds())))
+			cancel()
 			if err != nil {
 				c.logger.Warn("renewal pause gc lease failed", zap.Error(err), zap.String("resp", resp))
+				continue
 			}
 			c.logger.Info("renewal pause gc lease done", zap.String("resp", resp))
-			cancel()
 		case <-c.stopGC:
 			c.logger.Info("stop renewal pause gc lease")
 			return
