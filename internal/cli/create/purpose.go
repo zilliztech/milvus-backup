@@ -79,35 +79,5 @@ func presetSummary(name string, opt backup.Option) string {
 		return ""
 	}
 	return fmt.Sprintf("for=%s rbac=%v format=%s strategy=%s index_extra=%v",
-		name, opt.BackupRBAC, formatName(opt.Format), strategyName(opt.Strategy), opt.BackupIndexExtra)
-}
-
-var _formatNames = map[backup.Format]string{
-	backup.FormatAuto:     "auto",
-	backup.FormatBinlog:   "binlog",
-	backup.FormatSnapshot: "snapshot",
-}
-
-var _strategyNames = map[backup.Strategy]string{
-	backup.StrategyAuto:        "auto",
-	backup.StrategyMetaOnly:    "meta_only",
-	backup.StrategySkipFlush:   "skip_flush",
-	backup.StrategyBulkFlush:   "bulk_flush",
-	backup.StrategySerialFlush: "serial_flush",
-}
-
-// formatName renders a format as the flag value that selects it.
-func formatName(f backup.Format) string {
-	if name, ok := _formatNames[f]; ok {
-		return name
-	}
-	return f.String()
-}
-
-// strategyName renders a strategy as the flag value that selects it.
-func strategyName(s backup.Strategy) string {
-	if name, ok := _strategyNames[s]; ok {
-		return name
-	}
-	return s.String()
+		name, opt.BackupRBAC, opt.Format, opt.Strategy, opt.BackupIndexExtra)
 }
